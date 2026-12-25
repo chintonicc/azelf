@@ -15,6 +15,7 @@
 import { fileURLToPath } from "node:url";
 import {
   type SliceConfig,
+  claude,
   exitCode,
   exitCodeOverFiles,
   github,
@@ -35,6 +36,13 @@ export default {
   tracker: github({
     cwd: fileURLToPath(new URL("../azelf-tickets", import.meta.url)),
   }),
+
+  /**
+   * `auto`, because a run here is usually left alone (`--auto`). This repo has
+   * no `.claude/settings.json`, so in the default mode a session stops at its
+   * first command and waits for a person who is not there.
+   */
+  agent: claude({ sessionFlags: ["--permission-mode", "auto"] }),
 
   /**
    * Warp, because this is the machine the hook is installed on. If you are
