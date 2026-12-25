@@ -12,6 +12,7 @@
  * which self-modifying tooling is safe to run at all.
  */
 
+import { fileURLToPath } from "node:url";
 import {
   type SliceConfig,
   exitCode,
@@ -21,7 +22,19 @@ import {
 } from "@chintonicc/azelf";
 
 export default {
-  tracker: github(),
+  /**
+   * The tickets are in a private repo, checked out next to this one, and `gh`
+   * runs there. This repo is public: anyone may comment on its issues, and a
+   * ticket's comments go into the session's brief as part of the ticket. A
+   * ticket also says where a problem was seen, which can name a consumer.
+   *
+   * A slice worktree is a sibling of this checkout (`worktreeDir`), so the same
+   * relative path holds there. Without that checkout every tracker call fails:
+   * `gh repo clone chintonicc/azelf-tickets ../azelf-tickets`.
+   */
+  tracker: github({
+    cwd: fileURLToPath(new URL("../azelf-tickets", import.meta.url)),
+  }),
 
   /**
    * Warp, because this is the machine the hook is installed on. If you are
@@ -82,5 +95,5 @@ export default {
    * script.
    */
   startPrompt:
-    "Read .slice-ticket.md in this worktree — it is your ticket, #{n}. Follow the `slice` skill: build it, commit with explicit paths, run the gates, and run ./scripts/slice-done.sh only if they are green.",
+    "Read .slice-ticket.md in this worktree — it is your ticket, #{n}. Follow the `slice` skill: build it, commit with explicit paths, run the gates, and run ./scripts/slice-done.sh only if they are green. This repo is public and its tickets are not: call the projects that use azelf consumer-a and consumer-b in code, comments, docs and commit messages, never by name, and do not write a ticket number as `#{n}` in them, because GitHub links it to an issue of this repo.",
 } satisfies SliceConfig;

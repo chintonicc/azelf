@@ -8,7 +8,7 @@ Run the azelf dispatcher from the MAIN checkout. One ticket, one worktree, one s
 ## Always start with the plan
 
 ```sh
-bunx azelf run --plan
+./scripts/azelf run --plan
 ```
 
 This opens nothing. It prints the ready tickets grouped into waves by their blocking
@@ -25,12 +25,24 @@ the ready label off.
 
 **A blocker that only a ticket body names stops the dispatch.** The plan prints
 `✗ #82's body says it is blocked by #81 … has no edge` and a dispatch exits 1. Two
-ways out: `bunx azelf run --sync-edges -y` records the edges (then plan again), or
+ways out: `./scripts/azelf run --sync-edges -y` records the edges (then plan again), or
 `--ignore-body-blockers` runs as planned when the body only meant a reading order.
 Run `--sync-edges -y` right after filing tickets and the question never comes up.
 
 **Naming ids overrides both the label and the hierarchy**, and the plan says so with
 a `⚠` line for each. Read those before you answer `proceed?`.
+
+**A wave under one tracking issue is `--parent <id>`, not a list of ids.** The run
+takes the ready tickets under that issue — its sub-issues, or tickets whose body has
+`## Parent` naming it — and reads them again every round, so a child labelled ready
+later joins the run instead of needing a new one. A line such as "Part of #9" in the
+first paragraph is not a parent: give the tickets a `## Parent` section or make them
+sub-issues. A bare run would take every ready ticket, the wave's and everyone else's.
+
+**A person's ticket is never a slice**, named or not. With `humanLabel` set (`init`
+writes `ready-for-human`), such a ticket stays in the plan as `[waiting on a human]`
+and holds its dependents. A run where only those are left stops and prints the
+command to pick it up after someone closes them.
 
 They always come from **the repo you are standing in** — `gh` resolves the owner and
 name from the git remote of the working directory, so there is nothing to configure
@@ -41,10 +53,11 @@ file rather than making a network call.
 ## Then dispatch
 
 ```sh
-bunx azelf run 12 14      # prep and open exactly these
-bunx azelf run            # the whole first wave
-bunx azelf run --auto     # dispatch, then land each slice as it finishes
-bunx azelf run --help     # every flag
+./scripts/azelf run 12 14      # prep and open exactly these
+./scripts/azelf run --parent 9 # the ready tickets under #9; ones labelled later join
+./scripts/azelf run            # the whole first wave
+./scripts/azelf run --auto     # dispatch, then land each slice as it finishes
+./scripts/azelf run --help     # every flag
 ```
 
 Each ticket gets a git worktree outside the repo, its ticket text written to
@@ -53,10 +66,13 @@ Each ticket gets a git worktree outside the repo, its ticket text written to
 shown it too.
 
 Without `--auto`, a session stops when it is finished and does not mark itself done.
-You read its report and run `./scripts/slice-done.sh` in its worktree; the dispatcher
+It says so with `./scripts/slice-finished.sh`, and the round line counts it as
+`N waiting for you`, not as running, naming its report (`<worktree>/.slice-finished`).
+You read the report and run `./scripts/slice-done.sh` in its worktree; the dispatcher
 then re-runs the gates, lands the branch and **pushes the base branch to origin**.
-Nothing reviews the diff in this mode unless you pass `--review`, so that command is
-the review.
+Where the base branch deploys, that command is the deploy: it is a person's, not a
+supervising session's. Nothing reviews the diff in this mode unless you pass
+`--review`, so reading the report is the review.
 
 `--auto` implies `--self-land`: the session marks itself done and the dispatcher
 reviews, lands and pushes it with nobody in between.
@@ -101,6 +117,26 @@ next round, whatever it parked on. A review verdict on an unchanged diff and an
 unchanged ticket cannot change, so re-running it would be a paid loop rather than
 optimism. A parked ticket closed some other way — landed by hand — stops counting.
 
+A slice parked as `ci` was not judged: its CI run never started (GitHub's reason is in
+the park line, often an account out of Actions minutes). There is nothing to fix in the
+slice, and the base moving does not retry it. Tell the user what GitHub said. Once CI
+runs again, `azelf retry <ticket>` tries it. To land without CI, the user starts the run
+again with `--no-ci`, which skips every gate that waits for CI and notes each land in
+`.slice-reviews/landed-without-ci.md`. That is the user's call, not yours: do not edit
+`slice.config.ts` to turn CI off. A run reads its config once, at start.
+
+A run that stops with "CI `<workflow>` is red on <base> … after it" (`afterLandCi`) has
+landed a slice whose CI on the base failed. The land stands. Tell the user, with the
+run's URL from the line above it, and do not start the run again until the base has been
+looked at: every land after it would go on top.
+
+`azelf relaunch <ticket>` sends a slice back to a new session in its worktree, with the
+ticket as it reads now and the last review's finding in `.slice-reviews/last-block.md`.
+Use it when a BLOCK needs the code changed, or when a slice that said done needs a
+follow-up: do not hand-write markers, and do not tell the old session to go on, since it
+no longer has a marker and a retried land can start under it. Under `--auto`, editing the
+ticket after a BLOCK does this by itself.
+
 If every open slice is parked and nothing is running, the dispatcher says so and
 stops instead of sleeping in a circle. The run ends with a list of what is parked and
 why, and the command that picks the run up again, and exits non-zero. Every attempt's
@@ -131,7 +167,10 @@ from then on runs the new one. Restart it when nothing is landing.
 takes a land lock and a dispatcher's gate run takes a gate lock, both in the common
 git dir, so the runs wait for each other ("waiting for ticket/41's land (pid …)")
 instead of landing into one checkout at once or running their gates on top of each
-other. A lock whose holder has exited is taken over. A gate with `retries` re-runs
+other. When another run lands while a slice is being gated or reviewed, the
+dispatcher rebases it and gates it again on its own (twice at most), reviewing it
+again only if the new commits touched its files. "rebasing again" needs nothing from
+you. A lock whose holder has exited is taken over. A gate with `retries` re-runs
 after a failure; a slice that passes only on a retry lands, and the run's summary
 names it as flaky.
 
@@ -139,6 +178,31 @@ names it as flaky.
 report names the launcher, because that is the thing to look at: `warp` starts
 sessions through a shell hook and a marker file, everything else carries the command
 itself.
+
+## Someone else's worktree
+
+Taking over a run, or cleaning up after one, is where work gets lost: a session read
+a hand re-port's rebase as a leftover, aborted it and removed the worktree, and the
+unstaged resolutions were gone.
+
+- Never `git rebase --abort`, `git reset --hard`, or remove a slice worktree you did
+  not start.
+- A rebase in progress with no session running may be someone's unstaged work. Ask
+  before touching it.
+- `git worktree list` shows a held worktree as `locked`; `-v` shows who and why.
+- Before working in a slice worktree by hand, hold it, and release it after:
+
+  ```sh
+  ./scripts/azelf hold 12 --why "re-porting onto #11"
+  ./scripts/azelf release 12
+  ```
+
+  While it is held the dispatcher does not land, relaunch or rebase it (it says so,
+  and the run waits for it), `slice-land.sh` refuses it, no session opens in it, and
+  `git worktree remove` refuses it. Once released, a branch you moved retries the land.
+- A worktree re-added by hand has none of the provisioned files: `./scripts/azelf
+  provision 12` copies what is missing, installs, and rewrites the ticket brief,
+  without launching anything.
 
 ## Landing by hand
 
