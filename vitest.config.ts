@@ -14,5 +14,9 @@ export default defineConfig({
   // The tests under tests/scripts run the real shell scripts in a temp
   // consumer, and every config read starts bun. They take one to three
   // seconds alone and far longer on a busy machine: tests/limits.ts.
-  test: { testTimeout: TEST_LIMIT_MS, hookTimeout: HOOK_LIMIT_MS },
+  test: {
+    testTimeout: TEST_LIMIT_MS,
+    hookTimeout: HOOK_LIMIT_MS,
+    setupFiles: ["./tests/setup.ts"],
+  },
 });
