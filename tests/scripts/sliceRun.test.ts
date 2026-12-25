@@ -15,6 +15,7 @@ import {
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { WAIT_LIMIT_MS, WAIT_POLLS } from "../limits";
 import {
   AZELF,
   type Consumer,
@@ -243,7 +244,7 @@ describe("the round line", () => {
     await d.until(/0 running[^\n]*land one to advance/);
     expect(Date.now() - stoppedAt).toBeLessThan(3_500);
     expect(printedAt().length).toBe(before + 1);
-  }, 60_000);
+  });
 });
 
 /**
@@ -284,7 +285,7 @@ describe("the DB lock block", () => {
     expect(
       roundOf(out, "DB lock free") - roundOf(out, "DB lock held by:"),
     ).toBeGreaterThanOrEqual(3);
-  }, 60_000);
+  });
 
   it("is printed again when the lock is claimed again after it freed", async () => {
     const fx = holding();
@@ -298,7 +299,7 @@ describe("the DB lock block", () => {
 
     expect(count(d.output(), "DB lock held by:")).toBe(2);
     expect(count(d.output(), "DB lock free")).toBe(1);
-  }, 60_000);
+  });
 
   it("is never said free when it was never held", async () => {
     const fx = holding();
@@ -307,7 +308,7 @@ describe("the DB lock block", () => {
     await new Promise((r) => setTimeout(r, 2_500));
     // The header says "DB lock: free"; no round says anything about it.
     expect(d.output()).not.toMatch(/\[round \d+\] DB lock/);
-  }, 60_000);
+  });
 });
 
 /**
@@ -341,7 +342,7 @@ describe("a tracker that stops answering", () => {
     expect(count(d.output(), "couldn't read")).toBe(1);
     expect(count(d.output(), "answers again")).toBe(1);
     expect(git(c.main, "log", "-1", "--format=%s")).toBe("feat: a");
-  }, 60_000);
+  });
 
   describe("at the start", () => {
     const UNREACHABLE =
@@ -361,7 +362,7 @@ describe("a tracker that stops answering", () => {
       await d.until("--once: stopping here.");
       expect(await d.exited).toBe(0);
       expect(count(d.output(), "tracker unreachable")).toBe(1);
-    }, 60_000);
+    });
 
     it("under -y stops at the ceiling with one line and exit 75, no stack", () => {
       c = makeConsumer({ worktrees: [40] });
@@ -373,7 +374,7 @@ describe("a tracker that stops answering", () => {
       expect(r.out).toMatch(UNREACHABLE);
       expect(r.out).toContain("✗ tracker unreachable");
       expect(r.out).not.toMatch(/^\s+at /m);
-    }, 60_000);
+    });
 
     it("without -y says it at once, exit 75", () => {
       c = makeConsumer({ worktrees: [40] });
@@ -383,7 +384,7 @@ describe("a tracker that stops answering", () => {
       expect(r.out).toMatch(UNREACHABLE);
       expect(r.out).not.toContain("trying again");
       expect(r.out).not.toMatch(/^\s+at /m);
-    }, 60_000);
+    });
   });
 
   it("stops after the outage ceiling, names what is still running, and says how to resume", async () => {
@@ -406,7 +407,7 @@ describe("a tracker that stops answering", () => {
     expect(out).toContain(
       "To pick the run up again:\n\n    ./scripts/azelf run -y --interval 1 40\n",
     );
-  }, 60_000);
+  });
 
   it("does not start a landed ticket whose close failed, and closes it itself", async () => {
     c = makeConsumer({ worktrees: [40, 41], remote: true, agent: ["true"] });
@@ -441,7 +442,7 @@ describe("a tracker that stops answering", () => {
     // Its worktree and branch went with the land: nothing is left to finish.
     expect(existsSync(join(c.main, ".git", "azelf-landed-40.txt"))).toBe(false);
     expect(d.output()).not.toContain("prepping #40");
-  }, 60_000);
+  });
 });
 
 /**
@@ -743,7 +744,7 @@ describe("what the run log says after a land", () => {
     commitIn(c.wt(41), "a.txt", "a\nb\n", "feat: more a");
     await d.until(/(\[round \d+\] 1 running[\s\S]*){4}/);
     expect(d.output()).not.toContain("editing the same files");
-  }, 60_000);
+  });
 
   it("still warns for a slice that was open when the other landed", async () => {
     c = makeConsumer({ worktrees: [40, 41], remote: true, agent: ["true"] });
@@ -760,7 +761,7 @@ describe("what the run log says after a land", () => {
     // Both added a.txt with different text: the open one meets a conflict at
     // its rebase, and the report says so — the base stands in for the landed.
     expect(d.output()).toContain("⚠ slices will conflict at the land");
-  }, 60_000);
+  });
 
   it("reads a finished slice behind another land as to land, not blocked", () => {
     c = makeConsumer({ worktrees: [40, 41], remote: true });
@@ -825,7 +826,7 @@ describe("a session whose turn is over", () => {
     sh(c.wt(40), "./scripts/slice-done.sh");
     expect(existsSync(join(c.wt(40), ".slice-finished"))).toBe(false);
     await d.until("✓ closed #40");
-  }, 60_000);
+  });
 
   it("says a stuck session is stuck, with the first line of its report", async () => {
     c = finished();
@@ -842,7 +843,7 @@ describe("a session whose turn is over", () => {
         40,
       )}/.slice-finished — a person takes it from here`,
     );
-  }, 60_000);
+  });
 
   // A run that ends (--once here, a signal in the next test) says
   // at the end what is still waiting, and what releases it.
@@ -880,7 +881,7 @@ describe("a session whose turn is over", () => {
     expect(d.output()).toContain(
       "To pick the run up again:\n\n    ./scripts/azelf run -y --interval 30 40",
     );
-  }, 60_000);
+  });
 });
 
 /**
@@ -919,7 +920,7 @@ describe("the wrapper passes signals on", () => {
       // exits only once the dispatcher has.
       expect(d.output()).toContain("── waiting for you (1)");
       expect(existsSync(claimOf(c, "40"))).toBe(false);
-    }, 60_000);
+    });
   }
 
   /**
@@ -944,7 +945,7 @@ describe("the wrapper passes signals on", () => {
     d = startAzelf(c, ["run", "-y", "--no-review", "--interval", "30", "40"], {
       group: true,
     });
-    const deadline = Date.now() + 20_000;
+    const deadline = Date.now() + WAIT_LIMIT_MS;
     while (!existsSync(started) && Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 50));
     }
@@ -956,7 +957,7 @@ describe("the wrapper passes signals on", () => {
     expect(d.output()).toContain("SIGINT — stopping after this round.");
     expect(d.output()).toContain("To pick the run up again:");
     expect(existsSync(claimOf(c, "40"))).toBe(false);
-  }, 60_000);
+  });
 
   /**
    * `provision` and `push-main` run bash: a stand-in on PATH that records
@@ -977,7 +978,7 @@ describe("the wrapper passes signals on", () => {
       d = startAzelf(c, args, {
         env: { PATH: `${bin}:${process.env.PATH}` },
       });
-      const deadline = Date.now() + 10_000;
+      const deadline = Date.now() + WAIT_LIMIT_MS;
       while (!existsSync(pidFile) && Date.now() < deadline) {
         await new Promise((r) => setTimeout(r, 50));
       }
@@ -994,7 +995,7 @@ describe("the wrapper passes signals on", () => {
         }
       })();
       expect(alive).toBe(false);
-    }, 30_000);
+    });
   }
 });
 
@@ -1052,7 +1053,7 @@ describe("a quiet session", () => {
     await d.until("1 running · 0 blocked · 1 open");
     await d.stop();
     expect(d.output()).not.toContain("── quiet (");
-  }, 60_000);
+  });
 
   it("is not quiet while its transcript moves, and names the transcript when it stops", () => {
     c = quietOne();
@@ -1115,13 +1116,12 @@ describe("keepAwake", () => {
       expect(pgrep()).not.toBe("");
 
       await d.stop();
-      const deadline = Date.now() + 5000;
+      const deadline = Date.now() + WAIT_LIMIT_MS;
       while (pgrep() && Date.now() < deadline) {
         await new Promise((r) => setTimeout(r, 100));
       }
       expect(pgrep()).toBe("");
     },
-    60_000,
   );
 
   it("is off with keepAwake: false, and for --once", () => {
@@ -1144,8 +1144,8 @@ describe("the run says when the Mac sleeps", () => {
   const ASLEEP = "this Mac was asleep";
   const count = (part: string) => (d?.output() ?? "").split(part).length - 1;
   const rounds = () => (d?.output().match(/\[round \d+\]/g) ?? []).length;
-  const waitFor = async (what: string, ok: () => boolean, ms = 20_000) => {
-    const end = Date.now() + ms;
+  const waitFor = async (what: string, ok: () => boolean) => {
+    const end = Date.now() + WAIT_LIMIT_MS;
     while (!ok()) {
       if (Date.now() > end) {
         throw new Error(`timed out waiting for ${what}:\n${d?.output()}`);
@@ -1179,7 +1179,6 @@ describe("the run says when the Mac sleeps", () => {
         "the run and its sessions pause until it wakes. Keep the lid open, or plug it in.",
       );
     },
-    60_000,
   );
 
   it.runIf(process.platform === "darwin")(
@@ -1203,7 +1202,6 @@ describe("the run says when the Mac sleeps", () => {
       writeFileSync(power, PMSET_BATTERY);
       await waitFor("the second battery line", () => count(BATTERY_LINE) === 2);
     },
-    60_000,
   );
 
   it("is not said for --once", () => {
@@ -1235,7 +1233,7 @@ describe("the run says when the Mac sleeps", () => {
     );
     await twoMoreRounds();
     expect(count(ASLEEP)).toBe(1);
-  }, 60_000);
+  });
 });
 
 /**
@@ -1299,7 +1297,7 @@ describe("which overlaps will conflict", () => {
     await d.until("⚠ slices are editing the same files");
     commitIn(c.wt(41), "n.txt", "1b\n2\n3\n4\n5b\n", "feat: 41 again");
     await d.until("⚠ slices will conflict at the land\n     #40 #41  n.txt");
-  }, 60_000);
+  });
 
   // Before 2.38 git has no `merge-tree --write-tree`. A `git` first on PATH
   // that refuses the flag the way an old one does, and is the real one for
@@ -1499,7 +1497,7 @@ echo "VERDICT: PASS"`,
       // The checkout did not move, and the export is gone.
       expect(existsSync(join(fx.root, "frontend", "new.txt"))).toBe(false);
       expect(existsSync(dir as string)).toBe(false);
-    }, 60_000);
+    });
 
     it("one level with origin reaches the agent as itself", () => {
       const { fx } = withClone();
@@ -1509,7 +1507,7 @@ echo "VERDICT: PASS"`,
       expect(specPrompt(fx)).toMatch(
         /\/frontend has origin's head \([0-9a-f]{12}\)\./,
       );
-    }, 60_000);
+    });
 
     it("one that cannot be fetched is used as it is, and the prompt says it may be behind", () => {
       const { fx, origin } = withClone();
@@ -1520,7 +1518,7 @@ echo "VERDICT: PASS"`,
       expect(specPrompt(fx)).toContain(
         "/frontend may be behind origin (the fetch failed)",
       );
-    }, 60_000);
+    });
 
     it("the standards review gets no directories, and is told of none", () => {
       const { fx } = withClone();
@@ -1531,7 +1529,7 @@ echo "VERDICT: PASS"`,
           .split("\n")
           .sort(),
       ).toEqual(["spec 1", "standards 0"]);
-    }, 60_000);
+    });
   });
 
   it("the spec review is told of .slice-refs.md only when the worktree has it", () => {
@@ -1554,7 +1552,7 @@ echo "VERDICT: PASS"`,
     };
     expect(reviewed(true)).toContain(SENTENCE);
     expect(reviewed(false)).not.toContain(SENTENCE);
-  }, 60_000);
+  });
 
   it("the config refuses a directory that is not there", () => {
     c = makeConsumer({ configExtra: 'reviewReadDirs: ["../nope"],' });
@@ -1841,7 +1839,7 @@ describe("a slice that lands onto a sibling's files", () => {
     expect(prompt).toContain("+top GUARD-LINE");
     expect(prompt).toContain(" (d) something the landed work below set up");
     expect(prompt).toContain("BLOCK only for (a), (c) or (d)");
-  }, 60_000);
+  });
 
   it("writes the note with review off", async () => {
     const fx = siblings({}, [40, 41]);
@@ -1856,7 +1854,7 @@ describe("a slice that lands onto a sibling's files", () => {
     d = startDispatcher(fx, ["-y", "--interval", "1", "40", "41"]);
     await d.until("noted in #41's worktree: .slice-landed.md");
     expect(existsSync(join(fx.wt(41), ".slice-landed.md"))).toBe(true);
-  }, 60_000);
+  });
 
   it("says the rebase goes through when it does", async () => {
     const fx = siblings({}, [40, 41]);
@@ -1877,7 +1875,7 @@ describe("a slice that lands onto a sibling's files", () => {
       `A rebase onto main goes through cleanly (checked at ${at}, committed work only).`,
     );
     expect(note).not.toContain("Rebasing now conflicts");
-  }, 60_000);
+  });
 
   // Both on the line "top": the rebase at 41's land would stop there.
   it("says the rebase conflicts, and in which files, when it does", async () => {
@@ -1907,7 +1905,7 @@ describe("a slice that lands onto a sibling's files", () => {
       "Your .slice-baseline is on 0123456789ab; the base has moved since.",
     );
     expect(note).not.toContain("goes through cleanly");
-  }, 60_000);
+  });
 
   it("says neither on a git without merge-tree --write-tree", async () => {
     const fx = siblings({}, [40, 41]);
@@ -1943,7 +1941,7 @@ exec ${realGit} "$@"
     expect(note).toContain("- shared.txt");
     expect(note).not.toContain("Rebasing now conflicts");
     expect(note).not.toContain("goes through cleanly");
-  }, 60_000);
+  });
 
   it("shows nothing to a slice that was prepped after the land", async () => {
     const fx = siblings({ review: RECORD, agent: ["true"] }, [40]);
@@ -1964,7 +1962,7 @@ exec ${realGit} "$@"
     expect(specPrompts(fx)[1]).not.toContain("LANDED WHILE");
     expect(existsSync(join(fx.wt(41), ".slice-landed.md"))).toBe(false);
     expect(d.output()).not.toContain("noted in");
-  }, 60_000);
+  });
 });
 
 /**
@@ -2095,7 +2093,7 @@ describe("new tests run against the base", () => {
     );
     expect(specPrompt(fx)).not.toContain("NEW TESTS");
     noThrowaway(fx);
-  }, 60_000);
+  });
 });
 
 /**
@@ -2108,7 +2106,7 @@ describe("the two review axes", () => {
     "-c",
     `case "$1" in *"coding standards"*) me=standards other=spec ;; *) me=spec other=standards ;; esac
 touch ../started-$me
-for _ in $(seq 100); do [ -f ../started-$other ] && break; sleep 0.1; done
+for _ in $(seq ${WAIT_POLLS}); do [ -f ../started-$other ] && break; sleep 0.1; done
 [ -f ../started-$other ] && echo saw >> ../saw-$me
 case $me in spec) ${spec} ;; standards) ${standards} ;; esac`,
     "reviewer",
@@ -2142,7 +2140,7 @@ case $me in spec) ${spec} ;; standards) ${standards} ;; esac`,
       /### Spec\n\nSPEC-SAID\nVERDICT: PASS\n\n### Standards\n\nSTANDARDS-SAID/,
     );
     expect(git(fx.main, "log", "-1", "--format=%s")).toBe("feat: a");
-  }, 60_000);
+  });
 
   it("standards failing leaves the spec's report, and it lands", () => {
     const { fx, report } = landed(
@@ -2152,7 +2150,7 @@ case $me in spec) ${spec} ;; standards) ${standards} ;; esac`,
     expect(report()).toContain("SPEC-SAID");
     expect(report()).toContain("(standards review did not return — skipped)");
     expect(git(fx.main, "log", "-1", "--format=%s")).toBe("feat: a");
-  }, 60_000);
+  });
 
   it("the spec failing leaves the standards' report, and parks as a review that could not run", () => {
     const { fx, r, report } = landed(
@@ -2164,7 +2162,7 @@ case $me in spec) ${spec} ;; standards) ${standards} ;; esac`,
     );
     expect(report()).toContain("STANDARDS-SAID");
     expect(git(fx.main, "log", "-1", "--format=%s")).toBe("init");
-  }, 60_000);
+  });
 });
 
 describe("slice-session.sh and .slice-refs.md", () => {
@@ -2205,7 +2203,7 @@ describe("slice-session.sh and .slice-refs.md", () => {
     expect(refs).toContain("EIGHT-BODY");
     expect(prompt).toContain(SENTENCE);
     expect(git(fx.wt(40), "status", "--porcelain")).toBe("");
-  }, 60_000);
+  });
 
   it("the ticket's own comments go in .slice-ticket.md, with no file when it names nothing", () => {
     const fx = session(true);
@@ -2224,7 +2222,7 @@ describe("slice-session.sh and .slice-refs.md", () => {
     expect(ticket).toContain("### alex, then\n\nDO-NOT-TOUCH-THAT-FILE");
     expect(existsSync(refsFile(fx))).toBe(false);
     expect(prompt).not.toContain(".slice-refs.md");
-  }, 60_000);
+  });
 
   it("a name that cannot be read does not stop the prep", () => {
     const fx = session(true);
@@ -2237,7 +2235,7 @@ describe("slice-session.sh and .slice-refs.md", () => {
     const refs = readFileSync(refsFile(fx), "utf8");
     expect(refs).toContain("could not be read: HTTP 404: Not Found");
     expect(refs).toContain("NINE-BODY");
-  }, 60_000);
+  });
 
   it("a tracker without thread: no file, and no sentence", () => {
     const fx = session(false);
@@ -2247,7 +2245,7 @@ describe("slice-session.sh and .slice-refs.md", () => {
 
     expect(existsSync(refsFile(fx))).toBe(false);
     expect(prompt).not.toContain(".slice-refs.md");
-  }, 60_000);
+  });
 
   it("nothing named: an old file goes, and no sentence", () => {
     const fx = session(true);
@@ -2258,7 +2256,7 @@ describe("slice-session.sh and .slice-refs.md", () => {
 
     expect(existsSync(refsFile(fx))).toBe(false);
     expect(prompt).not.toContain(".slice-refs.md");
-  }, 60_000);
+  });
 
   it("where git does not ignore it: no file, and the hint", () => {
     const fx = session(true);
@@ -2276,7 +2274,7 @@ describe("slice-session.sh and .slice-refs.md", () => {
     expect(out).toContain("no .slice-refs.md: git does not ignore it here yet");
     expect(prompt).not.toContain(".slice-refs.md");
     expect(git(fx.wt(40), "status", "--porcelain")).toBe("");
-  }, 60_000);
+  });
 });
 
 describe("slice-session.sh and .slice-parent.md", () => {
@@ -2464,7 +2462,7 @@ describe("the disk floor and a failed prep", () => {
     expect(out).toContain("lower minFreeDiskGb in slice.config.ts");
     expect(await d.exited).toBe(1);
     expect(existsSync(c.wt(40))).toBe(false);
-  }, 60_000);
+  });
 
   it("removes a worktree its failed prep created, every time, and keeps the branch", async () => {
     c = makeConsumer({
@@ -2484,7 +2482,7 @@ describe("the disk floor and a failed prep", () => {
     expect(existsSync(c.wt(40))).toBe(false);
     expect(git(c.main, "worktree", "list")).not.toContain("ticket-40");
     expect(git(c.main, "branch", "--list", "ticket/40")).toContain("ticket/40");
-  }, 60_000);
+  });
 
   it("never removes a worktree that was there before the prep", () => {
     c = makeConsumer({ worktrees: [40], agent: ["true"] });
@@ -2519,8 +2517,8 @@ describe("a session that crashed", () => {
       spawnSync("bash", ["-c", "echo $$"], { encoding: "utf8" }).stdout.trim(),
     );
 
-  const waitFor = async (what: string, ok: () => boolean, ms = 30_000) => {
-    const end = Date.now() + ms;
+  const waitFor = async (what: string, ok: () => boolean) => {
+    const end = Date.now() + WAIT_LIMIT_MS;
     while (!ok()) {
       if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
       await new Promise((r) => setTimeout(r, 100));
@@ -2639,7 +2637,7 @@ describe("a session that crashed", () => {
     } finally {
       spawnSync("pkill", ["-f", `sleep ${tag}`]);
     }
-  }, 60_000);
+  });
 
   it("still lands a slice that committed everything and closed its session", () => {
     c = makeConsumer({ worktrees: [40], remote: true, agent: ["true"] });
@@ -2679,7 +2677,7 @@ describe("a start the Mac slept on", () => {
     // Gone without coming up: launched again, as before.
     writeFileSync(join(fx.root, "wake"), "");
     await d.until(/started #40[\s\S]*started #40/);
-  }, 60_000);
+  });
 
   it("counts one started by hand in the main checkout", () => {
     c = makeConsumer({ worktrees: [40], remote: true });
@@ -2711,8 +2709,8 @@ describe("a start the Mac slept on", () => {
  * and its agent then idles as a REPL would, until something ends it.
  */
 describe("a session waiting on a lock that frees", () => {
-  const waitFor = async (what: string, ok: () => boolean, ms = 30_000) => {
-    const end = Date.now() + ms;
+  const waitFor = async (what: string, ok: () => boolean) => {
+    const end = Date.now() + WAIT_LIMIT_MS;
     while (!ok()) {
       if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
       await new Promise((r) => setTimeout(r, 100));
@@ -2738,6 +2736,9 @@ describe("a session waiting on a lock that frees", () => {
       remote: true,
       agent: ["bash", "-c", agent, "agent"],
       launch: true,
+      // The relaunched session is over within a round or so, and its land
+      // waits for the window to end.
+      startingGraceMs: 1_000,
     });
     c = fx;
     sh(fx.wt(44), "./scripts/db-lock.sh claim");
@@ -2784,7 +2785,7 @@ describe("a session waiting on a lock that frees", () => {
     expect(readFileSync(join(fx.root, "relaunched"), "utf8")).toContain(
       "already has work from an earlier session of this ticket",
     );
-  }, 60_000);
+  });
 
   it("does not end a session whose worktree changes every round", async () => {
     const fx = waiting(
@@ -2807,7 +2808,7 @@ describe("a session waiting on a lock that frees", () => {
 
     expect(d.output()).not.toContain("ending its session");
     expect(idling()).toBe(true);
-  }, 60_000);
+  });
 
   it("without --auto, says once that the lock is free and leaves the session alone", async () => {
     const fx = waiting("while :; do sleep 1; done");
@@ -2826,7 +2827,7 @@ describe("a session waiting on a lock that frees", () => {
     expect(d.output().split(TOLD).length - 1).toBe(1);
     expect(d.output()).not.toContain("ending its session");
     expect(idling()).toBe(true);
-  }, 60_000);
+  });
 });
 
 /**
@@ -2894,7 +2895,7 @@ describe("a hand fix in progress", () => {
     expect(git(c.main, "log", "--format=%s", "-3")).toBe(
       "feat: a\nmain: b\nmain: a",
     );
-  }, 60_000);
+  });
 
   it("names the dead dispatcher whose resolver left the rebase", () => {
     c = midRebase();
@@ -2981,7 +2982,7 @@ describe("azelf changing under a running dispatcher", () => {
     await d.until(/6383445 from now on[\s\S]*(\[round \d+\][\s\S]*){3}/);
 
     expect(d.output().split(CHANGED).length - 1).toBe(1);
-  }, 60_000);
+  });
 });
 
 /**
@@ -3803,7 +3804,7 @@ describe("a parked slice", () => {
       "feat: a\nfix: fixed.txt\ninit",
     );
     expect(readFileSync(c.closeFile, "utf8")).toContain("40\n");
-  }, 60_000);
+  });
 
   it("rebases a land that lost the fast-forward race again, and lands it", () => {
     // The gate stands in for another dispatcher: the first time it runs, it
@@ -3892,7 +3893,7 @@ git status --porcelain > ../status-seen`;
     expect(report).toMatch(
       /## Attempt 1 — [\d-]+ \d\d:\d\d\n\n### Spec\n[\s\S]*VERDICT: BLOCK[\s\S]*## Attempt 2 — [\d-]+ \d\d:\d\d\n\n### Spec\n[\s\S]*VERDICT: PASS/,
     );
-  }, 60_000);
+  });
 
   it("a new comment after a BLOCK counts as an edit, and both the session and the review read it", async () => {
     const review = `printf "%s" "$1" >> ../review-prompts
@@ -3921,7 +3922,7 @@ case "$1" in *CORRECTED*) echo "VERDICT: PASS" ;; *) echo "VERDICT: BLOCK" ;; es
       "CORRECTED: as it is",
     );
     expect(git(c.main, "log", "-1", "--format=%s")).toBe("feat: a");
-  }, 60_000);
+  });
 
   it("comments that cannot be read do not read as an edit", async () => {
     const { c, d } = parkedRun(
@@ -3937,7 +3938,7 @@ case "$1" in *CORRECTED*) echo "VERDICT: PASS" ;; *) echo "VERDICT: BLOCK" ;; es
     c.setTicket("40", { unreadable: true });
     await d.until(seen("[round", 3));
     expect(d.output()).not.toContain("the ticket was edited since the BLOCK");
-  }, 60_000);
+  });
 
   it("a review that could not run has no finding: an edited ticket reviews again", async () => {
     const review = `case "$1" in *FIXED*) echo "VERDICT: PASS" ;; *) echo "no reviewer" >&2; exit 1 ;; esac`;
@@ -3959,7 +3960,7 @@ case "$1" in *CORRECTED*) echo "VERDICT: PASS" ;; *) echo "VERDICT: BLOCK" ;; es
 
     expect(d.output()).not.toContain("starting #40");
     expect(git(c.main, "log", "-1", "--format=%s")).toBe("feat: a");
-  }, 60_000);
+  });
 
   it("azelf relaunch opens a session for a parked slice in the running dispatcher", async () => {
     // Red until the session has run: it leaves ../ok next to the worktree.
@@ -3991,7 +3992,7 @@ case "$1" in *CORRECTED*) echo "VERDICT: PASS" ;; *) echo "VERDICT: BLOCK" ;; es
     expect(readFileSync(join(c.root, "events"), "utf8")).toBe("session\n");
     expect(count(d.output(), RED)).toBe(1);
     expect(git(c.main, "log", "-1", "--format=%s")).toBe("feat: a");
-  }, 60_000);
+  });
 
   it("does not stop the run while a parked slice is due a retry", () => {
     // No session holds the run open here: 42's land is what moves main, in
@@ -4037,7 +4038,7 @@ case "$1" in *CORRECTED*) echo "VERDICT: PASS" ;; *) echo "VERDICT: BLOCK" ;; es
     azelfRetry(c, "40");
     await d.until(LANDED);
     expect(git(c.main, "log", "-1", "--format=%s")).toBe("feat: a");
-  }, 60_000);
+  });
 
   /**
    * consumer-b's Backend #246: the account was out of Actions minutes, no CI
@@ -4086,7 +4087,7 @@ case "$1" in *CORRECTED*) echo "VERDICT: PASS" ;; *) echo "VERDICT: BLOCK" ;; es
     azelfRetry(fx, "40");
     await d.until(LANDED);
     expect(git(fx.main, "log", "-1", "--format=%s")).toBe("feat: a");
-  }, 60_000);
+  });
 
   it("says at the end that a slice waits for CI, not for a fix", () => {
     const { fx } = ciDown([40]);
@@ -4118,7 +4119,7 @@ case "$1" in *CORRECTED*) echo "VERDICT: PASS" ;; *) echo "VERDICT: BLOCK" ;; es
 
     expect(await d.exited).toBe(0);
     expect(d.output()).not.toContain("── parked");
-  }, 60_000);
+  });
 
   it("does not relaunch a slice --auto read as finished once it has parked", async () => {
     // No slice-done.sh: under --auto, commits and no session read as done.
@@ -4137,7 +4138,7 @@ case "$1" in *CORRECTED*) echo "VERDICT: PASS" ;; *) echo "VERDICT: BLOCK" ;; es
     expect(d.output()).not.toContain("starting #40");
     expect(d.output()).not.toContain("prepping #40");
     expect(count(d.output(), RED)).toBe(1);
-  }, 60_000);
+  });
 
   it("retries red gates twice as main moves, then stays parked", async () => {
     const { c, d } = parkedRun({ gate: ["false"] });
@@ -4159,7 +4160,7 @@ case "$1" in *CORRECTED*) echo "VERDICT: PASS" ;; *) echo "VERDICT: BLOCK" ;; es
     );
     expect(count(d.output(), RED)).toBe(3);
     expect(count(d.output(), "staying parked")).toBe(1);
-  }, 60_000);
+  });
 });
 
 /**
@@ -4397,7 +4398,7 @@ describe("a config edited under a running dispatcher", () => {
     touch(2);
     await d.until(/(after this run started[\s\S]*){2}/);
     expect(said()).toBe(2);
-  }, 60_000);
+  });
 });
 
 /**
@@ -4504,7 +4505,7 @@ exit 1
       )} --branch main`,
     );
     expect(existsSync(join(fx.main, RECORD))).toBe(false);
-    expect(r.code).toBe(0);
+    expect(r.code, r.ending).toBe(0);
   });
 
   it("stops before the next land on a red run, with its URL and the command to go on", () => {
@@ -4516,7 +4517,7 @@ exit 1
     });
     const sha = head(fx);
 
-    expect(git(fx.main, "log", "-1", "--format=%s")).toBe("feat: 40");
+    expect(git(fx.main, "log", "-1", "--format=%s"), r.ending).toBe("feat: 40");
     expect(r.out).toContain(
       `  ✗ CI on main at ${sha} (#40's land): \`Tests\` ended in failure — https://github.com/acme/app/actions/runs/12`,
     );
@@ -4526,7 +4527,7 @@ exit 1
     expect(r.out).toMatch(
       /Fix main, then pick the run up again:\n\n {4}\S.* run -y --interval 1 41\n/,
     );
-    expect(r.code).toBe(1);
+    expect(r.code, r.ending).toBe(1);
   });
 
   it("judges a run cancelled by its own next land with that land's run", async () => {
@@ -4550,7 +4551,7 @@ exit 1
     );
     expect(d.output()).not.toContain("stopping:");
     expect(existsSync(join(fx.main, RECORD))).toBe(false);
-  }, 60_000);
+  });
 
   it("leaves a run cancelled by someone else's push to the next run on main", async () => {
     const { fx, env, runs } = ciAfter([40]);
@@ -4573,7 +4574,7 @@ exit 1
       )}) — the next run on main decides`,
     );
     expect(existsSync(join(fx.main, RECORD))).toBe(false);
-  }, 60_000);
+  });
 
   it("notes a run that never started, in GitHub's words, and stops nothing", () => {
     const { fx, env, runs, world } = ciAfter([40, 41]);
@@ -4593,7 +4594,7 @@ exit 1
       env,
     });
 
-    expect(git(fx.main, "log", "-1", "--format=%s")).toBe("feat: 41");
+    expect(git(fx.main, "log", "-1", "--format=%s"), r.ending).toBe("feat: 41");
     expect(r.out).toMatch(
       /CI on main at [0-9a-f]{7} \(#40's land\): `Tests` did not start — GitHub: "out of minutes"/,
     );
@@ -4604,7 +4605,7 @@ exit 1
     expect(r.out).toContain(
       "landed without CI: #40 — see .slice-reviews/landed-without-ci.md",
     );
-    expect(r.code).toBe(0);
+    expect(r.code, r.ending).toBe(0);
   });
 
   it("notes a land whose run did not appear before the deadline", () => {
@@ -4618,7 +4619,7 @@ exit 1
     expect(readFileSync(join(fx.main, RECORD), "utf8")).toContain(
       `· #40 · main at ${sha} · not run: CI on main: Tests (no run on main after 0.05 minutes)\n`,
     );
-    expect(r.code).toBe(0);
+    expect(r.code, r.ending).toBe(0);
   });
 
   it("reads nothing under --no-ci, and notes the land", () => {
@@ -4631,7 +4632,7 @@ exit 1
       "  CI after each land: off (--no-ci) — each land is noted in .slice-reviews/landed-without-ci.md.",
     );
     expect(r.out).not.toContain("the flag changes nothing");
-    expect(git(fx.main, "log", "-1", "--format=%s")).toBe("feat: 40");
+    expect(git(fx.main, "log", "-1", "--format=%s"), r.ending).toBe("feat: 40");
     expect(calls()).not.toContain("run list");
     expect(readFileSync(join(fx.main, RECORD), "utf8")).toMatch(
       /^- .* · #40 · main at [0-9a-f]{7} · not run: CI after the land: Tests \(--no-ci\)$/m,
@@ -4651,7 +4652,7 @@ exit 1
     expect(out.indexOf("(#40's land): `Tests` passed")).toBeGreaterThan(
       out.indexOf("waiting for CI on main for #40"),
     );
-  }, 60_000);
+  });
 
   it("stops waiting on Ctrl-C, and says where to read what it did not", async () => {
     const { fx, env, runs } = ciAfter([40]);
@@ -4668,7 +4669,7 @@ exit 1
         "main",
       )} --branch main shows it`,
     );
-  }, 60_000);
+  });
 
   it("the config refuses no workflow, and a deadline that is not positive", () => {
     for (const [value, said] of [
@@ -4824,7 +4825,7 @@ describe("exclusiveLockLabel", () => {
       d.output().split("waiting on it: #44").length - 1,
       "said once, not every round",
     ).toBe(1);
-  }, 60_000);
+  });
 
   it("is refused with no exclusiveLockPaths to protect", () => {
     c = makeConsumer({ configExtra: 'exclusiveLockLabel: "db",' });
@@ -4888,7 +4889,7 @@ describe("a red gate's whole output", () => {
     expect(log).toContain("RED-PART-NAME");
     expect(log).toContain("row 40");
     expect(git(fx.wt(40), "status", "--porcelain")).toBe("");
-  }, 60_000);
+  });
 
   it("writes nothing when it was all shown", () => {
     const { fx, r } = gateRun(["bash", "-c", 'echo "short"; exit 1']);
@@ -4897,7 +4898,7 @@ describe("a red gate's whole output", () => {
     expect(r.out).toContain("short");
     expect(r.out).not.toContain("whole output");
     expect(existsSync(logOf(fx))).toBe(false);
-  }, 60_000);
+  });
 
   it("writes nothing where git does not ignore it, and the gate still reports", () => {
     const fx = makeConsumer({ worktrees: [40], gate: LONG });
@@ -4916,7 +4917,7 @@ describe("a red gate's whole output", () => {
     expect(r.out).not.toContain("whole output");
     expect(existsSync(logOf(fx))).toBe(false);
     expect(git(fx.wt(40), "status", "--porcelain")).toBe("");
-  }, 60_000);
+  });
 });
 
 describe("--gates --keep-going", () => {
@@ -4950,7 +4951,7 @@ describe("--gates --keep-going", () => {
     expect(r.code).toBe(1);
     expect(r.out).not.toContain("SECOND-RED");
     expect(readFileSync(logOf(fx), "utf8")).not.toContain("SECOND-RED");
-  }, 60_000);
+  });
 
   it("reports every red gate, and the tree stays clean", () => {
     const fx = twoRed();
@@ -4962,7 +4963,7 @@ describe("--gates --keep-going", () => {
     expect(r.out).toContain("✗ `bash -c echo SECOND-RED; exit 1` failed");
     expect(r.out).toContain("✗ #40 not landed — 2 gates are red");
     expect(git(fx.wt(40), "status", "--porcelain")).toBe("");
-  }, 60_000);
+  });
 
   it("keeps each red gate's output under its name", () => {
     const fx = twoRed();
@@ -4974,7 +4975,7 @@ describe("--gates --keep-going", () => {
     expect(log).toContain("FIRST-RED\n");
     expect(log).toContain("`bash -c echo SECOND-RED; exit 1`\n");
     expect(log).toContain("SECOND-RED\n");
-  }, 60_000);
+  });
 
   it("writes no file when every red gate was shown whole", () => {
     const fx = twoRed("echo SHORT-RED; exit 1");
@@ -4985,7 +4986,7 @@ describe("--gates --keep-going", () => {
     expect(r.out).toContain("SECOND-RED");
     expect(r.out).not.toContain("whole output");
     expect(existsSync(logOf(fx))).toBe(false);
-  }, 60_000);
+  });
 
   it("is what `azelf gates` passes on, and a flag it does not know is still refused", () => {
     const fx = twoRed();
@@ -5003,7 +5004,7 @@ describe("--gates --keep-going", () => {
     expect(verb("--keep-going", "40").stdout).toContain("2 gates are red");
     expect(verb("40", "--bogus").stdout).not.toContain("gate(s) for #40");
     expect(verb("40", "41").stdout).not.toContain("gate(s) for #40");
-  }, 60_000);
+  });
 
   it("is what the skill's slice-gates.sh passes on, from inside the worktree", () => {
     const fx = twoRed();
@@ -5019,7 +5020,7 @@ describe("--gates --keep-going", () => {
 
     expect(r.status).toBe(1);
     expect(r.stdout).toContain("2 gates are red");
-  }, 60_000);
+  });
 });
 
 /**
@@ -5081,7 +5082,7 @@ describe("the land reservation", () => {
     await d.until("1 running · 0 blocked · 1 open —");
     expect(git(fx.main, "log", "-1", "--format=%s")).toBe("feat: a");
     expect(existsSync(dirOf(fx))).toBe(false);
-  }, 60_000);
+  });
 
   it("two real runs on two slices run the gates twice, not three times", async () => {
     const fx = makeConsumer({
@@ -5110,7 +5111,7 @@ describe("the land reservation", () => {
       ["feat: a", "feat: b"],
     );
     expect(existsSync(dirOf(fx))).toBe(false);
-  }, 90_000);
+  });
 
   it("is given back after a park", () => {
     const fx = makeConsumer({ worktrees: [40], remote: true, gate: ["false"] });
@@ -5128,7 +5129,7 @@ describe("the land reservation", () => {
 
     expect(r.out).toContain("did not land");
     expect(existsSync(dirOf(fx))).toBe(false);
-  }, 60_000);
+  });
 });
 
 /**
@@ -5167,7 +5168,7 @@ describe(".slice-run-mode", () => {
     );
     expect(git(fx.main, "log", "-1", "--format=%s")).toBe("init");
     expect(git(fx.wt(40), "status", "--porcelain")).toBe("");
-  }, 60_000);
+  });
 
   it("is not written for a session told to land itself, on its command line or in its flags", () => {
     const a = open(["--self-land"]);
@@ -5183,7 +5184,7 @@ describe(".slice-run-mode", () => {
       "started without --auto",
     );
     expect(existsSync(mode(b.fx))).toBe(false);
-  }, 60_000);
+  });
 
   it("is not written where git does not ignore it, and the run still says so", () => {
     const { fx } = open();
@@ -5199,7 +5200,7 @@ describe(".slice-run-mode", () => {
     expect(r.out).toContain("was started without --auto");
     expect(r.out).not.toContain(".slice-run-mode tells it");
     expect(git(fx.wt(40), "status", "--porcelain")).toBe("");
-  }, 60_000);
+  });
 
   it("is removed by a run without --auto", () => {
     const { fx } = open();
@@ -5209,7 +5210,7 @@ describe(".slice-run-mode", () => {
 
     expect(existsSync(mode(fx))).toBe(false);
     expect(r.out).not.toContain("started without --auto");
-  }, 60_000);
+  });
 
   it("is gone when the next session starts", () => {
     const fx = makeConsumer({ worktrees: [40], remote: true, agent: ["true"] });
@@ -5219,7 +5220,7 @@ describe(".slice-run-mode", () => {
     sh(fx.main, "./scripts/slice-session.sh 40");
 
     expect(existsSync(mode(fx))).toBe(false);
-  }, 60_000);
+  });
 });
 
 describe("azelf relaunch", () => {
@@ -5304,14 +5305,14 @@ VERDICT: BLOCK is not this section's to say
     expect(run.out).not.toContain("marked done");
     expect(git(fx.main, "log", "-1", "--format=%s")).toBe("init");
     const prompt = join(fx.root, "prompt");
-    const end = Date.now() + 30_000;
+    const end = Date.now() + WAIT_LIMIT_MS;
     while (!existsSync(prompt) && Date.now() < end) {
       await new Promise((res) => setTimeout(res, 100));
     }
     expect(readFileSync(prompt, "utf8")).toContain(
       "Its finding is in .slice-reviews/last-block.md",
     );
-  }, 60_000);
+  });
 
   it("no BLOCK, no file: a PASS on the last attempt takes back an older finding", () => {
     const fx = done();
@@ -5578,7 +5579,7 @@ describe("a held worktree", () => {
     expect(out).toContain("#40 is no longer held — back in the run.");
     expect(await d.exited).toBe(0);
     expect(git(c.main, "log", "-1", "--format=%s")).toBe("feat: a");
-  }, 60_000);
+  });
 
   it("is taken and given back from the command line, and git will not remove it meanwhile", () => {
     c = makeConsumer({ worktrees: [40] });
@@ -5709,7 +5710,7 @@ describe("a slice that handed itself over", () => {
   /** What the relaunched session's agent was told, once it is over. */
   const relaunchPrompt = async (fx: Consumer) => {
     const prompt = join(fx.root, "prompt");
-    const end = Date.now() + 30_000;
+    const end = Date.now() + WAIT_LIMIT_MS;
     while (!existsSync(prompt) || existsSync(join(fx.wt(40), ".slice-live"))) {
       if (Date.now() > end) throw new Error("no relaunched session");
       await new Promise((r) => setTimeout(r, 100));
@@ -5984,7 +5985,7 @@ bun ${join(AZELF, "scripts", "slice-lock.ts")} release ${lock} --pid $$`,
       writeFileSync(go, "");
       await other.stop();
     }
-  }, 60_000);
+  });
 });
 
 /**
@@ -6182,7 +6183,7 @@ describe("a ticket for a person (humanLabel)", () => {
     c.setTicket("5", { state: "closed" });
     await d.until("prepping #3");
     await d.until("✓ prepped");
-  }, 60_000);
+  });
 
   it("stops the same way when the person's ticket is in another repo", () => {
     c = makeConsumer({ remote: true, agent: ["true"], configExtra: HUMAN });
@@ -6241,7 +6242,7 @@ describe("a blocker in another repo", () => {
     c.setTicket("acme/web#7", { ready: false, state: "closed" });
     await d.until("prepping #3");
     await d.until("✓ prepped");
-  }, 60_000);
+  });
 });
 
 /**
@@ -6507,7 +6508,7 @@ describe("a blocker only the body names stops the dispatch", () => {
     expect(r.out).not.toContain("not dispatching");
     expect(existsSync(c.wt(81))).toBe(true);
     expect(existsSync(c.wt(82))).toBe(true);
-  }, 60_000);
+  });
 
   it("a closed blocker is not a claim: the run proceeds and says nothing", () => {
     c = claimed();
@@ -6517,7 +6518,7 @@ describe("a blocker only the body names stops the dispatch", () => {
     expect(r.out).not.toContain("body says");
     expect(r.out).not.toContain("not dispatching");
     expect(existsSync(c.wt(82))).toBe(true);
-  }, 60_000);
+  });
 
   it("--sync-edges -y writes the edge, and the next plan schedules on it", () => {
     c = claimed();
@@ -6859,7 +6860,7 @@ bun ${join(AZELF, "scripts", "slice-lock.ts")} release ${lock} --pid $$`,
       writeFileSync(go, "");
       await other.stop();
     }
-  }, 60_000);
+  });
 
   it("needs a ticket from the main checkout, and says why", () => {
     c = withGates(["true"]);
@@ -6924,7 +6925,7 @@ describe("the land order after a park", () => {
 
     await d.until("#41 first — #40 is retried only because main moved");
     await d.until("✓ closed #41");
-    await d.until("✓ closed #40", 40_000);
+    await d.until("✓ closed #40");
 
     const out = d.output();
     expect(out).toContain(
@@ -6944,7 +6945,7 @@ describe("the land order after a park", () => {
     expect(git(c.main, "log", "--format=%s", "main")).toBe(
       "feat: a\nfix: fixed.txt\nfeat: b\nchore: unrelated\ninit",
     );
-  }, 90_000);
+  });
 });
 
 /**
@@ -7075,7 +7076,7 @@ describe("azelf on-base — a command on the slice's base", () => {
     expect(await exited).toBe(143);
     gone(fx);
     expect(baseline(fx)).toContain("exit: 143\n");
-  }, 30_000);
+  });
 });
 
 /**
@@ -7156,7 +7157,7 @@ describe("azelf run --parent", () => {
 
     expect(await d.exited).toBe(0);
     expect(readFileSync(c.closeFile, "utf8")).toContain("41\nLanded on main");
-  }, 60_000);
+  });
 
   it("names a child another run holds, and one that is a parent itself, once, and goes on", async () => {
     c = makeConsumer({ worktrees: [40], remote: true, agent: ["true"] });
@@ -7186,7 +7187,7 @@ describe("azelf run --parent", () => {
     expect(d.output()).not.toContain("joined");
     expect(d.output().match(/#43 is ready under #206/g)).toHaveLength(1);
     expect(d.output().match(/#44 is ready under #206/g)).toHaveLength(1);
-  }, 60_000);
+  });
 
   it("lets a child that lost its label before it started leave, and resumes by the parent alone", async () => {
     c = makeConsumer({ worktrees: [40], remote: true, agent: ["true"] });
@@ -7209,5 +7210,5 @@ describe("azelf run --parent", () => {
     expect(d.output()).toContain(
       "To pick the run up again:\n\n    ./scripts/azelf run -y --interval 1 --parent 206\n",
     );
-  }, 60_000);
+  });
 });

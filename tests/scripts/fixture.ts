@@ -16,6 +16,7 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { EXCLUDE_BLOCK } from "../../scripts/slice-init";
+import { WAIT_LIMIT_MS } from "../limits";
 
 /**
  * A throwaway consumer checkout the shell scripts can run in for real: a git
@@ -168,6 +169,12 @@ export function makeConsumer(opts: {
    * session's arguments: a start that never gets as far as its claim.
    */
   launch?: boolean | "asleep";
+  /**
+   * The start window `launch`'s launcher declares: 5 s when absent. A session
+   * that is over before a round has seen it holds its slice until the window
+   * ends, so a test that waits for such a land passes a short one.
+   */
+  startingGraceMs?: number;
 }): Consumer {
   // Resolved, because git prints worktree paths canonicalized and macOS's
   // tmpdir is a symlink.
@@ -266,7 +273,7 @@ export function makeConsumer(opts: {
   launcher: {
     name: "direct",
     starts: "command",
-    startingGraceMs: 5_000,
+    startingGraceMs: ${opts.startingGraceMs ?? 5_000},
     problem: () => null,
     open: (ss) =>
       ss.map((s) => {
@@ -541,7 +548,7 @@ export function runDispatcher(
     /** Added to its environment. */
     env?: Record<string, string>;
   } = {},
-): { code: number; out: string; stdout: string } {
+): { code: number; out: string; stdout: string; ending: string } {
   const r = spawnSync("bun", [DISPATCHER, ...args], {
     cwd: c.main,
     encoding: "utf8",
@@ -549,19 +556,23 @@ export function runDispatcher(
     env: dispatcherEnv(c, opts.env),
   });
   // `out` is stdout THEN stderr, not interleaved: `stdout` alone is what to
-  // read a last line from.
+  // read a last line from. `ending` is for an assertion's message, where the
+  // thing compared is not the output: how the run ended, and all it said.
   return {
     code: r.status ?? -1,
     out: `${r.stdout}${r.stderr}`,
     stdout: r.stdout,
+    ending: `the dispatcher ended with exit code ${r.status}${
+      r.signal ? `, by ${r.signal}` : ""
+    }${r.error ? `, ${r.error.message}` : ""}:\n${r.stdout}${r.stderr}`,
   };
 }
 
 export type Dispatcher = {
   /** Everything printed so far, both streams. */
   output: () => string;
-  /** Resolves once the output contains this, or rejects on exit or timeout. */
-  until: (want: string | RegExp, timeoutMs?: number) => Promise<void>;
+  /** Resolves once the output contains this, or rejects on exit or after WAIT_LIMIT_MS. */
+  until: (want: string | RegExp) => Promise<void>;
   /** The exit code, once it has exited. */
   exited: Promise<number>;
   /** SIGTERM it if it is still running; resolves with the exit code. */
@@ -656,8 +667,8 @@ function watch(child: ChildProcess, what: string): Dispatcher {
   );
   const seen = (want: string | RegExp) =>
     typeof want === "string" ? out.includes(want) : want.test(out);
-  const until = async (want: string | RegExp, timeoutMs = 20_000) => {
-    const deadline = Date.now() + timeoutMs;
+  const until = async (want: string | RegExp) => {
+    const deadline = Date.now() + WAIT_LIMIT_MS;
     while (!seen(want)) {
       if (done) {
         throw new Error(`${what} exited without printing ${want}:\n${out}`);

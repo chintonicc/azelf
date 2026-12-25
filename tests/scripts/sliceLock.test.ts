@@ -101,7 +101,7 @@ describe("slice-lock", () => {
     expect(existsSync(dir)).toBe(false);
     // Nothing left beside it: no private dirs, nothing moved aside.
     expect(readdirSync(root).filter((f) => f.startsWith("azelf-"))).toEqual([]);
-  }, 30_000);
+  });
 
   it("takes over from a holder that is no longer running, and says so", () => {
     const pid = deadPid();

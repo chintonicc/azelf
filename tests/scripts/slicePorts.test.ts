@@ -68,7 +68,7 @@ describe("a block of ports per slice", () => {
     );
     // Ignored, so the slice stays clean and lands.
     expect(git(c.wt(40), "status", "--porcelain")).toBe("");
-  }, 60_000);
+  });
 
   it("keeps a slice's block across a relaunch, even with its own server listening in it", async () => {
     c = withPorts();
@@ -84,7 +84,7 @@ describe("a block of ports per slice", () => {
     } finally {
       server.close();
     }
-  }, 60_000);
+  });
 
   it("gives nothing, and says nothing, without ports in the config", () => {
     c = withPorts("");
@@ -94,7 +94,7 @@ describe("a block of ports per slice", () => {
     expect([a.base, a.count]).toEqual(["unset", "unset"]);
     expect(a.prompt).not.toContain("Ports ");
     expect(existsSync(join(c.wt(40), ".slice-ports"))).toBe(false);
-  }, 60_000);
+  });
 
   it("refuses a block past 65535 in the config", () => {
     c = withPorts("ports: { from: 65530, size: 10 },");
@@ -106,5 +106,5 @@ describe("a block of ports per slice", () => {
 
     expect(r.status).not.toBe(0);
     expect(`${r.stdout}${r.stderr}`).toContain("ports must be { from, size? }");
-  }, 60_000);
+  });
 });

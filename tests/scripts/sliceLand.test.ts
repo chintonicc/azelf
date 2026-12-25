@@ -409,7 +409,7 @@ describe("slice-land.sh and the land lock", () => {
     }
     // The refusal released it too.
     expect(existsSync(lock)).toBe(false);
-  }, 60_000);
+  });
 
   it("takes the lock over from a land that died holding it, and lands", () => {
     const dead = Number(
@@ -562,7 +562,7 @@ describe("slice-land.sh and afterLand", () => {
       writeFileSync(join(c.root, "go"), "");
       await first.stop();
     }
-  }, 60_000);
+  });
 });
 
 /**
@@ -1231,5 +1231,5 @@ describe("the land lock across clones of one remote, and azelf push-main", () =>
     expect(git(c.root, "--git-dir=remote", "log", "--format=%s", "main")).toBe(
       "feat: a\nfeat: theirs\ninit",
     );
-  }, 60_000);
+  });
 });

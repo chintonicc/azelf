@@ -3,13 +3,18 @@ import { mkdtempSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { WAIT_LIMIT_MS, WAIT_POLLS } from "../limits";
 import { AZELF } from "./fixture";
 
 type Result = { ok: boolean; out: string; status: number | null };
 
 const SCRIPT = join(AZELF, "scripts", "slice-par.ts");
 
-function par(commands: string[][], timeoutMs = 20_000, cwd = process.cwd()) {
+function par(
+  commands: string[][],
+  timeoutMs = WAIT_LIMIT_MS,
+  cwd = process.cwd(),
+) {
   const r = spawnSync("bun", [SCRIPT], {
     input: JSON.stringify({ cwd, timeoutMs, commands }),
     encoding: "utf8",
@@ -36,9 +41,13 @@ describe("slice-par.ts", () => {
     const waitFor = (me: string, other: string) => [
       "bash",
       "-c",
-      `touch ${me}; for _ in $(seq 100); do [ -f ${other} ] && exit 0; sleep 0.1; done; exit 1`,
+      `touch ${me}; for _ in $(seq ${WAIT_POLLS}); do [ -f ${other} ] && exit 0; sleep 0.1; done; exit 1`,
     ];
-    const [a, b] = par([waitFor("a", "b"), waitFor("b", "a")], 20_000, dir);
+    const [a, b] = par(
+      [waitFor("a", "b"), waitFor("b", "a")],
+      WAIT_LIMIT_MS,
+      dir,
+    );
     expect(a?.ok).toBe(true);
     expect(b?.ok).toBe(true);
   });
@@ -62,7 +71,7 @@ describe("slice-par.ts", () => {
     expect(slow?.ok).toBe(false);
     expect(slow?.out).toBe("partial\ntimed out after 1 s");
     expect(fine?.ok).toBe(true);
-  }, 30_000);
+  });
 
   it("keeps a long answer whole, characters split across chunks included", () => {
     const [long] = par([

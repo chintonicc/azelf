@@ -2,6 +2,7 @@ import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { WAIT_LIMIT_MS } from "../limits";
 import {
   AZELF,
   type Consumer,
@@ -69,8 +70,8 @@ function startSession(c: Consumer, flags = ["--self-land"]): Session {
   return { child, output: () => out, exited };
 }
 
-async function until(what: string, ok: () => boolean, ms = 30_000) {
-  const end = Date.now() + ms;
+async function until(what: string, ok: () => boolean) {
+  const end = Date.now() + WAIT_LIMIT_MS;
   while (!ok()) {
     if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
     await new Promise((r) => setTimeout(r, 100));
@@ -111,7 +112,7 @@ describe("a landed slice's session ends, so its tab closes", () => {
 
     expect(await s.exited).toBe(86);
     expect(s.output()).toContain("worktree was landed and removed");
-  }, 60_000);
+  });
 
   /**
    * Without --auto the person ran slice-done.sh in that tab, so the report was
@@ -128,7 +129,7 @@ describe("a landed slice's session ends, so its tab closes", () => {
 
     expect(await s.exited).toBe(86);
     expect(s.output()).toContain("worktree was landed and removed");
-  }, 60_000);
+  });
 
   /** A person who quits the agent in a manual run wants the shell. */
   it("without --self-land a clean exit, worktree still there, keeps the tab", () => {
@@ -140,7 +141,7 @@ describe("a landed slice's session ends, so its tab closes", () => {
     expect(r.status, `${r.stdout}${r.stderr}`).toBe(0);
     expect(r.stdout).not.toContain("closing this tab");
     expect(existsSync(fx.wt(40))).toBe(true);
-  }, 60_000);
+  });
 
   it("without --end-session the agent is left alone — a land by hand never ends a session", async () => {
     const c = setup();
@@ -158,7 +159,7 @@ describe("a landed slice's session ends, so its tab closes", () => {
 
     spawnSync("pkill", ["-f", `sleep ${sleepArg}`]);
     await s.exited;
-  }, 60_000);
+  });
 
   it("an agent that dies with its worktree still there keeps the tab — a crash is not a land", async () => {
     const c = setup();
@@ -173,7 +174,7 @@ describe("a landed slice's session ends, so its tab closes", () => {
     expect(code).toBe(128 + 15);
     expect(s.output()).not.toContain("closing this tab");
     expect(existsSync(c.wt(40))).toBe(true);
-  }, 60_000);
+  });
 
   it("an agent ended while it waits on the DB lock closes the tab — the dispatcher starts it again", async () => {
     const c = setup();
@@ -191,7 +192,7 @@ describe("a landed slice's session ends, so its tab closes", () => {
       "── waiting on the DB lock — closing this tab; the dispatcher starts it again when the lock is free ─",
     );
     expect(existsSync(join(c.wt(40), ".slice-live"))).toBe(false);
-  }, 60_000);
+  });
 
   it("without --self-land a lock wait keeps the tab, and the agent's status", async () => {
     const c = setup();
@@ -205,7 +206,7 @@ describe("a landed slice's session ends, so its tab closes", () => {
     spawnSync("pkill", ["-TERM", "-f", `sleep ${sleepArg}`]);
     expect(await s.exited).toBe(128 + 15);
     expect(s.output()).not.toContain("closing this tab");
-  }, 60_000);
+  });
 
   it("a session that never declared done is not ended, even with the flag", async () => {
     const c = setup();
@@ -226,7 +227,7 @@ describe("a landed slice's session ends, so its tab closes", () => {
 
     spawnSync("pkill", ["-f", `sleep ${sleepArg}`]);
     await s.exited;
-  }, 60_000);
+  });
 
   it("done, a follow-up commit, done again: the pid is kept and --end-session still ends the agent", async () => {
     const c = setup();
@@ -247,7 +248,7 @@ describe("a landed slice's session ends, so its tab closes", () => {
     expect(land.out).toContain("ended the agent in that tab");
     expect(agentRunning()).toBe(false);
     expect(await s.exited).toBe(86);
-  }, 60_000);
+  });
 
   it("slice-land.sh rejects an unknown flag and a second ticket", () => {
     const c = setup();
@@ -276,7 +277,7 @@ describe("a tab removes only its own marker, and a session does not start over a
     await s.exited;
 
     expect(readFileSync(marker, "utf8")).toBe("999999\n");
-  }, 60_000);
+  });
 
   it("a session's exit still removes its own", async () => {
     const c = setup();
@@ -288,7 +289,7 @@ describe("a tab removes only its own marker, and a session does not start over a
     await s.exited;
 
     expect(existsSync(marker)).toBe(false);
-  }, 60_000);
+  });
 
   it("a second start refuses, before it touches the worktree", async () => {
     const c = setup();
@@ -302,7 +303,7 @@ describe("a tab removes only its own marker, and a session does not start over a
     const again = spawnSync(
       "./scripts/slice-session.sh",
       ["40", "--self-land"],
-      { cwd: c.main, encoding: "utf8", timeout: 20_000 },
+      { cwd: c.main, encoding: "utf8", timeout: WAIT_LIMIT_MS },
     );
     expect(again.status).toBe(1);
     expect(again.stderr).toContain(
@@ -313,7 +314,7 @@ describe("a tab removes only its own marker, and a session does not start over a
 
     spawnSync("pkill", ["-TERM", "-f", `sleep ${sleepArg}`]);
     await s.exited;
-  }, 60_000);
+  });
 
   it("a marker whose pid is another ticket's session does not refuse: a pid is reused", async () => {
     const c = setup();
@@ -337,7 +338,7 @@ describe("a tab removes only its own marker, and a session does not start over a
     } finally {
       other.kill("SIGKILL");
     }
-  }, 60_000);
+  });
 });
 
 /**
@@ -364,7 +365,7 @@ describe("a run claims its slice before anything slow", () => {
     const again = spawnSync(
       "./scripts/slice-session.sh",
       ["40", "--self-land"],
-      { cwd: c.main, encoding: "utf8", timeout: 20_000 },
+      { cwd: c.main, encoding: "utf8", timeout: WAIT_LIMIT_MS },
     );
     expect(again.status, `${again.stdout}${again.stderr}`).toBe(1);
     expect(again.stderr).toContain(
@@ -382,7 +383,7 @@ describe("a run claims its slice before anything slow", () => {
     spawnSync("pkill", ["-TERM", "-f", `sleep ${sleepArg}`]);
     await s.exited;
     expect(existsSync(marker)).toBe(false);
-  }, 60_000);
+  });
 
   it("a marker whose session is gone is taken over at the claim, and kept as .slice-interrupted", async () => {
     const c = setup();
@@ -403,7 +404,7 @@ describe("a run claims its slice before anything slow", () => {
 
     spawnSync("pkill", ["-TERM", "-f", `sleep ${sleepArg}`]);
     await s.exited;
-  }, 60_000);
+  });
 
   it("a run refused after its claim leaves no marker, and a dead session's stays on record", () => {
     const c = setup();
@@ -417,7 +418,7 @@ describe("a run claims its slice before anything slow", () => {
     expect(existsSync(marker)).toBe(false);
     // What the dispatcher would have written on reading the dead marker.
     expect(read(join(c.wt(40), ".slice-interrupted"))).toBe("999999\n");
-  }, 60_000);
+  });
 
   it("--prep-only claims while it preps, and leaves no marker", async () => {
     const c = setup();
@@ -430,7 +431,7 @@ describe("a run claims its slice before anything slow", () => {
     expect(await p.exited, p.output()).toBe(0);
     expect(p.output()).toContain("✓ prepped, not launched");
     expect(existsSync(marker)).toBe(false);
-  }, 60_000);
+  });
 
   it("a new worktree is claimed once it exists", async () => {
     fx = makeConsumer({ remote: true, agent: ["true"] });
@@ -444,7 +445,7 @@ describe("a run claims its slice before anything slow", () => {
     c.trackerHeld(false);
     expect(await p.exited, p.output()).toBe(0);
     expect(existsSync(markerOf(c))).toBe(false);
-  }, 60_000);
+  });
 
   it("--provision neither claims nor writes a marker", async () => {
     const c = setup();
@@ -463,7 +464,7 @@ describe("a run claims its slice before anything slow", () => {
     expect(await p.exited, p.output()).toBe(0);
     expect(p.output()).toContain("✓ provisioned");
     expect(existsSync(marker)).toBe(false);
-  }, 60_000);
+  });
 });
 
 /**
@@ -495,7 +496,7 @@ describe("a session that was replaced closes its tab", () => {
     expect(await s.exited).toBe(86);
     expect(s.output()).toContain("replaced by a new session of this slice");
     expect(existsSync(c.wt(40))).toBe(true);
-  }, 60_000);
+  });
 
   it("a marker naming another session closes the tab too", async () => {
     const c = setup();
@@ -507,7 +508,7 @@ describe("a session that was replaced closes its tab", () => {
     spawnSync("pkill", ["-TERM", "-f", `sleep ${sleepArg}`]);
 
     expect(await s.exited).toBe(86);
-  }, 60_000);
+  });
 
   it("without --self-land the tab stays: a person may be reading it", async () => {
     const c = setup();
@@ -522,7 +523,7 @@ describe("a session that was replaced closes its tab", () => {
 
     expect(await s.exited).toBe(128 + 15);
     expect(s.output()).not.toContain("closing this tab");
-  }, 60_000);
+  });
 
   it("a crash with a pid on .slice-interrupted is still a crash", async () => {
     const c = setup();
@@ -536,7 +537,7 @@ describe("a session that was replaced closes its tab", () => {
     spawnSync("pkill", ["-TERM", "-f", `sleep ${sleepArg}`]);
 
     expect(await s.exited).toBe(128 + 15);
-  }, 60_000);
+  });
 });
 
 /**
@@ -573,7 +574,7 @@ describe("the start prompt says who declares the slice done", () => {
     expect(prompt).toContain("a human releases this slice");
     expect(prompt).not.toContain("and then exit");
     expect(prompt).not.toContain("--hand-over");
-  }, 60_000);
+  });
 
   it("with --self-land: run slice-done.sh and exit, or hand it over to a person", () => {
     const prompt = promptOf("--self-land");
@@ -582,7 +583,7 @@ describe("the start prompt says who declares the slice done", () => {
     expect(prompt).toContain(
       'If only a person can get you further (a sign-in, a prompt nobody will answer in this tab, a device, a secret), do what the slice skill\'s "If only a person can get you further" says: commit what you have, run ./scripts/slice-done.sh --hand-over "<what the person has to do, and where your work is>", and end your turn.',
     );
-  }, 60_000);
+  });
 });
 
 /**
@@ -633,14 +634,14 @@ describe("the start prompt and the parent spec", () => {
   it("appends the no-spec sentence to a prompt without {parent}, before the rest", () => {
     const prompt = promptOf({ parent: false });
     expect(prompt.startsWith(`x ${NO_SPEC} When it is finished`)).toBe(true);
-  }, 60_000);
+  });
 
   it("leaves a prompt without {parent} alone when there is a parent", () => {
     const prompt = promptOf({ parent: true });
     expect(prompt.startsWith("x When it is finished")).toBe(true);
     expect(prompt).not.toContain("hangs under no spec");
     expect(prompt).not.toContain(".slice-parent.md");
-  }, 60_000);
+  });
 
   it("expands {parent} to the sentence naming the file, and appends nothing", () => {
     const prompt = promptOf({
@@ -651,7 +652,7 @@ describe("the start prompt and the parent spec", () => {
       prompt.startsWith(`Ticket #40. ${SPEC} Go. When it is finished`),
     ).toBe(true);
     expect(prompt).not.toContain("hangs under no spec");
-  }, 60_000);
+  });
 
   it("expands {parent} to nothing without a parent, space included, and appends nothing", () => {
     const prompt = promptOf({
@@ -661,7 +662,7 @@ describe("the start prompt and the parent spec", () => {
     expect(prompt.startsWith("Ticket #40. Go. When it is finished")).toBe(true);
     expect(prompt).not.toContain("hangs under no spec");
     expect(prompt).not.toContain("{parent}");
-  }, 60_000);
+  });
 
   /** consumer-b's German parent sentence, moved out of startPrompt. */
   const OWN = 'startPromptParent: "Lies .slice-parent.md für #{n} zuerst.",';
@@ -678,7 +679,7 @@ describe("the start prompt and the parent spec", () => {
       ),
     ).toBe(true);
     expect(prompt).not.toContain(SPEC);
-  }, 60_000);
+  });
 
   it("says nothing of startPromptParent without a parent, and appends nothing", () => {
     const prompt = promptOf({
@@ -689,14 +690,14 @@ describe("the start prompt and the parent spec", () => {
     expect(prompt.startsWith("Ticket #40. Go. When it is finished")).toBe(true);
     expect(prompt).not.toContain("Lies");
     expect(prompt).not.toContain("hangs under no spec");
-  }, 60_000);
+  });
 
   it("keeps the relaunch sentence after it", () => {
     const prompt = promptOf({ parent: false, relaunch: true });
     expect(prompt).toContain(
       `${NO_SPEC} This worktree already has work from an earlier session`,
     );
-  }, 60_000);
+  });
 });
 
 /**
@@ -733,7 +734,7 @@ describe("which tickets a prep refuses", () => {
       "has no open blockers — not labelled ready, run because it was named",
     );
     expect(named.out).toContain("✓ prepped");
-  }, 60_000);
+  });
 
   it("refuses a person's ticket, named or not", () => {
     const run = prep({ labels: ["human"] });
@@ -743,5 +744,5 @@ describe("which tickets a prep refuses", () => {
         "error: #40 is labelled human — a person does this one, not a session.",
       );
     }
-  }, 60_000);
+  });
 });

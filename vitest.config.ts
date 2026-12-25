@@ -1,5 +1,6 @@
 import { fileURLToPath } from "node:url";
 import { defineConfig } from "vitest/config";
+import { HOOK_LIMIT_MS, TEST_LIMIT_MS } from "./tests/limits";
 
 /**
  * The `@/` alias the tests were written against, carried over with them. tsconfig
@@ -12,7 +13,6 @@ export default defineConfig({
   },
   // The tests under tests/scripts run the real shell scripts in a temp
   // consumer, and every config read starts bun. They take one to three
-  // seconds alone and passed the 5s default only until the files ran
-  // side by side with one that launches real sessions.
-  test: { testTimeout: 30_000 },
+  // seconds alone and far longer on a busy machine: tests/limits.ts.
+  test: { testTimeout: TEST_LIMIT_MS, hookTimeout: HOOK_LIMIT_MS },
 });

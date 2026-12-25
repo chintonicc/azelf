@@ -78,5 +78,5 @@ describe("isNetworkError", () => {
       });
       expect([text, r.status]).toEqual([text, want ? 0 : 1]);
     }
-  }, 60_000);
+  });
 });

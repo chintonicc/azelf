@@ -23,6 +23,7 @@ import {
   upsertBlock,
 } from "@/scripts/slice-init";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { WAIT_LIMIT_MS } from "../limits";
 
 const BEGIN = "# ─── azelf ──────";
 const END = "# ─── end azelf ──";
@@ -262,12 +263,8 @@ describe("a landed slice's idle tab (hook v5, zsh)", () => {
 
   const alive = (pid: number) =>
     spawnSync("kill", ["-0", String(pid)]).status === 0;
-  async function until(
-    what: string | (() => string),
-    ok: () => boolean,
-    ms = 10_000,
-  ) {
-    const end = Date.now() + ms;
+  async function until(what: string | (() => string), ok: () => boolean) {
+    const end = Date.now() + WAIT_LIMIT_MS;
     while (!ok()) {
       if (Date.now() > end)
         throw new Error(
@@ -364,13 +361,13 @@ describe("a landed slice's idle tab (hook v5, zsh)", () => {
 
     rmSync(t.wt, { recursive: true, force: true });
     await until("the shell to exit", () => !alive(t.pid));
-  }, 30_000);
+  });
 
   it("under Warp, where the session ran from precmd, exits too", async () => {
     const t = await openTab({ warp: true });
     rmSync(t.wt, { recursive: true, force: true });
     await until("the shell to exit", () => !alive(t.pid));
-  }, 30_000);
+  });
 
   it("keeps a shell that cd'ed out of the slice", async () => {
     const t = await openTab();
@@ -388,7 +385,7 @@ describe("a landed slice's idle tab (hook v5, zsh)", () => {
     rmSync(t.wt, { recursive: true, force: true });
     await new Promise((r) => setTimeout(r, 3000));
     expect(alive(t.pid)).toBe(true);
-  }, 30_000);
+  });
 
   it("keeps a shell with a job running in it", async () => {
     const t = await openTab();
@@ -401,7 +398,7 @@ describe("a landed slice's idle tab (hook v5, zsh)", () => {
     await new Promise((r) => setTimeout(r, 3000));
     expect(alive(t.pid)).toBe(true);
     spawnSync("pkill", ["-P", String(t.pid), "sleep"]);
-  }, 30_000);
+  });
 
   it("is not set over a TMOUT the shell already has", async () => {
     const t = await openTab({ rcBefore: "TMOUT=300" });
@@ -409,7 +406,7 @@ describe("a landed slice's idle tab (hook v5, zsh)", () => {
     await new Promise((r) => setTimeout(r, 3000));
     expect(alive(t.pid)).toBe(true);
     expect(t.output()).not.toContain("closes by itself");
-  }, 30_000);
+  });
 });
 
 describe("init --hook against an installed block", () => {
