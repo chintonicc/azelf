@@ -1878,12 +1878,21 @@ const stamp = (ms: number): string => {
  * for 31 minutes is quiet too, so the line says where to look and azelf types
  * nothing into the tab. A slice waiting on the DB lock, one that said its
  * turn is over, and one marked done are each counted elsewhere already.
+ *
+ * Nor a held one: its session waits on a person, and "may have stopped" sent
+ * that person on consumer-b to look for the question in the worktree.
+ * `noteHolds` reminds of it instead. What was said before the hold is
+ * forgotten, so a session still quiet after the release is said again.
  */
 function noteQuiet(all: Ticket[]): void {
   quietSince.clear();
   if (quietAfterMinutes <= 0) return;
   const now = Date.now();
   for (const t of all) {
+    if (holds.has(t.id)) {
+      saidQuiet.delete(t.id);
+      continue;
+    }
     if (
       !t.open ||
       !hasSession(t.id) ||
@@ -4327,21 +4336,20 @@ const announced = new Set<TicketId>();
  * branch they moved under the hold retries a parked land the round after.
  */
 const holds = new Map<TicketId, Hold>();
-/** The reason each hold was announced with, so a changed one is said again. */
-const holdsSaid = new Map<TicketId, string>();
+/**
+ * What was said of each hold: the reason it was announced with, so a changed
+ * one is said again, when that was, and whether the reminder has followed.
+ */
+const holdsSaid = new Map<
+  TicketId,
+  { reason: string; at: number; reminded: boolean }
+>();
 
 /** Someone is working in it by hand: a git operation in progress, or a hold. */
 const handsOff = (n: TicketId) => inProgress.has(n) || holds.has(n);
 
-/**
- * One `git worktree list` a round. A hold is said once when seen, with the
- * git operation in progress under it if there is one, and once when it goes.
- *
- * A slice that held itself (`slice-done.sh --hand-over`) is waiting on a
- * person who may not know what comes after the release, so its line says.
- * `.slice-interrupted` is what makes the relaunch true: see `autoFinished`.
- */
-function noteHolds(tickets: Ticket[]): void {
+/** Fill `holds` from git: one `git worktree list`. */
+function readHolds(tickets: Ticket[]): void {
   const locked = locks(repoRoot);
   holds.clear();
   for (const t of tickets) {
@@ -4349,13 +4357,41 @@ function noteHolds(tickets: Ticket[]): void {
     const h = locked.get(canonicalPath(worktreeFor(t.id)));
     if (h) holds.set(t.id, h);
   }
+}
+
+/**
+ * Read once a round. A hold is said once when seen, with the git operation in
+ * progress under it if there is one, and once when it goes. One that still
+ * stands `quietAfterMinutes` after it was said is said once more, whole: by
+ * then the first line is far up the log. Counted from that line and not from
+ * the hold's own time, so a run started over an old hold does not say it
+ * twice in its first round.
+ *
+ * A slice that held itself (`slice-done.sh --hand-over`) is waiting on a
+ * person who may not know what comes after the release, so its line says.
+ * `.slice-interrupted` is what makes the relaunch true: see `autoFinished`.
+ */
+function noteHolds(tickets: Ticket[]): void {
+  readHolds(tickets);
+  const now = Date.now();
   for (const [id, h] of holds) {
-    if (holdsSaid.get(id) === h.reason) continue;
-    holdsSaid.set(id, h.reason);
+    const said = holdsSaid.get(id);
+    const again = said?.reason === h.reason;
+    if (
+      again &&
+      (said.reminded ||
+        quietAfterMinutes <= 0 ||
+        now - said.at < quietAfterMinutes * 60_000)
+    ) {
+      continue;
+    }
+    holdsSaid.set(id, { reason: h.reason, at: now, reminded: again });
     const wt = worktreeFor(id);
     const what = handWork(wt);
     console.log(
-      `  ${ref(id)} is ${describeHold(h)}${
+      `${again ? `\n[round ${round}] ` : "  "}${ref(id)} is ${
+        again ? "still " : ""
+      }${describeHold(h)}${
         what ? `, with a ${what} in progress in its worktree` : ""
       } — not landing or relaunching it until ${releaseCommand(id, wt, h)}${
         h.azelf && h.by === SESSION_HOLDER
@@ -8983,7 +9019,9 @@ if (landedWithoutCi.length > 0) {
 
 // After the parked list, because a hold is not something to fix: it is
 // someone's, and the line is who and how to give it back. A hold has no
-// process behind it and never expires, so a forgotten one is found here.
+// process behind it and never expires, so a forgotten one is found here. Read
+// again, because one taken during the last round's land has not been seen.
+readHolds(tickets);
 const heldAtEnd = tickets.filter((t) => t.open && holds.has(t.id));
 if (heldAtEnd.length > 0) {
   console.log(
@@ -9033,7 +9071,7 @@ if (waitingAtEnd.length > 0) {
 // Live sessions that had shown no sign of work for a while when the run
 // ended: whatever they are, nobody is watching them now.
 const quietAtEnd = tickets.filter(
-  (t) => t.open && quietSince.has(t.id) && hasSession(t.id),
+  (t) => t.open && quietSince.has(t.id) && !holds.has(t.id) && hasSession(t.id),
 );
 if (quietAtEnd.length > 0) {
   console.log(

@@ -1105,6 +1105,44 @@ describe("a quiet session", () => {
     expect(quiet.out).toContain("  #40  no sign of work since ");
   });
 
+  /**
+   * On consumer-b the only line a person acted on, 30 minutes after a slice
+   * handed itself over, said its session may have stopped.
+   */
+  it("is not called quiet while held: the hold is said once more, and quiet again after the release", async () => {
+    // Three seconds, so that a hold outlives it.
+    c = quietOne("quietAfterMinutes: 0.05,");
+    d = startDispatcher(c, ["-y", "--interval", "1", "40"], {
+      env: { CLAUDE_CONFIG_DIR: cfg() },
+    });
+    await d.until("#40 has been quiet for 10 min");
+
+    sh(
+      c.wt(40),
+      './scripts/slice-done.sh --hand-over "sign in to the database, then apply 0042"',
+    );
+    const HELD =
+      /held by its session since \d\d:\d\d \(sign in to the database, then apply 0042\) — not landing or relaunching it until azelf release 40, then tell its session to go on/;
+    await d.until(new RegExp(`\n {2}#40 is ${HELD.source}`));
+    const REMINDER = new RegExp(
+      `\n\\[round \\d+\\] #40 is still ${HELD.source}`,
+      "g",
+    );
+    await d.until(new RegExp(REMINDER.source));
+    // Longer than the quiet time again: neither line comes a second time.
+    await new Promise((r) => setTimeout(r, 5_000));
+    expect(d.output().match(REMINDER)).toHaveLength(1);
+    expect(d.output().match(/#40 is held by/g)).toHaveLength(1);
+    expect(d.output().match(/has been quiet for/g)).toHaveLength(1);
+
+    expect(azelfCli(c, "release", "40").code).toBe(0);
+    await d.until(
+      /#40 is no longer held — back in the run\.[\s\S]*#40 has been quiet for 10 min/,
+    );
+    await d.stop();
+    expect(d.output().match(/has been quiet for/g)).toHaveLength(2);
+  });
+
   it("is never said with quietAfterMinutes: 0", () => {
     c = quietOne("quietAfterMinutes: 0,");
     const r = runDispatcher(c, ["-y", "--once", "40"], {
@@ -5870,6 +5908,59 @@ describe("a slice that handed itself over", () => {
     expect(after.out).not.toContain("marked done");
     expect(git(c.main, "log", "-1", "--format=%s")).toBe("init");
     expect(await relaunchPrompt(c)).toContain("Continue from it");
+  });
+
+  /** #41 landing behind a gate that waits, while #40's session is open. */
+  const duringLand = (...args: string[]) => {
+    const fx = makeConsumer({
+      worktrees: [40, 41],
+      remote: true,
+      agent: ["true"],
+      gate: [
+        "bash",
+        "-c",
+        "touch ../gating; while [ ! -f ../go ]; do sleep 0.1; done",
+      ],
+    });
+    c = fx;
+    sessions.push(fakeSession(fx, 40));
+    commitIn(fx.wt(41), "b.txt", "b\n", "feat: b");
+    sh(fx.wt(41), "./scripts/slice-done.sh");
+    d = startDispatcher(fx, ["--auto", "-y", "--no-review", ...args]);
+    return { fx, run: d };
+  };
+  const LONG = `sign in to the database's MCP server, then apply ${"migrations/0042_add_owner.sql and ".repeat(
+    12,
+  )}nothing else`;
+  const handOverDuringLand = async (fx: Consumer) => {
+    const end = Date.now() + WAIT_LIMIT_MS;
+    while (!existsSync(join(fx.root, "gating"))) {
+      if (Date.now() > end) throw new Error("#41 never reached its gate");
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    sh(fx.wt(40), `./scripts/slice-done.sh --hand-over "${LONG}"`);
+    writeFileSync(join(fx.root, "go"), "");
+  };
+
+  it("is said whole in the round after a land it was handed over during", async () => {
+    const { fx, run } = duringLand("--interval", "1", "40", "41");
+    await handOverDuringLand(fx);
+    await run.until(/\[round 2\] [^\n]*1 held/);
+    await run.stop();
+
+    const out = run.output();
+    const said = out.indexOf(`(${LONG}) — not landing or relaunching it until`);
+    expect(said).toBeGreaterThan(out.indexOf("[round 1] 1 running"));
+    expect(said).toBeLessThan(out.indexOf("[round 2]"));
+  });
+
+  it("is listed at the end of a run that stops right after that land", async () => {
+    const { fx, run } = duringLand("--once", "40", "41");
+    await handOverDuringLand(fx);
+    await run.exited;
+
+    expect(run.output()).toContain("── held (1)");
+    expect(run.output()).toContain(`(${LONG})\n     release: azelf release 40`);
   });
 
   it("says a session gone from under the hold is relaunched after the release, not now", () => {

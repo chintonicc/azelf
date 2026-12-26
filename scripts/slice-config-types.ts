@@ -199,6 +199,9 @@ export type SliceConfig = {
    * said once, with "look at its tab": it may have stopped (the Mac slept, an
    * API error), be waiting at its prompt, or be thinking for a long time.
    * azelf types nothing into it.
+   *
+   * A held slice is never quiet. One still held this long after the run said
+   * so is said once more, with who, why and what releases it.
    */
   quietAfterMinutes?: number;
   /**

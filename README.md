@@ -335,7 +335,8 @@ write to its Claude Code transcript when one is found under `~/.claude/projects/
 consumer-b a session died when the Mac slept, with 30 files uncommitted, and the run
 said `1 running` for an hour and a half. The run says it once per stretch of quiet,
 and lists quiet sessions at the end. It types nothing into the tab; a session that is
-thinking is quiet too.
+thinking is quiet too. A [held](#fixing-a-slice-by-hand-while-the-dispatcher-runs) slice
+is never called quiet: it gets a reminder of its hold instead.
 
 ```
 [round 31] #95 has been quiet for 34 min — no changed file, no commit, nothing in its transcript since 21:13
@@ -613,7 +614,7 @@ export default {
 | `resolverCommands` | `string[]?` | command prefixes the conflict resolver may run (`"npm test"`, `".venv/bin/python -m pytest"`); each allows every command starting with it. Left out, it runs nothing and the gates judge its work. See [Letting an agent resolve a rebase conflict](#letting-an-agent-resolve-a-rebase-conflict) |
 | `minFreeDiskGb` | `number?` | free GB kept where the worktrees go; nothing new is prepped below it. Default 10, `0` is off. Two worktrees and a gate run is a good size |
 | `keepAwake` | `boolean?` | on macOS, `caffeinate -is` for the life of a run. Default on; `false` lets the Mac sleep. `-s` holds only on mains power, and a closed lid sleeps anyway; the run says when it is on battery |
-| `quietAfterMinutes` | `number?` | minutes a running session may show no sign of work (a changed file, a commit, a write to its Claude Code transcript) before the run counts it as quiet. Default 30, `0` is off |
+| `quietAfterMinutes` | `number?` | minutes a running session may show no sign of work (a changed file, a commit, a write to its Claude Code transcript) before the run counts it as quiet, and a hold may stand before the run says it once more. Default 30, `0` is off |
 | `ports` | `{ from, size? }?` | a block of TCP ports per slice, from `from` on, `size` (10) wide. See [Ports per slice](#ports-per-slice). Left out, no slice is given ports |
 | `overlapIgnore` | `string[]?` | paths the overlap report skips; `*`, `**`, trailing `/` |
 | `numberedIgnore` | `string[]?` | paths whose leading number is not a sequence, so two files under one number there are left alone. Same syntax. See [Two files, one number](#two-files-one-number) |
@@ -2005,6 +2006,8 @@ puts git's worktree lock on it, and then:
     #102 is held by alex since 14:55 (re-porting onto #101) — not landing or relaunching it until azelf release 102
   ```
 
+  Still held `quietAfterMinutes` later (30 by default), it says so once more, with the
+  same who, why and release: `[round 31] #102 is still held by alex since 14:55 (…)`.
   The round line counts `N held`, and a run that ends with holds lists them with the
   command that releases each. A hold has no process behind it and never expires.
 - `slice-land.sh` refuses it before taking the land lock, and `slice-session.sh` opens
@@ -2022,7 +2025,8 @@ device, a secret, a decision the ticket reserves for a person) runs `./scripts/s
 `azelf hold` by `its session`, with its reason, and `.slice-interrupted` with it. On
 consumer-a two slices stopped on a person and sat idle in their tabs, and the run
 waited on their live sessions and said nothing. Had either tab been closed on a clean
-tree with commits, `--auto` would have landed half a ticket. Now the run says it once:
+tree with commits, `--auto` would have landed half a ticket. Now the run says it, and
+once more if the slice is still held `quietAfterMinutes` later:
 
 ```
   #102 is held by its session since 20:24 (sign in to the database's MCP server, then apply migrations/0042_add_owner.sql) — not landing or relaunching it until azelf release 102, then tell its session to go on, or finish it by hand and run ./scripts/slice-done.sh in its worktree — a session that has ended is started again
