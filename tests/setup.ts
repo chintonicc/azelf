@@ -1,4 +1,10 @@
 import { afterEach } from "vitest";
+import { dropSessionVars } from "./env";
+
+// Here and not in the fixture's own calls: this runs before a test file's
+// imports, so it holds for the scripts read at import, for the tests that
+// build no fixture, and for every `...process.env` a test passes on.
+dropSessionVars(process.env);
 
 /**
  * One turn of the event loop after every test.
