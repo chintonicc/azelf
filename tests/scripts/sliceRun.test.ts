@@ -3433,14 +3433,15 @@ describe("a session waiting on a lock that frees", () => {
      * #40's waiting session has asked its question, and its transcript has
      * `said` in it a second after that. Then the lock frees.
      */
-    const handedOver = async (said: (at: number) => object) => {
+    const handedOver = async (
+      said: (at: number) => object,
+      auto = ["--auto", "--no-review"],
+    ) => {
       const fx = waiting("while :; do sleep 1; done");
       const claude = join(fx.root, "claude");
-      d = startDispatcher(
-        fx,
-        ["--auto", "--no-review", "-y", "--interval", "1", "40"],
-        { env: { CLAUDE_CONFIG_DIR: claude } },
-      );
+      d = startDispatcher(fx, [...auto, "-y", "--interval", "1", "40"], {
+        env: { CLAUDE_CONFIG_DIR: claude },
+      });
       await d.until(WAITING);
       const wt = fx.wt(40);
       sh(wt, './scripts/slice-done.sh --hand-over "option A or B?"');
@@ -3467,6 +3468,15 @@ describe("a session waiting on a lock that frees", () => {
       expect(d?.output()).not.toContain("ending its session");
       expect(idling()).toBe(true);
       expect(d?.output().split(TOLD).length).toBe(2);
+    });
+
+    it("without --auto, is named without the offer to end it when a person answered it", async () => {
+      await handedOver((at) => line.user(at, "Take option B, and go on"), []);
+      await d?.until("#40 waits on the DB lock");
+
+      expect(d?.output()).toContain(TOLD);
+      expect(d?.output()).not.toContain("or end it");
+      expect(idling()).toBe(true);
     });
 
     it("is ended and started again when nobody did", async () => {
@@ -6440,13 +6450,21 @@ git status --porcelain > ../status-seen`;
         gate: [
           "bash",
           "-c",
-          `if [ -f ../hang ]; then sleep 60; fi; ${BOTH[2]}`,
+          `if [ -f ../hang ]; then : > ../hanging; sleep 60; fi; ${BOTH[2]}`,
         ],
       });
       const from = base(fx);
       writeFileSync(join(fx.root, "hang"), "");
       d = startAzelf(fx, ["run", ...AUTO], { group: true });
-      await d.until("running 1 gate");
+      // Not on the line "running 1 gate": it is printed before the gate is
+      // started, and a gate that did not get the signal runs to its end.
+      const end = Date.now() + WAIT_LIMIT_MS;
+      while (!existsSync(join(fx.root, "hanging"))) {
+        if (Date.now() > end) {
+          throw new Error(`the gate never started:\n${d.output()}`);
+        }
+        await new Promise((r) => setTimeout(r, 50));
+      }
       process.kill(-d.pid, "SIGINT");
       await d.exited;
       expect(d.output()).not.toContain("goes back to a session");

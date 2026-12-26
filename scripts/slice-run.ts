@@ -1563,7 +1563,8 @@ function endAgentUnder(pid: number): boolean {
  * land may have taken half an hour after the top of the round.
  *
  * Nor one a person answered after it handed its slice over: the answer would go
- * with it (`answeredAfterHandOver`). It is named once, as without --auto.
+ * with it (`answeredAfterHandOver`). It is named once, as without --auto, and
+ * neither line offers to end it.
  */
 function wakeLockWaiters(tickets: Ticket[], holder: string): void {
   if (!lockEnabled) return;
@@ -1586,12 +1587,22 @@ function wakeLockWaiters(tickets: Ticket[], holder: string): void {
   }
   for (const t of waiting) {
     if (lockWaitTold.has(t.id)) continue;
-    if (!autoLand) {
+    const tell = (rest: string) => {
       lockWaitTold.add(t.id);
       console.log(
         `  ${ref(
           t.id,
-        )} waits on the DB lock, which is free now — tell its session to go on, or end it and it is started again`,
+        )} waits on the DB lock, which is free now — tell its session to go on${rest}`,
+      );
+    };
+    const answered =
+      ": it was answered after it handed its slice over, and a new one would not know the answer";
+    if (!autoLand) {
+      const pid = liveSession(t.id);
+      tell(
+        pid !== null && answeredAfterHandOver(t.id, pid)
+          ? answered
+          : ", or end it and it is started again",
       );
       continue;
     }
@@ -1607,12 +1618,7 @@ function wakeLockWaiters(tickets: Ticket[], holder: string): void {
     const pid = liveSession(t.id);
     if (pid === null) continue;
     if (answeredAfterHandOver(t.id, pid)) {
-      lockWaitTold.add(t.id);
-      console.log(
-        `  ${ref(
-          t.id,
-        )} waits on the DB lock, which is free now — tell its session to go on: it was answered after it handed its slice over, and a new one would not know the answer`,
-      );
+      tell(answered);
       continue;
     }
     lockWaitSeen.delete(t.id);

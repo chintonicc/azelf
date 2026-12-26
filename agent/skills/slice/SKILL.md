@@ -48,7 +48,9 @@ If it is refused, do not touch the database and do not poll. Commit what you hav
 outside those paths, say in your final message who holds the lock, and end your turn.
 Do not wait for the lock in the session. Under `--auto` the dispatcher ends this
 session once the lock is free and starts a new one, which continues from your
-commits. If it is granted, hold it: landing releases it. Applying a migration you have
+commits. A session that was answered after it handed its slice over (`--hand-over`,
+below) is not ended, because only it knows the answer: a person tells it to go on, and
+it claims again. If it is granted, hold it: landing releases it. Applying a migration you have
 not claimed the lock for is the one thing in this worktree that cannot be undone.
 
 `session-commit.sh` checks the claim on every commit that touches those paths, and
