@@ -95,6 +95,11 @@ or `$AZELF_DIR/scripts/slice-gates.sh` where azelf runs from a checkout.
 The dispatcher re-runs them all, so the only thing you gain by guessing is a failed
 land. Run them, read the output, fix what you broke.
 
+If the gates may take longer than a foreground command is allowed to (often ten
+minutes), start `slice-gates.sh` in the background and wait for it to end. A foreground
+command that hits the limit may go on in the background: wait for that one. Never start
+a second run beside it.
+
 A gate must never write to the tree. If formatting is a gate here, it runs in check
 mode — apply formatting as an edit you commit, not as part of the gate.
 
@@ -172,6 +177,11 @@ them stands between you and the ticket, hand the slice over. Do not retry it in 
 loop, and do not wait for it in the session. Nobody comes to this tab unless the run
 tells them to.
 
+The same goes for a decision the ticket reserves for a person, such as "if X differs,
+stop and report". That rule goes before a start instruction that says to ask nothing,
+and green gates do not settle it: hand over, with the question and the options in the
+reason.
+
 1. Commit what you have. Put anything you could not apply where a person will find
    it, and name it in the reason.
 2. If you hold the DB lock and nothing under `exclusiveLockPaths` was applied,
@@ -180,7 +190,7 @@ tells them to.
 3. Hand it over, and end your turn:
 
    ```sh
-   ./scripts/slice-done.sh --hand-over "<what the person has to do, and where your work is>"
+   ./scripts/slice-done.sh --hand-over "<what the person has to do or decide, and where your work is>"
    ```
 
 That holds the worktree. The dispatcher lands, relaunches and removes nothing while

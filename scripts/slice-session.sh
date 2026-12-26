@@ -812,7 +812,7 @@ fi
 # above: the skill may be an edited copy, or one from before `azelf init` last
 # ran. The skill has the rest.
 if $self_land; then
-  start_prompt="$start_prompt When it is finished and the gates are green, run ./scripts/slice-done.sh and then exit — nobody is watching this tab. If the gates will not go green, leave the worktree as it is, do NOT run slice-done.sh, and exit. If only a person can get you further (a sign-in, a prompt nobody will answer in this tab, a device, a secret), do what the slice skill's \"If only a person can get you further\" says: commit what you have, run ./scripts/slice-done.sh --hand-over \"<what the person has to do, and where your work is>\", and end your turn."
+  start_prompt="$start_prompt When it is finished and the gates are green, run ./scripts/slice-done.sh and then exit — nobody is watching this tab. If the gates will not go green, leave the worktree as it is, do NOT run slice-done.sh, and exit. If only a person can get you further (a sign-in, a prompt nobody will answer in this tab, a device, a secret, a decision the ticket reserves for a person), do what the slice skill's \"If only a person can get you further\" says: commit what you have, run ./scripts/slice-done.sh --hand-over \"<what the person has to do or decide, and where your work is>\", and end your turn."
 else
   start_prompt="$start_prompt When it is finished and the gates are green, write your report with ./scripts/slice-finished.sh (the slice skill says how) and stop. Do NOT run ./scripts/slice-done.sh: a human releases this slice."
 fi

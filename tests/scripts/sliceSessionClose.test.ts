@@ -581,7 +581,7 @@ describe("the start prompt says who declares the slice done", () => {
     expect(prompt).toContain("run ./scripts/slice-done.sh and then exit");
     expect(prompt).not.toContain("a human releases this slice");
     expect(prompt).toContain(
-      'If only a person can get you further (a sign-in, a prompt nobody will answer in this tab, a device, a secret), do what the slice skill\'s "If only a person can get you further" says: commit what you have, run ./scripts/slice-done.sh --hand-over "<what the person has to do, and where your work is>", and end your turn.',
+      'If only a person can get you further (a sign-in, a prompt nobody will answer in this tab, a device, a secret, a decision the ticket reserves for a person), do what the slice skill\'s "If only a person can get you further" says: commit what you have, run ./scripts/slice-done.sh --hand-over "<what the person has to do or decide, and where your work is>", and end your turn.',
     );
   });
 });

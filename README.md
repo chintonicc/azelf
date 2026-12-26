@@ -1970,7 +1970,7 @@ not start, and to ask about a rebase with no session behind it.
 
 **A slice can hold itself.** A session stuck on something only a person can do (a
 sign-in that needs a browser, a confirmation prompt nobody answers in its tab, a
-device, a secret) runs `./scripts/slice-done.sh --hand-over "<what to do>"`. That is
+device, a secret, a decision the ticket reserves for a person) runs `./scripts/slice-done.sh --hand-over "<what to do>"`. That is
 `azelf hold` by `its session`, with its reason, and `.slice-interrupted` with it. On
 consumer-a two slices stopped on a person and sat idle in their tabs, and the run
 waited on their live sessions and said nothing. Had either tab been closed on a clean
