@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
-import { endedOnApiError } from "../../scripts/slice-transcript";
+import { endedOnApiError, toldSince } from "../../scripts/slice-transcript";
 import { LIMIT, SLEPT, cutOff, jsonl, line } from "./transcripts";
 
 const dir = mkdtempSync(join(tmpdir(), "azelf-transcript-"));
@@ -68,5 +68,81 @@ describe("a transcript that ends on an API error", () => {
     expect(read("{}\n")).toBeNull();
     expect(read("")).toBeNull();
     expect(endedOnApiError(join(dir, "none.jsonl"))).toBeNull();
+  });
+});
+
+describe("a transcript in which someone spoke to the session", () => {
+  const told = (...lines: object[]) => {
+    const path = join(dir, "told.jsonl");
+    writeFileSync(path, jsonl(...lines));
+    return toldSince(path, at);
+  };
+  const said = line.user(at + 1, "Take option B");
+  const queued = (origin: object) => ({
+    type: "attachment",
+    isSidechain: false,
+    timestamp: new Date(at + 1).toISOString(),
+    attachment: { type: "queued_command", prompt: "Take option B", origin },
+  });
+
+  it.each([
+    ["a prompt", said],
+    [
+      "a prompt of a version that names its origin",
+      { ...said, origin: { kind: "human" } },
+    ],
+    [
+      "a prompt with a picture",
+      line.user(at + 1, [
+        { type: "image" },
+        { type: "text", text: "this one" },
+      ]),
+    ],
+    ["one typed while it was at work", queued({ kind: "human" })],
+    [
+      "a message from another session",
+      {
+        ...said,
+        isMeta: true,
+        origin: { kind: "peer", from: "uds:/tmp/a.sock" },
+      },
+    ],
+  ])("counts %s", (_, l) => {
+    expect(told(l)).toBe(true);
+  });
+
+  it.each([
+    ["a prompt from before", line.user(at - 1, "Read .slice-ticket.md")],
+    [
+      "a tool's result",
+      line.user(at + 1, [{ type: "tool_result", content: "ok" }]),
+    ],
+    [
+      "a background task that ended",
+      { ...said, origin: { kind: "task-notification" } },
+    ],
+    [
+      "the same without an origin",
+      line.user(at + 1, "<task-notification>\n</task-notification>"),
+    ],
+    ["the same while it was at work", queued({ kind: "task-notification" })],
+    [
+      "its own subagent",
+      {
+        ...said,
+        isMeta: true,
+        origin: { kind: "peer", from: "a1", senderTaskId: "a1" },
+      },
+    ],
+    ["what Claude Code adds itself", { ...said, isMeta: true }],
+    ["the summary of a compaction", { ...said, isCompactSummary: true }],
+    ["a subagent's prompt", { ...said, isSidechain: true }],
+    ["its own answer", line.answer(at + 1, "Take option B")],
+  ])("does not count %s", (_, l) => {
+    expect(told(l)).toBe(false);
+  });
+
+  it("is false for a file that is not there", () => {
+    expect(toldSince(join(dir, "none.jsonl"), at)).toBe(false);
   });
 });

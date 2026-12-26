@@ -34,9 +34,25 @@
  * `user` or `assistant` entry (a background task that ended wakes it), an
  * `api-request` (it asks again by itself, seen three times), and a `system` entry
  * of subtype `api_error`, which it writes while it retries.
+ *
+ * WHO SAID A `user` ENTRY
+ * -----------------------
+ * Read the same day in 250 transcripts. Most `user` entries are the results of
+ * tools. `origin.kind` says who the others are from: `human`; `task-notification`,
+ * a background task that ended; `peer`, another session's message, or a subagent
+ * of this one, which has a `senderTaskId`. An entry without an origin is a prompt
+ * from `claude -p`, or Claude Code's own: `isMeta`, `isCompactSummary`, or a text
+ * in a tag of its own. What is typed while the session is at work comes as an
+ * `attachment` of type `queued_command`, with the same `origin`.
  */
 
-import { closeSync, fstatSync, openSync, readSync } from "node:fs";
+import {
+  closeSync,
+  fstatSync,
+  openSync,
+  readFileSync,
+  readSync,
+} from "node:fs";
 
 export type ApiError = {
   /** When it was written, in ms since the epoch. */
@@ -136,4 +152,63 @@ export function endedOnApiError(path: string): ApiError | null {
     };
   }
   return null;
+}
+
+type Spoken = Entry & {
+  isMeta?: unknown;
+  isCompactSummary?: unknown;
+  origin?: Origin;
+  attachment?: { type?: unknown; origin?: Origin };
+};
+type Origin = { kind?: unknown; senderTaskId?: unknown } | null;
+
+/** Claude Code's own texts in entries that name no origin. */
+const OWN_TEXT =
+  /^\s*(<(task-notification|local-command-)|\[Request interrupted)/;
+
+/** Is this entry something a person said, in the tab or through another session? */
+function isTold(e: Spoken): boolean {
+  if (e.isSidechain === true || e.isCompactSummary === true) return false;
+  const queued =
+    e.type === "attachment" && e.attachment?.type === "queued_command";
+  if (e.type !== "user" && !queued) return false;
+  const origin = queued ? e.attachment?.origin : e.origin;
+  if (origin) {
+    return (
+      origin.kind === "human" ||
+      (origin.kind === "peer" && origin.senderTaskId === undefined)
+    );
+  }
+  if (queued || e.isMeta === true) return false;
+  const content = e.message?.content;
+  if (typeof content === "string") return !OWN_TEXT.test(content);
+  if (!Array.isArray(content)) return false;
+  return (
+    !content.some((c) => c?.type === "tool_result") &&
+    content.some((c) => c?.type === "text" && !OWN_TEXT.test(String(c.text)))
+  );
+}
+
+/**
+ * Did anyone speak to this transcript's session after `since`? The whole file is
+ * read, because the answer can be hours of work before its end.
+ */
+export function toldSince(path: string, since: number): boolean {
+  let text: string;
+  try {
+    text = readFileSync(path, "utf8");
+  } catch {
+    return false;
+  }
+  return text.split("\n").some((line) => {
+    if (!line.includes('"user"') && !line.includes('"queued_command"')) {
+      return false;
+    }
+    try {
+      const e = JSON.parse(line) as Spoken | null;
+      return e !== null && Date.parse(String(e.timestamp)) > since && isTold(e);
+    } catch {
+      return false;
+    }
+  });
 }

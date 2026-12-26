@@ -194,7 +194,12 @@ keep_reports() {
 if $handing_over; then
   session_pid="$(head -n 1 "$worktree_root/.slice-live" 2>/dev/null | tr -d '[:space:]' || true)"
   bun "$SLICE_AZELF_DIR/scripts/slice-run.ts" --hold "$ticket" --by "its session" --why "$why"
-  printf '%s\n' "$session_pid" >"$worktree_root/.slice-interrupted"
+  # Not written again by a session that handed over before: the dispatcher reads
+  # its age as when this session first asked, and looks for an answer since then.
+  if [[ "$(head -n 1 "$worktree_root/.slice-interrupted" 2>/dev/null || true)" != "$session_pid" ||
+    -z "$session_pid" ]]; then
+    printf '%s\n' "$session_pid" >"$worktree_root/.slice-interrupted"
+  fi
   # What it said when it was done before still belongs on the ticket.
   keep_reports .slice-ready-to-land .slice-finished
   rm -f "$worktree_root/.slice-ready-to-land"

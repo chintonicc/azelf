@@ -177,7 +177,8 @@ the error, at most three times per slice and run, with its commits and uncommitt
 Do not end it or tell it to go on yourself. When the log says a session stopped "on an
 error a new session would run into as well" (signed out, a usage limit), nothing is
 restarted: tell the user, with the error's text. Without `--auto` the quiet line names the
-error, and the session goes on when the user tells it to in its tab.
+error, and the session goes on when the user tells it to in its tab. The same for a
+session that handed its slice over and was answered since: it is never ended for this.
 
 **Bumping azelf mid-wave splits the wave.** The dispatcher keeps the version it
 started with, says `azelf changed under this run`, and every session and land it starts

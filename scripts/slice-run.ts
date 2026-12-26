@@ -200,7 +200,7 @@ import {
   ticketText,
 } from "./slice-tracker";
 // Whether a session's transcript ends on an API error, and what identifies one.
-import { type ApiError, endedOnApiError } from "./slice-transcript";
+import { type ApiError, endedOnApiError, toldSince } from "./slice-transcript";
 // Which azelf this is, read again every round: see the version check below.
 import { installedVersion, ownRoot } from "./slice-version";
 
@@ -1556,13 +1556,22 @@ function endAgentUnder(pid: number): boolean {
  * Sessions waiting on a lock that is free now: ended once quiet under
  * --auto, named once otherwise. Called each round with that round's reading
  * of the holder.
+ *
+ * Not a held one: `azelf hold` says its session carries on, and nothing would
+ * start the slice again under the hold. Its rounds of quiet count from the
+ * release. The hold is asked of git again before a session is ended, since a
+ * land may have taken half an hour after the top of the round.
  */
 function wakeLockWaiters(tickets: Ticket[], holder: string): void {
   if (!lockEnabled) return;
   const waiting =
     holder === ""
       ? tickets.filter(
-          (t) => t.open && isWaitingOnLock(t.id) && hasSession(t.id),
+          (t) =>
+            t.open &&
+            !holds.has(t.id) &&
+            isWaitingOnLock(t.id) &&
+            hasSession(t.id),
         )
       : [];
   const ids = new Set(waiting.map((t) => t.id));
@@ -1591,7 +1600,7 @@ function wakeLockWaiters(tickets: Ticket[], holder: string): void {
     const before = lockWaitSeen.get(t.id);
     const rounds = before?.state === state ? before.rounds + 1 : 0;
     lockWaitSeen.set(t.id, { state, rounds });
-    if (rounds < LOCK_WAIT_QUIET) continue;
+    if (rounds < LOCK_WAIT_QUIET || holdOf(repoRoot, wt)) continue;
     const pid = liveSession(t.id);
     if (pid === null) continue;
     lockWaitSeen.delete(t.id);
@@ -1938,6 +1947,32 @@ function lastSubagentWrite(transcript: string): number {
 }
 
 /**
+ * Did someone speak to this session after it handed its slice over
+ * (`slice-done.sh --hand-over`)? What they said is in its conversation and
+ * nowhere else: a new session knows the ticket, and would ask again or decide by
+ * itself.
+ *
+ * The hand-over leaves the session's pid in `.slice-interrupted`, and only the
+ * next session removes it, so the same pid there is this session's hand-over. The
+ * file is as old as the first one: slice-done.sh does not write it again for a
+ * second. Every transcript counts and not only the newest, because `/clear` and
+ * `--resume` start another.
+ */
+function answeredAfterHandOver(n: TicketId, pid: number): boolean {
+  const wt = worktreeFor(n);
+  const marker = join(wt, INTERRUPTED_MARKER);
+  const at = mtimeOf(marker);
+  const dir = transcriptDir(wt);
+  if (at === null || !dir) return false;
+  if (readFileSync(marker, "utf8").split("\n")[0]?.trim() !== String(pid)) {
+    return false;
+  }
+  return readdirSync(dir).some(
+    (f) => f.endsWith(".jsonl") && toldSince(join(dir, f), at),
+  );
+}
+
+/**
  * How long a session cut off by an API error is left alone first. Claude Code
  * goes on by itself after some of them, within seconds where it was seen, and a
  * background task that ends wakes it too.
@@ -1960,7 +1995,9 @@ let wokeAt = 0;
  *  - the session was started without --auto, so a person may be at its tab, and
  *    the one that replaced it would land by itself;
  *  - no read of the tracker went through this round, so the network is gone, and
- *    a new session would stop on the same error.
+ *    a new session would stop on the same error;
+ *  - a person answered it after it handed its slice over, and the answer would
+ *    go with it (`answeredAfterHandOver`).
  * The hold is asked of git again, since a land may have taken half an hour after
  * the top of the round.
  */
@@ -1986,7 +2023,8 @@ function cutOffToRestart(
   const wt = worktreeFor(t.id);
   if (holdOf(repoRoot, wt) || handWork(wt)) return null;
   const pid = liveSession(t.id);
-  return pid !== null && selfLands(t.id, pid) ? { pid, error } : null;
+  if (pid === null || !selfLands(t.id, pid)) return null;
+  return answeredAfterHandOver(t.id, pid) ? null : { pid, error };
 }
 
 /**
@@ -2017,6 +2055,7 @@ function restartCutOff(tickets: Ticket[]): void {
       }`,
     );
     const marker = join(worktreeFor(t.id), INTERRUPTED_MARKER);
+    const before = existsSync(marker) ? readFileSync(marker, "utf8") : null;
     writeFileSync(marker, `${RELAUNCH_MARK}\n`);
     if (endAgentUnder(cut.pid)) {
       quietSince.delete(t.id);
@@ -2025,7 +2064,9 @@ function restartCutOff(tickets: Ticket[]): void {
       startingAnswers.clear();
       processTable = null;
     } else {
-      rmSync(marker, { force: true });
+      // A hand-over's own mark goes back: the session lives, and may be answered.
+      if (before === null) rmSync(marker, { force: true });
+      else writeFileSync(marker, before);
       console.log(
         `  could not end the agent under pid ${cut.pid} — close that tab yourself.`,
       );
@@ -4224,9 +4265,7 @@ function gatesPass(
   };
 
   if (worktreeDirty(n)) {
-    return fail(
-      "worktree is dirty (someone kept working after marking it done)",
-    );
+    return fail(DIRTY_WORKTREE);
   }
   // `tryLand` parks that case before it gets here, as a land and not as red
   // gates; this is for `--gates`, which judges the worktree as it sits.
@@ -6595,6 +6634,38 @@ function refresh(
   return { ran };
 }
 
+/**
+ * After a land's install or refresh step failed: the tree back as it was before
+ * the steps. `tryLand` runs them on a clean tree only, so what is there now is
+ * theirs, and left there it would make every later land refuse the slice as
+ * dirty. Nothing is lost by it: the steps are due again at the next land.
+ *
+ * Kept in a commit first, because someone may have written a file while a step
+ * ran. `git stash create` names the commit and leaves the stash list alone, which
+ * all worktrees share. When git cannot, the tree stays as it is, and the next
+ * land says that it is dirty.
+ */
+function takeOutLeftovers(id: TicketId): void {
+  if (!worktreeDirty(id)) return;
+  const wt = worktreeFor(id);
+  // Added, so that new files are in the commit, and go with the reset.
+  const add = gitWrite(["add", "-A"], wt);
+  const kept = add.ok
+    ? gitWrite(["stash", "create", `azelf: left by a failed step in ${id}`], wt)
+    : add;
+  // The first line: a warning of git's comes after it.
+  const sha = kept.out.split("\n")[0]?.trim() ?? "";
+  const reset =
+    kept.ok && isCommit(wt, sha)
+      ? gitWrite(["reset", "-q", "--hard", "HEAD"], wt)
+      : { ...kept, ok: false };
+  console.log(
+    reset.ok
+      ? `     what it left in the worktree is taken out again, and kept: git stash show -p ${sha}`
+      : `     could not take out what it left in the worktree (${reset.out.trim()}) — commit or revert it before the next land`,
+  );
+}
+
 /** Times one `tryLand` rebases again when the base moved before it could land. */
 const LAND_RACES = 2;
 
@@ -6603,6 +6674,10 @@ const LAND_DIVERGED = 75;
 
 /** `slice-land.sh`'s exit for a land that went through and whose `afterLand` failed. */
 const LAND_AFTER_FAILED = 3;
+
+/** Why a land refuses a worktree with uncommitted changes in it. */
+const DIRTY_WORKTREE =
+  "worktree is dirty (someone kept working after marking it done)";
 
 /** Uncommitted changes in the slice's worktree, tracked or not. */
 function worktreeDirty(n: TicketId): boolean {
@@ -6942,6 +7017,11 @@ function tryLand(t: Ticket, opts: { force?: boolean } = {}): boolean {
     // Here, before anything that can end this land: see `LAND_BASE_RECORD`.
     if (resolved) dropLandBase(t.id);
     else recordLandBase(t.id, baseBefore);
+    // Before anything commits all that is in the tree, as the renumbering and
+    // the refresh do: a file someone wrote after the slice was marked done
+    // landed on the base inside "chore: refresh after the rebase". After the
+    // rebase, because a resolution can take long enough to write one.
+    if (worktreeDirty(t.id)) return park(t, "gates", DIRTY_WORKTREE);
     // After the rebase, so the tree is the one about to land, with whatever
     // took this slice's number meanwhile. `[f]` lands past it, for the reader
     // who knows the two names are meant to share it.
@@ -6957,6 +7037,7 @@ function tryLand(t: Ticket, opts: { force?: boolean } = {}): boolean {
     // and the land does not run every step on a guess.
     const caughtUp = installedOn ? catchUp(t.id, installedOn, "land") : null;
     if (caughtUp && "failed" in caughtUp) {
+      takeOutLeftovers(t.id);
       return park(t, "gates", caughtUp.failed);
     }
     // A branch the base already contains did not fail a gate: it landed

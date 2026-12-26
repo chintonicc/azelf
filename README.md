@@ -369,6 +369,9 @@ again in the same worktree, with its commits and its uncommitted files:
 - **Not** for a slice that is held, done, paused, waiting for you or for the DB lock, or
   that has a rebase in progress; not for a session started without `--auto`, nor while the
   tracker cannot be reached or a subagent still writes.
+- **Not** for a session that handed its slice over and was answered since, in its tab or by
+  a message from another session. The answer is only in that session, and a new one would
+  ask again or decide by itself. The quiet line names the error.
 - **An error that is not about the connection is only reported**, at once and with its
   text: a usage limit reached, signed out. A new session would run into it as well.
 - **Without `--auto`, and with `--once`,** nothing is ended. The quiet line names the error.
@@ -1619,7 +1622,8 @@ once the lock is free and the worktree has not changed for two rounds:
 ```
 
 The tab closes, and the next round starts the slice again in the same worktree, told
-to continue from its commits. Without `--auto` a person reads that tab, so the
+to continue from its commits. The session of a [held](#fixing-a-slice-by-hand-while-the-dispatcher-runs)
+slice is left alone until the release. Without `--auto` a person reads that tab, so the
 dispatcher only says, once, that the lock it waits on is free.
 
 The claim makes the collision safe; a label keeps it from being scheduled at all.
@@ -2085,12 +2089,19 @@ file the base's new commits changed runs in the worktree, in order. Tracked chan
 the steps leave are committed on the branch as one commit, `chore: refresh after the
 rebase — <names>`, so a regenerated file lands and the gates judge it; an install
 leaves nothing to commit. A step that fails parks the slice with the step's name, and
-the retry runs the steps again:
+the retry runs the steps again. This is what a step that ran looks like:
 
 ```
   #105: the rebase brought scripts/inventory.json — refreshing: inventory …
      ✓ refreshed: committed scripts/inventory.json (inventory)
 ```
+
+The land refuses a worktree with uncommitted files before it runs any of this, so a file
+you wrote after `slice-done.sh` does not go into that commit. What a step that failed
+leaves behind would be refused the same way at the retry, so the land takes it out again
+and prints the command that shows it (`git stash show -p <commit>`; it is not in the
+stash list). A dispatcher that is killed during a step cannot do that: commit or
+revert what is there, then `azelf retry <ticket>`.
 
 What the base brought is counted from a record, not from the land's own rebase. Each
 worktree has one, `azelf-base` in its git dir: the base commit it was last installed and

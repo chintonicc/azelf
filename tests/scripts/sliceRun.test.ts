@@ -3352,6 +3352,34 @@ describe("a session waiting on a lock that frees", () => {
     );
   });
 
+  it("leaves a held slice's session alone, and wakes it after the release", async () => {
+    const fx = waiting("while :; do sleep 1; done");
+    d = startDispatcher(fx, [
+      "--auto",
+      "--no-review",
+      "-y",
+      "--interval",
+      "1",
+      "40",
+    ]);
+    await d.until(WAITING);
+    sh(fx.main, "./scripts/azelf hold 40 --why 'I am working in it'");
+    sh(fx.wt(44), "./scripts/db-lock.sh release");
+    await d.until("DB lock free");
+    const rounds = () => d?.output().match(/\[round \d+\]/g)?.length ?? 0;
+    const seen = rounds();
+    await waitFor("four more rounds", () => rounds() >= seen + 4);
+
+    expect(d.output()).not.toContain("ending its session");
+    expect(idling()).toBe(true);
+
+    sh(fx.main, "./scripts/azelf release 40");
+    await d.until(ENDING);
+    await waitFor("the relaunched session", () =>
+      existsSync(join(fx.root, "relaunched")),
+    );
+  });
+
   it("does not end a session whose worktree changes every round", async () => {
     const fx = waiting(
       "while :; do date +%s%N >> busy.txt; git add busy.txt; git commit -qm busy; sleep 0.4; done",
@@ -3625,6 +3653,96 @@ describe("refreshing after a rebase", () => {
     );
     expect(r.code).toBe(1);
     expect(existsSync(join(c.wt(40), "a.txt"))).toBe(true);
+  });
+
+  /**
+   * A slice its session rebased itself, over a base that brought gen/in.txt, so
+   * the land owes it the step though it rebases nothing.
+   */
+  const rebasedByItsSession = (extra: string) => {
+    const fx = makeConsumer({
+      worktrees: [40],
+      remote: true,
+      agent: ["true"],
+      configExtra: extra,
+    });
+    // The record, as a prep writes it.
+    writeFileSync(
+      git(
+        fx.wt(40),
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-path",
+        "azelf-base",
+      ),
+      `${git(fx.main, "rev-parse", "main")}\n`,
+    );
+    commitIn(fx.wt(40), "a.txt", "a\n", "feat: a");
+    mkdirSync(join(fx.main, "gen"));
+    commitIn(fx.main, "gen/in.txt", "2\n", "main: in");
+    git(fx.main, "push", "-q", "origin", "main");
+    git(fx.wt(40), "rebase", "-q", "main");
+    sh(fx.wt(40), "./scripts/slice-done.sh");
+    return fx;
+  };
+  const DIRTY =
+    "worktree is dirty (someone kept working after marking it done)";
+
+  it.each([
+    ["with a step due", REGEN],
+    ["with none", ""],
+  ])("refuses a file written after done, %s", (_, extra) => {
+    c = rebasedByItsSession(extra);
+    writeFileSync(join(c.wt(40), "wip.txt"), "half an idea\n");
+
+    const r = runDispatcher(c, auto);
+
+    expect(r.out).toContain(DIRTY);
+    expect(r.out).not.toContain("refreshing:");
+    expect(r.code).toBe(1);
+    expect(git(c.main, "log", "--format=%s", "-1")).toBe("main: in");
+    expect(git(c.wt(40), "log", "--format=%s", "-1")).toBe("feat: a");
+    expect(readFileSync(join(c.wt(40), "wip.txt"), "utf8")).toBe(
+      "half an idea\n",
+    );
+  });
+
+  it("lands it without the file, with what the step wrote", () => {
+    c = rebasedByItsSession(REGEN);
+
+    const r = runDispatcher(c, auto);
+
+    expect(r.code).toBe(0);
+    expect(git(c.main, "log", "--format=%s", "-2")).toBe(
+      "chore: refresh after the rebase — regen\nfeat: a",
+    );
+  });
+
+  it("takes out what a failed step left, keeps it, and lands at the next try", () => {
+    c = rebasedByItsSession(
+      `refresh: [{ when: ["gen/*.txt"], run: ["bash", "-c", "echo half > gen/out.txt; echo half >> a.txt; [ ! -f ../down ] && git checkout -q a.txt && echo whole > gen/out.txt"], name: "regen" }],`,
+    );
+    const wt = c.wt(40);
+    writeFileSync(join(c.root, "down"), "");
+
+    const first = runDispatcher(c, auto);
+
+    expect(first.code).toBe(1);
+    expect(first.out).toContain("refresh step `regen` failed after the rebase");
+    expect(git(wt, "status", "--porcelain")).toBe("");
+    const kept = first.out.match(/git stash show -p ([0-9a-f]+)/)?.[1] ?? "";
+    expect(git(wt, "show", `${kept}:gen/out.txt`)).toBe("half");
+    expect(git(wt, "show", `${kept}:a.txt`)).toBe("a\nhalf");
+    // Beside the stash that every worktree and session of the repo shares.
+    expect(git(wt, "stash", "list")).toBe("");
+
+    rmSync(join(c.root, "down"));
+    const second = runDispatcher(c, auto);
+
+    expect(second.out).not.toContain(DIRTY);
+    expect(second.code).toBe(0);
+    expect(readFileSync(join(c.main, "gen/out.txt"), "utf8")).toBe("whole\n");
+    expect(readFileSync(join(c.main, "a.txt"), "utf8")).toBe("a\n");
   });
 
   it("the config refuses a step without patterns or without a command", async () => {

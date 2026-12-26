@@ -313,6 +313,56 @@ describe("a session that stopped on an API error, and is left alone or not", () 
     expect(s.alive()).toBe(true);
   });
 
+  describe("after it handed its slice over", () => {
+    /** Handed over `min` minutes ago, and released. */
+    const handedOver = (s: ReturnType<typeof cutOne>, min: number) => {
+      sh(s.wt, './scripts/slice-done.sh --hand-over "option A or B?"');
+      sh(c.main, "./scripts/azelf release 40");
+      s.old(join(s.wt, ".slice-interrupted"), min);
+    };
+    const answered = {
+      transcript:
+        jsonl(line.user(now - 12 * MIN, "Take option B, and go on")) +
+        cutOff(now - 10 * MIN),
+      consumer: { configExtra: "quietAfterMinutes: 1," },
+    };
+    const leftAlone = async (s: ReturnType<typeof cutOne>) => {
+      run(AUTO);
+      await d?.until("has been quiet for 10 min");
+      await moreRounds(3);
+
+      expect(d?.output()).toMatch(
+        new RegExp(
+          `its session stopped at \\d\\d:\\d\\d on an API error: ${SLEPT}\\n {2}look at its tab`,
+        ),
+      );
+      expect(d?.output()).not.toMatch(CUT);
+      expect(s.alive()).toBe(true);
+    };
+
+    it("is left alone when a person answered it", async () => {
+      const s = cutOne(answered);
+      handedOver(s, 14);
+      await leftAlone(s);
+    });
+
+    it("is left alone when the answer came before its second hand-over", async () => {
+      const s = cutOne(answered);
+      handedOver(s, 14);
+      sh(s.wt, './scripts/slice-done.sh --hand-over "and now sign in"');
+      sh(c.main, "./scripts/azelf release 40");
+      await leftAlone(s);
+    });
+
+    it("is ended when nobody did", async () => {
+      const s = cutOne(answered);
+      handedOver(s, 11);
+      run(AUTO);
+      await d?.until(CUT);
+      await waitFor("the session's end", () => !s.alive());
+    });
+  });
+
   it("is not started again once it said done, whatever its transcript ends on", async () => {
     cutOne({ consumer: { gate: ["false"] } });
     sh(c.wt(40), "./scripts/slice-done.sh");
