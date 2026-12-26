@@ -171,6 +171,13 @@ when you file them.
 a `.slice-live` whose pid is no longer the session; the dispatcher notices, marks the
 worktree `.slice-interrupted`, and opens a new session there.
 
+**A session an API error cut off is started again**, under `--auto`: five minutes after
+the error, at most three times per slice and run, with its commits and uncommitted files.
+Do not end it or tell it to go on yourself. When the log says a session stopped "on an
+error a new session would run into as well" (signed out, a usage limit), nothing is
+restarted: tell the user, with the error's text. Without `--auto` the quiet line names the
+error, and the session goes on when the user tells it to in its tab.
+
 **Bumping azelf mid-wave splits the wave.** The dispatcher keeps the version it
 started with, says `azelf changed under this run`, and every session and land it starts
 from then on runs the new one. Restart it when nothing is landing.

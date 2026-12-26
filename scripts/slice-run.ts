@@ -198,6 +198,8 @@ import {
   parentFromBody,
   ticketText,
 } from "./slice-tracker";
+// Whether a session's transcript ends on an API error, and what identifies one.
+import { type ApiError, endedOnApiError } from "./slice-transcript";
 // Which azelf this is, read again every round: see the version check below.
 import { installedVersion, ownRoot } from "./slice-version";
 
@@ -1875,11 +1877,187 @@ const stamp = (ms: number): string => {
 };
 
 /**
+ * Live, and nobody else's: not done, not said to be over, not held, and not
+ * waiting on the DB lock. Each of those is counted, and said, elsewhere.
+ */
+const shouldBeWorking = (t: Ticket): boolean =>
+  t.open &&
+  !holds.has(t.id) &&
+  hasSession(t.id) &&
+  !isReadyToLand(t.id) &&
+  waitingForYou(t.id) === null &&
+  !isWaitingOnLock(t.id);
+
+/**
+ * The API error a slice's session stopped on, with the transcript it is in, or
+ * null. Only the newest transcript of the worktree counts, and only an error
+ * newer than `.slice-live`: until a new session writes its first line, the newest
+ * transcript is still the one of the session it replaced.
+ */
+function stoppedOnApiError(
+  n: TicketId,
+): (ApiError & { transcript: string }) | null {
+  const wt = worktreeFor(n);
+  const dir = transcriptDir(wt);
+  if (!dir) return null;
+  let newest: { path: string; at: number } | null = null;
+  for (const f of readdirSync(dir)) {
+    if (!f.endsWith(".jsonl")) continue;
+    const path = join(dir, f);
+    const at = mtimeOf(path);
+    if (at !== null && at > (newest?.at ?? 0)) newest = { path, at };
+  }
+  const error = newest && endedOnApiError(newest.path);
+  const started = mtimeOf(join(wt, LIVE_MARKER));
+  if (!newest || !error || started === null || error.at < started) return null;
+  return { ...error, transcript: newest.path };
+}
+
+/** The last write of a subagent of this session, or 0. It wakes the session. */
+function lastSubagentWrite(transcript: string): number {
+  const dir = join(transcript.slice(0, -".jsonl".length), "subagents");
+  try {
+    return Math.max(
+      0,
+      ...readdirSync(dir, { recursive: true, encoding: "utf8" }).map(
+        (f) => mtimeOf(join(dir, f)) ?? 0,
+      ),
+    );
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * How long a session cut off by an API error is left alone first. Claude Code
+ * goes on by itself after some of them, within seconds where it was seen, and a
+ * background task that ends wakes it too.
+ */
+const CUT_OFF_WAIT_MS = 5 * 60_000;
+/** Times a slice is started again after an API error, per run. */
+const CUT_OFF_RESTARTS = 3;
+const cutOffRestarts = new Map<TicketId, number>();
+/** When this run last came back from a sleep, which gave no session any time. */
+let wokeAt = 0;
+
+/**
+ * Is this slice to be started again because an API error cut its session off?
+ * The session to end and the error, or null.
+ *
+ * Every condition is one under which ending it would cost more than it brings:
+ *  - the ordinary relaunch would not take the slice (`mayStart`), and it would
+ *    be left with no session at all; the same for a rebase in progress in it,
+ *    which would then read as someone's work by hand;
+ *  - the session was started without --auto, so a person may be at its tab, and
+ *    the one that replaced it would land by itself;
+ *  - no read of the tracker went through this round, so the network is gone, and
+ *    a new session would stop on the same error.
+ * The hold is asked of git again, since a land may have taken half an hour after
+ * the top of the round.
+ */
+function cutOffToRestart(
+  t: Ticket,
+  tickets: Ticket[],
+): { pid: number; error: ApiError } | null {
+  if (!autoLand || once || outageSince !== null) return null;
+  if ((cutOffRestarts.get(t.id) ?? 0) >= CUT_OFF_RESTARTS) return null;
+  if (!shouldBeWorking(t) || !mayStart(t, tickets, false)) return null;
+  if (t.exclusive && exclusiveInFlight(tickets)?.id !== t.id) return null;
+  const error = stoppedOnApiError(t.id);
+  if (!error?.passing) return null;
+  const at = lastActivity(t.id);
+  if (at === null) return null;
+  const last = Math.max(
+    at,
+    error.at,
+    lastSubagentWrite(error.transcript),
+    wokeAt,
+  );
+  if (Date.now() - last < CUT_OFF_WAIT_MS) return null;
+  const wt = worktreeFor(t.id);
+  if (holdOf(repoRoot, wt) || handWork(wt)) return null;
+  const pid = liveSession(t.id);
+  return pid !== null && selfLands(t.id, pid) ? { pid, error } : null;
+}
+
+/**
+ * End the sessions an API error cut off, so this round or the next starts their
+ * slices again. On consumer-a one slice lost its turn four times in a day because
+ * the Mac slept during a response. The session then sits at its prompt, live, and
+ * each time a person had to tell it to go on.
+ *
+ * As `azelf relaunch` does it: `.slice-interrupted` first, which keeps the
+ * commits from landing as a finished ticket and closes the old tab, then the
+ * agent. `.slice-live` is left to the old session's own trap: if the agent
+ * cannot be ended, the slice still has a session and must not get a second.
+ * Nothing in the worktree is touched, a finding in `.slice-reviews/` included.
+ */
+function restartCutOff(tickets: Ticket[]): void {
+  for (const t of tickets) {
+    const cut = cutOffToRestart(t, tickets);
+    if (!cut) continue;
+    const nth = (cutOffRestarts.get(t.id) ?? 0) + 1;
+    cutOffRestarts.set(t.id, nth);
+    console.log(
+      `\n[round ${round}] ${ref(
+        t.id,
+      )}: an API error cut its session off at ${clock(
+        cut.error.at,
+      )} — ending it, to start the slice again (${nth} of ${CUT_OFF_RESTARTS} in this run); its commits and uncommitted files stay\n  it said: ${
+        cut.error.text
+      }`,
+    );
+    const marker = join(worktreeFor(t.id), INTERRUPTED_MARKER);
+    writeFileSync(marker, `${RELAUNCH_MARK}\n`);
+    if (endAgentUnder(cut.pid)) {
+      quietSince.delete(t.id);
+      // Asked again below: the session that was live a moment ago is not.
+      sessionAnswers.clear();
+      startingAnswers.clear();
+      processTable = null;
+    } else {
+      rmSync(marker, { force: true });
+      console.log(
+        `  could not end the agent under pid ${cut.pid} — close that tab yourself.`,
+      );
+    }
+  }
+}
+
+/** The errors already reported by `noteApiErrors`, per slice, by their time. */
+const saidApiError = new Map<TicketId, number>();
+
+/**
+ * Say at once, and once, that a session stopped on an error a new session would
+ * run into as well: signed out, a usage limit reached. Nothing here can put that
+ * right, so there is nothing to wait for.
+ */
+function noteApiErrors(all: Ticket[]): void {
+  for (const t of all) {
+    if (!shouldBeWorking(t)) continue;
+    const error = stoppedOnApiError(t.id);
+    if (!error || error.passing || saidApiError.get(t.id) === error.at) {
+      continue;
+    }
+    saidApiError.set(t.id, error.at);
+    console.log(
+      `\n[round ${round}] ${ref(t.id)}: its session stopped at ${clock(
+        error.at,
+      )} on an error a new session would run into as well: ${
+        error.text
+      }\n  it is not started again: put that right, then tell it in its tab to go on`,
+    );
+  }
+}
+
+/**
  * Say once per stretch of quiet that a running session has shown no sign of
  * work, and count it apart from running. Not "stalled": a session thinking
  * for 31 minutes is quiet too, so the line says where to look and azelf types
  * nothing into the tab. A slice waiting on the DB lock, one that said its
- * turn is over, and one marked done are each counted elsewhere already.
+ * turn is over, and one marked done are each counted elsewhere already. When its
+ * transcript ends on an API error the line names it, and one that is about to be
+ * started again for that (`restartCutOff`) is not called quiet.
  *
  * Nor a held one: its session waits on a person, and "may have stopped" sent
  * that person on consumer-b to look for the question in the worktree.
@@ -1895,29 +2073,33 @@ function noteQuiet(all: Ticket[]): void {
       saidQuiet.delete(t.id);
       continue;
     }
-    if (
-      !t.open ||
-      !hasSession(t.id) ||
-      isReadyToLand(t.id) ||
-      waitingForYou(t.id) !== null ||
-      existsSync(join(worktreeFor(t.id), LOCK_WAIT_MARKER))
-    ) {
-      continue;
-    }
+    if (!shouldBeWorking(t)) continue;
     const at = lastActivity(t.id);
     if (at === null || now - at < quietAfterMinutes * 60_000) continue;
+    if (cutOffToRestart(t, all)) continue;
     quietSince.set(t.id, at);
     if (saidQuiet.get(t.id) === at) continue;
     saidQuiet.set(t.id, at);
     const transcript = transcriptDir(worktreeFor(t.id))
       ? ", nothing in its transcript"
       : "";
+    const error = stoppedOnApiError(t.id);
+    const restarts = cutOffRestarts.get(t.id) ?? 0;
+    const why = error
+      ? `its session stopped at ${clock(error.at)} on an API error${
+          restarts
+            ? `, after ${restarts} restart${
+                restarts === 1 ? "" : "s"
+              } for one in this run`
+            : ""
+        }: ${error.text}\n  look at its tab: it goes on when it is told to`
+      : "its session may have stopped (the Mac slept, an API error), be waiting at its prompt, or still be thinking: look at its tab";
     console.log(
       `\n[round ${round}] ${ref(t.id)} has been quiet for ${Math.round(
         (now - at) / 60_000,
       )} min — no changed file, no commit${transcript} since ${clock(
         at,
-      )}\n  its session may have stopped (the Mac slept, an API error), be waiting at its prompt, or still be thinking: look at its tab`,
+      )}\n  ${why}`,
     );
   }
 }
@@ -2349,22 +2531,10 @@ function unparkClosed(tickets: Ticket[]): void {
  * claim`, and the loser exits having done nothing but be refused.
  */
 function runnable(tickets: Ticket[], lockHeld: boolean): Ticket[] {
-  const closed = new Set(tickets.filter((t) => !t.open).map((t) => t.id));
   const flying = exclusiveInFlight(tickets);
   let exclusiveTaken = false;
   const ready = tickets.filter(
-    (t) =>
-      t.open &&
-      !occupied(t.id) &&
-      !isReadyToLand(t.id) &&
-      !parked.has(t.id) &&
-      !paused.has(t.id) &&
-      !handsOff(t.id) &&
-      !hasLandRecord(t.id) &&
-      !(lockHeld && isWaitingOnLock(t.id)) &&
-      !t.human &&
-      t.foreignBlockers.length === 0 &&
-      t.blockedBy.every((b) => closed.has(b)),
+    (t) => !occupied(t.id) && mayStart(t, tickets, lockHeld),
   );
   return ready.filter((t) => {
     if (!t.exclusive) return true;
@@ -2373,6 +2543,25 @@ function runnable(tickets: Ticket[], lockHeld: boolean): Ticket[] {
     exclusiveTaken = true;
     return true;
   });
+}
+
+/**
+ * `runnable` for one ticket, without its session and the exclusive group:
+ * would it be started if no session were open in it?
+ */
+function mayStart(t: Ticket, tickets: Ticket[], lockHeld: boolean): boolean {
+  return (
+    t.open &&
+    !isReadyToLand(t.id) &&
+    !parked.has(t.id) &&
+    !paused.has(t.id) &&
+    !handsOff(t.id) &&
+    !hasLandRecord(t.id) &&
+    !(lockHeld && isWaitingOnLock(t.id)) &&
+    !t.human &&
+    t.foreignBlockers.length === 0 &&
+    t.blockedBy.every((b) => tickets.some((o) => o.id === b && !o.open))
+  );
 }
 
 /**
@@ -5568,8 +5757,8 @@ function landOrder(ready: Ticket[]): Ticket[] {
 }
 
 /**
- * The first line of `.slice-interrupted` when `markForRelaunch` wrote it. The
- * other writers put a pid there. The old session's tab reads it too, to tell a
+ * The first line of `.slice-interrupted` when `markForRelaunch` or
+ * `restartCutOff` wrote it. The other writer puts a pid there. The old session's tab reads it too, to tell a
  * replacement from a crash: see "Closing the tab" in slice-session.sh.
  */
 const RELAUNCH_MARK = "relaunch";
@@ -8768,6 +8957,7 @@ const sleepGapMs = Number(process.env.SLICE_SLEEP_GAP_SECONDS ?? 60) * 1000;
 function noteSleep(from: number, to: number): void {
   const gap = to - from - intervalMs;
   if (gap < sleepGapMs) return;
+  wokeAt = to;
   console.log(
     `\n  this Mac was asleep, or this run was stopped, for about ${aboutLong(
       gap,
@@ -8823,6 +9013,7 @@ try {
     noteHolds(tickets);
     noteHandWork(tickets);
     noteFinished(tickets);
+    noteApiErrors(tickets);
     noteQuiet(tickets);
     if (round === 1) noteRunMode(tickets);
 
@@ -8903,6 +9094,7 @@ try {
       lastLockBlock = "";
     }
     wakeLockWaiters(tickets, holder);
+    restartCutOff(tickets);
 
     const up = tickets.filter((t) => t.open && occupied(t.id));
     const free = maxParallel - up.length;

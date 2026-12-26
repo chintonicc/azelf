@@ -346,6 +346,30 @@ is never called quiet: it gets a reminder of its hold instead.
   its session may have stopped (the Mac slept, an API error), be waiting at its prompt, or still be thinking: look at its tab
 ```
 
+**A session an API error cut off is started again**, under `--auto`. When the Mac sleeps
+during a response, or the connection is lost, Claude Code ends the turn with an error and
+waits at its prompt. On consumer-a one slice lost its turn four times in a day that way.
+The run reads the end of the session's transcript. When the last thing said there is such
+an error, and nothing has moved for five minutes, it ends the session and starts the slice
+again in the same worktree, with its commits and its uncommitted files:
+
+```
+[round 12] #95: an API error cut its session off at 21:13 — ending it, to start the slice again (1 of 3 in this run); its commits and uncommitted files stay
+  it said: API Error: Your computer went to sleep mid-response. The response above may be incomplete.
+```
+
+- **Three times per slice and run.** After that the quiet line comes as above, and names
+  the error.
+- **Not** for a slice that is held, done, paused, waiting for you or for the DB lock, or
+  that has a rebase in progress; not for a session started without `--auto`, nor while the
+  tracker cannot be reached or a subagent still writes.
+- **An error that is not about the connection is only reported**, at once and with its
+  text: a usage limit reached, signed out. A new session would run into it as well.
+- **Without `--auto`, and with `--once`,** nothing is ended. The quiet line names the error.
+
+`quietAfterMinutes` does not change any of this. Only Claude Code's transcripts are read;
+another agent's session is quiet, as above.
+
 On macOS the run keeps the machine awake while it lasts (`caffeinate -is -w <its pid>`,
 which ends with it); `keepAwake: false` turns that off. Not for `--once`. That holds
 only on mains power: on battery a closed lid sleeps the Mac anyway. So the run says

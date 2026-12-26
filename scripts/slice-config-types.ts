@@ -201,7 +201,10 @@ export type SliceConfig = {
    * `~/.claude/projects/`). A quiet session is counted apart from running and
    * said once, with "look at its tab": it may have stopped (the Mac slept, an
    * API error), be waiting at its prompt, or be thinking for a long time.
-   * azelf types nothing into it.
+   * azelf types nothing into it. When its transcript ends on an API error the
+   * line names it. Under --auto a session cut off by a lost connection is
+   * started again after five minutes, whatever this is set to
+   * (`restartCutOff` in slice-run.ts).
    *
    * A held slice is never quiet. One still held this long after the run said
    * so is said once more, with who, why and what releases it.
