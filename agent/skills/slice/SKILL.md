@@ -168,6 +168,10 @@ device), it goes in there. `-m "<text>"` and `-F <file>` work too, with a file o
 the worktree. A run that is refused keeps nothing, so pass the report again with the
 next one.
 
+When `.slice-reviews/earlier-reports.md` is there, earlier sessions of this ticket reported
+that. Read it before you start. The land posts it together with your report, so say what
+you did and what has changed since, and do not repeat it.
+
 **It did not, or there was no start instruction.** Stop with the tree committed and
 the gates green, and say so where the dispatcher can see it:
 

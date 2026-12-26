@@ -159,6 +159,13 @@ if ! ticket="$(slice_ticket_from_branch "$branch")"; then
   exit 1
 fi
 
+# Keep the reports in these markers for the land, before they are deleted or
+# written over (see slice-report.ts). Never in the way of what follows.
+keep_reports() {
+  bun "$SLICE_AZELF_DIR/scripts/slice-report.ts" keep "$worktree_root" "$@" ||
+    echo "warning: couldn't keep the report in $* — the ticket closes without it." >&2
+}
+
 # ─── Handing the slice to a person ─────────────────────────────────────────
 #
 # For what no session can do for itself, and for a decision the ticket reserves
@@ -188,6 +195,8 @@ if $handing_over; then
   session_pid="$(head -n 1 "$worktree_root/.slice-live" 2>/dev/null | tr -d '[:space:]' || true)"
   bun "$SLICE_AZELF_DIR/scripts/slice-run.ts" --hold "$ticket" --by "its session" --why "$why"
   printf '%s\n' "$session_pid" >"$worktree_root/.slice-interrupted"
+  # What it said when it was done before still belongs on the ticket.
+  keep_reports .slice-ready-to-land .slice-finished
   rm -f "$worktree_root/.slice-ready-to-land"
   rm -f "$worktree_root/.slice-finished"
   echo "  end your turn — a person takes it from here"
@@ -336,13 +345,20 @@ fi
 # person releases that slice. A --stuck one is not used: it says what was in the
 # way, not what lands. With neither, a second run keeps the first one's report,
 # as it keeps the pid above.
+#
+# With .slice-live there too, the done marker is not from this session: a start
+# writes the one, and this script deletes it when it writes the other. That
+# report is kept as an earlier session's, whatever this one says.
+if [[ -f "$live_marker" && -f "$done_marker" ]]; then
+  keep_reports .slice-ready-to-land
+fi
 finished_marker="$worktree_root/.slice-finished"
 if ! $report_text_given && ! $report_file_given; then
   if [[ -f "$finished_marker" ]]; then
     if [[ "$(sed -n 2p "$finished_marker" | tr -d '[:space:]')" == "finished" ]]; then
       report="$(tail -n +4 "$finished_marker")"
     fi
-  elif [[ -f "$done_marker" ]]; then
+  elif [[ -f "$done_marker" && ! -f "$live_marker" ]]; then
     report="$(tail -n +4 "$done_marker")"
   fi
 fi
@@ -358,6 +374,11 @@ fi
 #
 # Lines 1 and 2 are read by position, here, in slice-land.sh and in
 # slice-run.ts. The report comes after them and a blank line.
+#
+# What the dispatcher noted of its own rebases since the last time goes first
+# (LAND_BASE_RECORD in slice-run.ts): it counts from this declaration on, and the
+# marker is what a dispatcher acts on.
+rm -f "$(git rev-parse --path-format=absolute --git-path azelf-land-base)"
 {
   printf '%s\n%s\n' "$session_pid" "$(git rev-parse HEAD)"
   if [[ -n "$report" ]]; then printf '\n%s\n' "$report"; fi
@@ -369,6 +390,9 @@ rm -f "$finished_marker"
 
 echo "✓ $(slice_ref "$ticket") marked done ($to_land commit(s) to land)$counted"
 if [[ -n "$report" ]]; then echo "  its report goes into the comment that closes the ticket"; fi
+if [[ -s "$(git rev-parse --path-format=absolute --git-path azelf-reports)" ]]; then
+  echo "  what earlier sessions of this ticket reported goes there too"
+fi
 echo
 echo "  slice-run.ts will re-run the gates, land it, and close the ticket."
 echo "  not running slice-run.ts? land it by hand from the main worktree:"

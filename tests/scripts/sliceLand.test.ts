@@ -387,6 +387,72 @@ describe("the report a slice is marked done with", () => {
     expect(landed().comment).toContain("## Report\n\nBuilt a.txt.\n");
   });
 
+  /** The store's own command, as the dispatcher and the session script use it. */
+  const keep = (name: string) =>
+    sh(
+      c.wt(40),
+      `bun ${join(AZELF, "scripts", "slice-report.ts")} keep . ${name}`,
+    );
+  const from = (more = "") =>
+    new RegExp(
+      `### From the session that finished at \`[0-9a-f]{7}\`${more}\\n`,
+    );
+
+  it("is kept as an earlier session's when a new one was started over it", () => {
+    sh(c.wt(40), `${DONE} -m 'the first'`);
+    writeFileSync(join(c.wt(40), ".slice-live"), "4242\n");
+
+    const done = sh(c.wt(40), `${DONE} -m 'the second'`);
+
+    expect(done).toContain("what earlier sessions of this ticket reported");
+    const { comment } = landed();
+    expect(comment).toMatch(from(", before the slice went back"));
+    expect(comment.indexOf("the first")).toBeLessThan(
+      comment.indexOf("the second"),
+    );
+    expect(comment.split("the first")).toHaveLength(2);
+  });
+
+  it("is kept when the slice is handed to a person after it", () => {
+    sh(c.wt(40), `${DONE} -m 'the first'`);
+    sh(c.wt(40), `${DONE} --hand-over 'sign in'`);
+    git(c.main, "worktree", "unlock", c.wt(40));
+
+    sh(c.wt(40), DONE);
+
+    expect(landed().comment).toMatch(
+      /before the slice went back\n\nthe first\n$/,
+    );
+  });
+
+  it("is kept once when the one who keeps it runs twice, and not a --stuck one", () => {
+    sh(c.wt(40), "./scripts/slice-finished.sh -m 'the first'");
+    keep(".slice-finished");
+    keep(".slice-finished");
+    sh(c.wt(40), "./scripts/slice-finished.sh --stuck -m 'gates red'");
+    keep(".slice-finished");
+
+    sh(c.wt(40), DONE);
+
+    const { comment } = landed();
+    expect(comment.split("the first")).toHaveLength(2);
+    expect(comment).not.toContain("gates red");
+  });
+
+  it("is cut alone when it is the long one of two", () => {
+    writeFileSync(join(c.root, "report.md"), "x".repeat(80_000));
+    sh(c.wt(40), `${DONE} -F ${join(c.root, "report.md")}`);
+    keep(".slice-ready-to-land");
+
+    sh(c.wt(40), `${DONE} -m 'the second, whole'`);
+
+    const { comment } = landed();
+    expect(comment).toMatch(/_Cut to its first \d+ of 80000 characters/);
+    expect(comment.endsWith("\n\nthe second, whole\n")).toBe(true);
+    expect(comment.length).toBeLessThan(65_536);
+    expect(comment.length).toBeGreaterThan(64_000);
+  });
+
   it("is cut when it is over GitHub's limit, and the comment says so", () => {
     // Two units each, so a cut by units could keep half of one.
     writeFileSync(join(c.root, "report.md"), `x${"😀".repeat(40_000)}`);

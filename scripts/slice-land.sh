@@ -227,8 +227,6 @@ if [[ -f "$worktree_path/.slice-ready-to-land" ]]; then
   # Line 2, when slice-done.sh wrote one: the head the agent declared done at,
   # BEFORE any rebase moved it. See the note there for why that matters.
   marker_declared="$(sed -n 2p "$worktree_path/.slice-ready-to-land" | tr -d '[:space:]')"
-  # After a blank line, the session's report, when it left one.
-  report="$(tail -n +4 "$worktree_path/.slice-ready-to-land")"
 elif [[ -f "$worktree_path/.slice-live" ]]; then
   session_pid="$(head -n 1 "$worktree_path/.slice-live" | tr -d '[:space:]')"
   session_declared_done=false
@@ -314,12 +312,12 @@ if $finishing; then
 else
   declared_head="$marker_declared"
 
-  # The report as the close comment will hold it, under its heading and cut to
+  # The report in the marker, and those of the sessions before it when the slice
+  # was sent back, as the close comment will hold them: under a heading and cut to
   # what GitHub takes beside the rest. Before the push, because between the push
   # and the land record below there should be nothing to wait for. If it cannot
   # be done, the slice lands and its ticket closes without the report.
-  if [[ -n "$report" ]] &&
-     ! report="$(printf '%s\n' "$report" | bun "$SLICE_AZELF_DIR/scripts/slice-report.ts" "$close_comment")"; then
+  if ! report="$(bun "$SLICE_AZELF_DIR/scripts/slice-report.ts" close "$worktree_path" "$close_comment")"; then
     echo "warning: couldn't read the session's report — $ticket_ref closes without it." >&2
     report=""
   fi

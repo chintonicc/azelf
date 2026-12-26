@@ -514,12 +514,44 @@ if [[ -f "$worktree_path/.slice-reviews/last-block.md" ]]; then
     sent_back="gates"
   fi
 fi
+# What earlier sessions of this ticket reported, for this one to read. The land
+# posts it from the worktree's git dir (slice-report.ts); this is a copy inside
+# the worktree, because an agent may have to ask before it reads outside of it.
+# Where git does not ignore .slice-reviews/, a file there would make the slice
+# dirty, so the copy stays beside the original.
+#
+# A session that starts here is after the one that wrote .slice-finished, which
+# is deleted below. Only for a start: after a prep the slice can still be marked
+# done as it is, with that report as its own.
+if ! $prep_only && ! $provision; then
+  bun "$SLICE_AZELF_DIR/scripts/slice-report.ts" keep "$worktree_path" .slice-finished ||
+    echo "warning: couldn't keep the report in .slice-finished — the ticket closes without it." >&2
+fi
+earlier_reports=""
+reports_store="$(git -C "$worktree_path" rev-parse --path-format=absolute --git-path azelf-reports)"
+if [[ -s "$reports_store" ]]; then
+  earlier_reports=".slice-reviews/earlier-reports.md"
+  reports_copy="$worktree_path/$earlier_reports"
+  if git -C "$worktree_path" check-ignore -q "$earlier_reports"; then
+    mkdir -p "$worktree_path/.slice-reviews"
+  else
+    earlier_reports="$reports_store.md"
+    reports_copy="$earlier_reports"
+  fi
+  if ! bun "$SLICE_AZELF_DIR/scripts/slice-report.ts" earlier "$worktree_path" >"$reports_copy"; then
+    echo "warning: couldn't write $earlier_reports, what earlier sessions of $ticket_ref reported." >&2
+    earlier_reports=""
+  fi
+fi
 if brief=$(slice_tracker_brief "$ticket" 2>&1); then
   printf '%s\n' "$brief" >"$ticket_file"
   if [[ "$sent_back" == "gates" ]]; then
     printf '\n---\n\n(from azelf, not part of the ticket) The last land of this slice stopped on a red gate. What it said is in .slice-reviews/last-block.md in this worktree.\n' >>"$ticket_file"
   elif [[ "$sent_back" == "review" ]]; then
     printf '\n---\n\n(from azelf, not part of the ticket) The last land of this slice was refused by the spec review. Its finding is in .slice-reviews/last-block.md in this worktree.\n' >>"$ticket_file"
+  fi
+  if [[ -n "$earlier_reports" ]]; then
+    printf '\n---\n\n(from azelf, not part of the ticket) What earlier sessions of this ticket reported is in %s.\n' "$earlier_reports" >>"$ticket_file"
   fi
   echo "✓ wrote .slice-ticket.md — the ticket, readable without gh"
 else
@@ -757,7 +789,7 @@ rm -f "$worktree_path/.slice-run-mode"
 
 # Said by the last session here when its turn was over (slice-finished.sh),
 # and read by the dispatcher as "waiting for you". A session is starting now,
-# so the slice is running again.
+# so the slice is running again. Its report was kept above, before the brief.
 rm -f "$worktree_path/.slice-finished"
 
 # The opening instruction, so a slice starts working when its tab opens
@@ -837,6 +869,10 @@ if [[ "$sent_back" == "gates" ]]; then
   start_prompt="$start_prompt The last land of this slice stopped on a red gate. What the gate said, and what the rebase brought in, is in .slice-reviews/last-block.md in this worktree. Fix it here, keeping what other slices landed, and run the gates; if they are green as they are, say so and finish."
 elif [[ "$sent_back" == "review" ]]; then
   start_prompt="$start_prompt The last land of this slice was refused by the spec review. Its finding is in .slice-reviews/last-block.md in this worktree, and .slice-ticket.md is the ticket as it reads now. Fix what the finding names that the ticket still asks for; if nothing is left, say so and finish."
+fi
+
+if [[ -n "$earlier_reports" ]]; then
+  start_prompt="$start_prompt What earlier sessions of this ticket reported is in $earlier_reports: read it. The land puts those reports on the ticket together with yours, so say in yours what you did and what has changed since, and don't repeat them."
 fi
 
 # The slice's ports, in the prompt as well as the environment: the prompt is

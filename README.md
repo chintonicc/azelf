@@ -460,8 +460,10 @@ follow-up to a slice that already said done:
 It removes what says the slice is finished, ends the session that said done if it is still
 sitting at its prompt, and marks the worktree as a crash does, so the ordinary relaunch
 path opens the session and rewrites `.slice-ticket.md`, which ends with a pointer to the
-finding. For a slice parked on red gates the finding is what the gate said, the file a
-slice [sent back by the run](#a-clean-rebase-that-turns-a-gate-red) gets too. Else it is
+finding. What the old session reported is
+[kept for the ticket](#a-landed-ticket-carries-the-sessions-report). For a slice parked
+on red gates the finding is what the gate said, the file a slice
+[sent back by the run](#a-clean-rebase-that-turns-a-gate-red) gets too. Else it is
 the last attempt in `.slice-reviews/ticket-<n>.md`, when its spec section says `VERDICT:
 BLOCK`; otherwise there is none and the session starts without one. It also starts without
 one when git does not ignore `.slice-reviews/` in the worktree, and the line says so. With no dispatcher
@@ -1217,10 +1219,31 @@ without one of these flags is, in this order:
 
 - the report in `.slice-finished`, so releasing a slice that finished with
   `slice-finished.sh` keeps what it said. A `--stuck` report is not used;
-- the report of an earlier `slice-done.sh` in the same worktree.
+- the report of an earlier `slice-done.sh` of the same session.
+
+**A slice that goes back to a session keeps what the earlier ones reported**, whether the
+run sent it back, `azelf relaunch` did, or a person started a new session. The comment
+then has all of them, oldest first, each under the commit its session finished at:
+
+```
+## Report
+
+### From the session that finished at `3f2a1c0`, before the slice went back
+
+Built the export. Still to do by a person: rotate the key.
+
+### From the session that finished at `9b1d44e`
+
+Removed the stale list entry.
+```
+
+A bare `slice-done.sh` in the new session adds nothing and loses nothing. The new session
+finds the earlier reports in `.slice-reviews/earlier-reports.md`, which its start prompt
+and `.slice-ticket.md` name. They are stored in the worktree's git dir (`azelf-reports`),
+so they outlast a restart of the dispatcher and go with the worktree.
 
 A report that would take the comment over GitHub's limit of 65,536 characters is cut,
-and a line above it says so. A report never fails a land: one that cannot be read is
+and a line above it says so. Of several, the longest are cut first. A report never fails a land: one that cannot be read is
 left out, with a warning.
 
 #### A landed ticket carries its leftover checks
@@ -2004,7 +2027,7 @@ its land and its gate is red. Under `--auto` it then goes back to a session, onc
 of this is true:
 
 - its session declared it done with `slice-done.sh`,
-- this land rebased it onto a newer base, and the rebase had no conflict,
+- a land rebased it onto a newer base since then, and the rebase had no conflict,
 - a gate is red after that, and it did judge the slice (CI that never started did not),
 - the same gate is green on the base alone.
 
@@ -2019,6 +2042,11 @@ under the [gate lock](#two-dispatchers-on-one-repo).
     on main: ✓ `bun run test` — 41s: 212 passed
   ↩ #43 goes back to a session, once: `bun run test` is red after the rebase and green on main alone. Its output is in /…/repo-ticket-43/.slice-reviews/last-block.md.
 ```
+
+The rebase may be an earlier land's: one that was stopped during the gates, or parked on an
+install that failed. The worktree's git dir has the base the slice was on before
+(`azelf-land-base`), until the slice is marked done again or sent back. A slice rebased by
+hand since is not sent back.
 
 The new session works in the same worktree, on the rebased branch. The file has the gate's
 whole output and the commits the rebase brought in that change files this slice changes

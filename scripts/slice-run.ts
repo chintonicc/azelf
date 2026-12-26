@@ -166,6 +166,7 @@ import {
   numberClashes,
 } from "./slice-overlap";
 import { type ParResult, spawnFailure } from "./slice-par";
+import { keepReports } from "./slice-report";
 // Same split again: whether a conflict resolution may proceed is a decision
 // over facts and lives there; reading those facts out of a worktree is here.
 import {
@@ -5896,8 +5897,9 @@ function relaunchRefusal(id: TicketId): string | null {
  * Red gates (`gateReportPath`) go before a BLOCK: that review is of an earlier
  * land, since a land that got as far as its review has no red gate.
  *
- * Beyond the crash path: what says "finished" goes, the finding goes where the
- * new session finds it, and the old session is ended, because a session that
+ * Beyond the crash path: what says "finished" goes, after the report in it is
+ * kept for the land (slice-report.ts), the finding goes where the new session
+ * finds it, and the old session is ended, because a session that
  * said done often still sits at its REPL, and its tab would stay. The marker is
  * written before the agent is ended, since that is what the tab reads.
  *
@@ -5945,7 +5947,17 @@ function markForRelaunch(id: TicketId): {
     rmSync(finding, { force: true });
   }
 
+  try {
+    keepReports(wt, [READY_MARKER, FINISHED_MARKER]);
+  } catch (e) {
+    console.log(
+      `  could not keep the report of ${ref(
+        id,
+      )}'s last session, so its ticket closes without it: ${errorLine(e)}`,
+    );
+  }
   writeFileSync(join(wt, INTERRUPTED_MARKER), `${RELAUNCH_MARK}\n`);
+  dropLandBase(id);
   rmSync(ready, { force: true });
   rmSync(join(wt, FINISHED_MARKER), { force: true });
   rmSync(join(wt, LIVE_MARKER), { force: true });
@@ -6288,14 +6300,15 @@ function recordedBase(id: TicketId): string | null {
   } catch {
     return null;
   }
-  const known =
-    /^[0-9a-f]{40,64}$/.test(sha) &&
-    run(["git", "cat-file", "-e", `${sha}^{commit}`], {
-      cwd: wt,
-      allowFail: true,
-    }).ok;
-  return known ? sha : null;
+  return isCommit(wt, sha) ? sha : null;
 }
+
+const isCommit = (wt: string, sha: string): boolean =>
+  /^[0-9a-f]{40,64}$/.test(sha) &&
+  run(["git", "cat-file", "-e", `${sha}^{commit}`], {
+    cwd: wt,
+    allowFail: true,
+  }).ok;
 
 function recordBase(id: TicketId, sha: string): void {
   try {
@@ -6308,6 +6321,57 @@ function recordBase(id: TicketId, sha: string): void {
     );
   }
 }
+
+/**
+ * In a worktree's own git dir, two lines: the base commit the slice was on before
+ * the first rebase a land made since it was marked done, and the one it was on
+ * after the last. slice-done.sh deletes it, under the same name.
+ *
+ * On disk because a land can end after its rebase: stopped in the gates, or
+ * parked on an install that failed. The next one finds the branch on the base
+ * already, and red gates there parked with nothing to say what had come in,
+ * where a land that was not interrupted sends the slice back to a session.
+ *
+ * The second line is how a rebase by hand is told from the land's: the branch is
+ * then on another commit, and the record says nothing about it any more.
+ */
+const LAND_BASE_RECORD = "azelf-land-base";
+
+/** The base the lands of this slice started from: the record's, or today's. */
+function baseBeforeLands(id: TicketId): string | null {
+  const wt = worktreeFor(id);
+  const now = mergeBase(id);
+  let text: string;
+  try {
+    text = readFileSync(gitPath(wt, LAND_BASE_RECORD), "utf8");
+  } catch {
+    return now;
+  }
+  const [from = "", to = ""] = text.split("\n");
+  return to === now && isCommit(wt, from) ? from : now;
+}
+
+/** After a rebase without a conflict; nothing to note when the base is the same. */
+function recordLandBase(id: TicketId, from: string | null): void {
+  const now = mergeBase(id);
+  if (!from || !now || from === now) return;
+  try {
+    writeFileSync(
+      gitPath(worktreeFor(id), LAND_BASE_RECORD),
+      `${from}\n${now}\n`,
+    );
+  } catch (e) {
+    console.log(
+      `  could not record the base ${ref(
+        id,
+      )} was on before its rebase: ${errorLine(e)}`,
+    );
+  }
+}
+
+/** A resolution is not a clean rebase: its red gates go to the resolver. */
+const dropLandBase = (id: TicketId): void =>
+  rmSync(gitPath(worktreeFor(id), LAND_BASE_RECORD), { force: true });
 
 /**
  * The base commit a slice sits on, whichever of the local base and origin's it
@@ -6665,8 +6729,8 @@ function gateOnBase(
  * What the red gates said, for the session that gets this slice next: kept in
  * `gateReportPath`, and put into the worktree by `markForRelaunch`. The gate's
  * whole output, not a pointer to `last-gate.log`, which that session overwrites
- * with its first gate run. `cameIn` is the base before and after a clean
- * rebase in this land, or null when there was none.
+ * with its first gate run. `cameIn` is the base before and after the clean
+ * rebases of its lands since it was marked done, or null when there was none.
  */
 function saveGateReport(
   t: Ticket,
@@ -6741,8 +6805,9 @@ function saveGateReport(
  * entry obsolete, and one dead line kept the second parked until a person
  * looked. A session can do that, and it is the slice's to do when the gate is
  * red only with the two together. So, under --auto, once per slice and run,
- * when its session had declared it done, this land moved it onto a newer base,
- * and the same gate is green on that base alone.
+ * when its session had declared it done, a land has moved it onto a newer base
+ * since (`from` is the one before: `baseBeforeLands`), and the same gate is
+ * green on that base alone.
  *
  * Everything that costs nothing to ask comes first: the run on the base pays
  * for an install and the gate.
@@ -6836,7 +6901,7 @@ function tryLand(t: Ticket, opts: { force?: boolean } = {}): boolean {
     // resolver pass when those conflict too. Then it parks — each pass is up to
     // twenty minutes a stop, and a base that outruns the resolver twice will a
     // third time.
-    const baseBefore = mergeBase(t.id);
+    const baseBefore = baseBeforeLands(t.id);
     // Not `baseBefore`: a session that rebased the slice has moved that one.
     const installedOn = recordedBase(t.id) ?? sitsOn(t.id);
     rmSync(gateReportPath(t.id), { force: true });
@@ -6874,6 +6939,9 @@ function tryLand(t: Ticket, opts: { force?: boolean } = {}): boolean {
       }
       resolved = true;
     }
+    // Here, before anything that can end this land: see `LAND_BASE_RECORD`.
+    if (resolved) dropLandBase(t.id);
+    else recordLandBase(t.id, baseBefore);
     // After the rebase, so the tree is the one about to land, with whatever
     // took this slice's number meanwhile. `[f]` lands past it, for the reader
     // who knows the two names are meant to share it.
@@ -6883,6 +6951,7 @@ function tryLand(t: Ticket, opts: { force?: boolean } = {}): boolean {
         return park(t, "rebase", clashReason(clashes));
       }
       resolved = true;
+      dropLandBase(t.id);
     }
     // Without a base to compare with there is nothing to say what is stale,
     // and the land does not run every step on a guess.

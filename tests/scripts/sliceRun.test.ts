@@ -6189,6 +6189,176 @@ git status --porcelain > ../status-seen`;
     parkedAsBefore(fx, r);
     expect(r.out).not.toContain("on main alone");
   });
+
+  /**
+   * A land that ended after its rebase leaves the branch on the base. The next
+   * one has to know what the rebase brought in all the same.
+   */
+  describe("after a land that ended between its rebase and its gates", () => {
+    const base = (fx: Consumer) =>
+      git(fx.wt(40), "merge-base", "main", "ticket/40");
+    const recordOf = (fx: Consumer) =>
+      git(
+        fx.wt(40),
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-path",
+        "azelf-land-base",
+      );
+    const sentBack = (fx: Consumer, from: string) => {
+      const r = runDispatcher(fx, AUTO);
+
+      expect(r.out).toContain("↩ #40 goes back to a session, once");
+      expect(r.code, r.out).toBe(0);
+      const finding = seen(fx, "finding-seen");
+      expect(finding).toContain(`git log ${from.slice(0, 12)}..`);
+      expect(finding).toContain("feat: the last line");
+      expect(git(fx.main, "log", "-1", "--format=%s")).toBe(
+        "fix: the stale entry",
+      );
+    };
+
+    it("sends it back when that land was stopped during the gates", async () => {
+      const fx = broken({
+        gate: [
+          "bash",
+          "-c",
+          `if [ -f ../hang ]; then sleep 60; fi; ${BOTH[2]}`,
+        ],
+      });
+      const from = base(fx);
+      writeFileSync(join(fx.root, "hang"), "");
+      d = startAzelf(fx, ["run", ...AUTO], { group: true });
+      await d.until("running 1 gate");
+      process.kill(-d.pid, "SIGINT");
+      await d.exited;
+      expect(d.output()).not.toContain("goes back to a session");
+      expect(base(fx)).toBe(git(fx.main, "rev-parse", "main"));
+      rmSync(join(fx.root, "hang"));
+
+      sentBack(fx, from);
+    });
+
+    /** A first land that rebased #40 and parked on its install. */
+    const parkedOnInstall = () => {
+      const fx = broken({
+        configExtra: 'install: ["bash", "-c", "[ ! -f ../net-down ]"],',
+      });
+      const from = base(fx);
+      commitIn(
+        fx.main,
+        "package.json",
+        '{ "name": "fx", "version": "2.0.0" }\n',
+        "chore: a dependency",
+      );
+      writeFileSync(join(fx.root, "net-down"), "");
+      const r = runDispatcher(fx, AUTO);
+      expect(r.out).toContain("failed after the rebase");
+      expect(r.out).not.toContain("goes back to a session");
+      expect(base(fx)).toBe(git(fx.main, "rev-parse", "main"));
+      rmSync(join(fx.root, "net-down"));
+      return { fx, from };
+    };
+
+    it("sends it back when that land parked on a failed install", () => {
+      const { fx, from } = parkedOnInstall();
+      sentBack(fx, from);
+    });
+
+    it("counts from before the first of two rebases", () => {
+      const { fx, from } = parkedOnInstall();
+      commitIn(fx.main, "c.txt", "c\n", "feat: c");
+      sentBack(fx, from);
+    });
+
+    it("parks when a person rebased it by hand since", () => {
+      const { fx } = parkedOnInstall();
+      commitIn(fx.main, "c.txt", "c\n", "feat: c");
+      git(fx.wt(40), "rebase", "-q", "main");
+
+      const r = runDispatcher(fx, AUTO);
+
+      parkedAsBefore(fx, r);
+      expect(r.out).not.toContain("on main alone");
+    });
+
+    it("forgets it when the slice is marked done again, and when it goes back", () => {
+      const { fx } = parkedOnInstall();
+      expect(existsSync(recordOf(fx))).toBe(true);
+      sh(fx.wt(40), "./scripts/slice-done.sh");
+      expect(existsSync(recordOf(fx))).toBe(false);
+      parkedAsBefore(fx, runDispatcher(fx, AUTO));
+
+      writeFileSync(recordOf(fx), "x\ny\n");
+      expect(azelfRelaunch(fx, "40").code).toBe(0);
+      expect(existsSync(recordOf(fx))).toBe(false);
+    });
+  });
+
+  /** What the first session said must reach the ticket from the second one. */
+  describe("and the report of the session it is taken from", () => {
+    const reporting = (done: string) => {
+      const fx = broken(
+        {
+          agent: [
+            "bash",
+            "-c",
+            `${SEEN}\ncp .slice-reviews/earlier-reports.md ../reports-seen\n${FIX}\n${done}`,
+            "agent",
+          ],
+        },
+        false,
+      );
+      sh(
+        fx.wt(40),
+        "./scripts/slice-done.sh -m 'Built A. Still to do by a person: rotate the key.'",
+      );
+      const first = git(fx.wt(40), "rev-parse", "--short=7", "HEAD");
+      return {
+        fx,
+        earlier: `### From the session that finished at \`${first}\`, before the slice went back\n\nBuilt A. Still to do by a person: rotate the key.\n`,
+      };
+    };
+
+    it("is on the ticket after a bare slice-done.sh, and the new session can read it", () => {
+      const { fx, earlier } = reporting("./scripts/slice-done.sh");
+
+      const r = runDispatcher(fx, AUTO);
+
+      expect(r.code, r.out).toBe(0);
+      expect(count(r.out, "goes back to a session, once")).toBe(1);
+      expect(
+        readFileSync(fx.closeFile, "utf8").endsWith(
+          `\n\n## Report\n\n${earlier}`,
+        ),
+      ).toBe(true);
+      expect(seen(fx, "reports-seen")).toBe(earlier);
+      for (const told of ["prompt", "ticket-seen"]) {
+        expect(seen(fx, told)).toContain(
+          "What earlier sessions of this ticket reported is in .slice-reviews/earlier-reports.md",
+        );
+      }
+      expect(seen(fx, "status-seen")).toBe("");
+    });
+
+    it("comes before the second session's report", () => {
+      const { fx, earlier } = reporting(
+        "git rev-parse --short=7 HEAD > ../second\n./scripts/slice-done.sh -m 'Removed the stale entry.'",
+      );
+
+      const r = runDispatcher(fx, AUTO);
+
+      expect(r.code, r.out).toBe(0);
+      expect(
+        readFileSync(fx.closeFile, "utf8").endsWith(
+          `\n\n## Report\n\n${earlier}\n### From the session that finished at \`${seen(
+            fx,
+            "second",
+          ).trim()}\`\n\nRemoved the stale entry.\n`,
+        ),
+      ).toBe(true);
+    });
+  });
 });
 
 describe("azelf relaunch", () => {
@@ -6279,6 +6449,79 @@ VERDICT: BLOCK is not this section's to say
     }
     expect(readFileSync(prompt, "utf8")).toContain(
       "Its finding is in .slice-reviews/last-block.md",
+    );
+  });
+
+  it.each([true, false])(
+    "keeps the report for the land, with .slice-reviews/ ignored: %s",
+    (ignored) => {
+      const fx = makeConsumer({
+        worktrees: [40],
+        remote: true,
+        agent: [
+          "bash",
+          "-c",
+          'printf "%s" "$1" > ../prompt\ngit commit -q --allow-empty -m "fix: more"\n./scripts/slice-done.sh',
+          "agent",
+        ],
+        launch: true,
+        startingGraceMs: 1_000,
+      });
+      c = fx;
+      if (!ignored) {
+        const exclude = join(fx.main, ".git", "info", "exclude");
+        writeFileSync(
+          exclude,
+          readFileSync(exclude, "utf8").replace(".slice-reviews/\n", ""),
+        );
+      }
+      commitIn(fx.wt(40), "a.txt", "a\n", "feat: a");
+      sh(fx.wt(40), "./scripts/slice-done.sh -m 'Rotate the key.'");
+
+      expect(azelfRelaunch(fx, "40").code).toBe(0);
+      const r = runDispatcher(fx, [
+        "--auto",
+        "-y",
+        "--no-review",
+        "--interval",
+        "1",
+        "40",
+      ]);
+
+      expect(r.code, r.out).toBe(0);
+      expect(readFileSync(fx.closeFile, "utf8")).toMatch(
+        /\n\n## Report\n\n### From the session that finished at `[0-9a-f]{7}`, before the slice went back\n\nRotate the key\.\n$/,
+      );
+      expect(readFileSync(join(fx.root, "prompt"), "utf8")).toMatch(
+        ignored
+          ? /reported is in \.slice-reviews\/earlier-reports\.md: read it/
+          : /reported is in \/\S+\/azelf-reports\.md: read it/,
+      );
+    },
+  );
+
+  it("keeps what slice-finished.sh said when a person starts the next session", () => {
+    const fx = makeConsumer({
+      worktrees: [40],
+      remote: true,
+      agent: [
+        "bash",
+        "-c",
+        "cp .slice-reviews/earlier-reports.md ../reports-seen; ./scripts/slice-finished.sh -m 'The second.'",
+        "agent",
+      ],
+    });
+    c = fx;
+    commitIn(fx.wt(40), "a.txt", "a\n", "feat: a");
+    sh(fx.wt(40), "./scripts/slice-finished.sh -m 'The first.'");
+
+    const s = shResult(fx.main, "./scripts/slice-session.sh 40");
+    expect(existsSync(join(fx.root, "reports-seen")), s.out).toBe(true);
+    sh(fx.wt(40), "./scripts/slice-done.sh");
+    sh(fx.main, "./scripts/slice-land.sh 40");
+
+    expect(readFileSync(fx.closeFile, "utf8")).toMatch(
+      /\n\n## Report\n\n### .*, before the slice went back\n\nThe first\.\n\n### .*\n\nThe second\.\n$/,
     );
   });
 
