@@ -2226,6 +2226,104 @@ case $me in spec) ${spec} ;; standards) ${standards} ;; esac`,
   });
 });
 
+/**
+ * A review the Mac slept through was parked as one that failed, twice for one
+ * slice on consumer-a, though nobody had judged it. The process that runs the
+ * reviews is stopped here to stand in for the sleep; the fake reviewer's
+ * parent is that process.
+ */
+describe("a review the Mac slept through", () => {
+  const AGAIN = "running it again, once: spec …";
+  /** The spec review runs `spec`, with its try in $n; standards just passes. */
+  const start = (spec: string, env: Record<string, string>) => {
+    const fx = makeConsumer({
+      worktrees: [40],
+      remote: true,
+      review: [
+        "bash",
+        "-c",
+        `case "$1" in *"coding standards"*) echo x >> ../standards-tries; echo fine; exit 0 ;; esac
+echo x >> ../spec-tries
+n=$(grep -c x ../spec-tries)
+${spec}`,
+        "reviewer",
+      ],
+    });
+    c = fx;
+    commitIn(fx.wt(40), "a.txt", "a\n", "feat: a");
+    sh(fx.wt(40), "./scripts/slice-done.sh");
+    d = startDispatcher(fx, ["--auto", "--once", "-y", "40"], { env });
+    return { fx, d };
+  };
+  const tries = (fx: Consumer, axis: string) =>
+    readFileSync(join(fx.root, `${axis}-tries`), "utf8").split("\n").length - 1;
+
+  /** The first try's request is cut while the process above it is stopped. */
+  const CUT =
+    '[ $n = 1 ] && { echo $PPID > ../pid.tmp; mv ../pid.tmp ../pid; until [ -f ../go ]; do sleep 0.1; done; echo "Connection closed mid-response" >&2; exit 1; }';
+  const sleepThrough = async (fx: Consumer) => {
+    const file = join(fx.root, "pid");
+    const end = Date.now() + WAIT_LIMIT_MS;
+    while (!existsSync(file)) {
+      if (Date.now() > end) throw new Error("the spec review never started");
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    const pid = Number(readFileSync(file, "utf8"));
+    process.kill(pid, "SIGSTOP");
+    writeFileSync(join(fx.root, "go"), "");
+    await new Promise((r) => setTimeout(r, 2500));
+    process.kill(pid, "SIGCONT");
+  };
+
+  it("is run again, says why, and lands on the second answer", async () => {
+    const { fx, d } = start(`${CUT}\necho "VERDICT: PASS"`, {
+      SLICE_SLEEP_GAP_SECONDS: "1",
+    });
+    await sleepThrough(fx);
+    await d.exited;
+
+    expect(d.output()).toMatch(
+      /⚠ the spec review gave no answer \(Connection closed mid-response\), and this Mac was asleep, or this run was stopped, for about \d+ s while it ran\n/,
+    );
+    expect(d.output()).toContain(AGAIN);
+    expect(d.output()).toContain("spec review: PASS");
+    expect(tries(fx, "spec")).toBe(2);
+    // It had its answer: only the one that was cut is asked again.
+    expect(tries(fx, "standards")).toBe(1);
+    expect(git(fx.main, "log", "-1", "--format=%s")).toBe("feat: a");
+  });
+
+  it("parks the slice when the second try fails too", async () => {
+    const { fx, d } = start(`${CUT}\necho "still nobody" >&2; exit 1`, {
+      SLICE_SLEEP_GAP_SECONDS: "1",
+    });
+    await sleepThrough(fx);
+    await d.exited;
+
+    expect(d.output().split(AGAIN).length - 1).toBe(1);
+    expect(tries(fx, "spec")).toBe(2);
+    expect(d.output()).toContain(
+      "#40 not landed — the spec review could not run — still nobody",
+    );
+    expect(git(fx.main, "log", "-1", "--format=%s")).toBe("init");
+  });
+
+  it("a timeout without a sleep is not run again", async () => {
+    const { fx, d } = start("exec sleep 60", {
+      SLICE_REVIEW_TIMEOUT_SECONDS: "2",
+      // No busy machine makes this one.
+      SLICE_SLEEP_GAP_SECONDS: "600",
+    });
+    await d.exited;
+
+    expect(d.output()).toContain(
+      "#40 not landed — the spec review could not run — timed out after 2 s",
+    );
+    expect(d.output()).not.toContain(AGAIN);
+    expect(tries(fx, "spec")).toBe(1);
+  });
+});
+
 describe("slice-session.sh and .slice-refs.md", () => {
   const SENTENCE =
     "The tickets and comments this ticket names are in .slice-refs.md in this worktree";

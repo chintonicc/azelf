@@ -7,20 +7,75 @@
  * blocking call to this, and nothing around that call changes. It knows nothing
  * about what it runs.
  *
- * Takes `{ cwd, timeoutMs, commands: string[][] }` as JSON on stdin. Prints
- * `[{ ok, out, status }]` as one line, in the order of `commands`. `out` is what
- * `run()` gives in slice-run.ts: stdout, then stderr, trimmed, and the reason
- * when there is one. A command that cannot start or runs out of time is a failed
- * answer, and leaves the others alone.
+ * Takes `{ cwd, timeoutMs, gapMs?, commands: string[][] }` as JSON on stdin.
+ * Prints `[{ ok, out, status, stoppedMs? }]` as one line, in the order of
+ * `commands`. `out` is what `run()` gives in slice-run.ts: stdout, then stderr,
+ * trimmed, and the reason when there is one. A command that cannot start or runs
+ * out of time is a failed answer, and leaves the others alone.
+ *
+ * `timeoutMs` is time in which this process ran. A sleeping Mac, or a stop, of
+ * `gapMs` or more does not count towards it, and is reported as `stoppedMs` on
+ * each command it fell into. What to make of that is the caller's business.
+ *
+ * It always answers: a command over its limit is killed, and what a killed one
+ * left behind is not waited for. So the caller needs no limit of its own, which
+ * could only end this call while the Mac sleeps.
  */
 
 import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 
-export type ParResult = { ok: boolean; out: string; status: number | null };
+export type ParResult = {
+  ok: boolean;
+  out: string;
+  status: number | null;
+  /** How long this process was stopped while the command ran, when it was. */
+  stoppedMs?: number;
+};
 
 /** How long a timed-out command gets to end on SIGTERM, before SIGKILL. */
 const KILL_AFTER_MS = 10_000;
+
+/**
+ * How long a killed command's output is waited for once it is gone. A process it
+ * started can hold the pipe open for as long as it likes.
+ */
+const LEFTOVER_MS = 2_000;
+
+/** How often the clock is looked at. */
+const TICK_MS = 250;
+
+/**
+ * A look this much later than the one before it was a gap. Short, because
+ * sleeps are: of the 942 in one Mac's `pmset -g log` (a week, 2026-12-26), 540
+ * lasted 10 to 60 seconds. A machine so busy that a timer comes this late is
+ * taken for one too: it costs one more try, and only when the command failed.
+ */
+const GAP_MS = 5_000;
+
+/**
+ * How long this process has run, and how long it was stopped, since now.
+ *
+ * By the wall clock: `performance.now()` stands still while a Mac sleeps, so it
+ * cannot see a gap. A wall clock set back counts as no time at all.
+ */
+function awakeClock(gapMs: number) {
+  let last = Date.now();
+  let ranMs = 0;
+  let stoppedMs = 0;
+  return () => {
+    const now = Date.now();
+    const since = Math.max(0, now - last);
+    last = now;
+    if (since - TICK_MS >= gapMs) {
+      ranMs += TICK_MS;
+      stoppedMs += since - TICK_MS;
+    } else {
+      ranMs += since;
+    }
+    return { ranMs, stoppedMs };
+  };
+}
 
 /**
  * The line a failed spawn is worth: its first, with its code. An argument list
@@ -40,6 +95,7 @@ function one(
   cmd: string[],
   cwd: string,
   timeoutMs: number,
+  look: ReturnType<typeof awakeClock>,
 ): Promise<ParResult> {
   return new Promise((resolve) => {
     const [bin, ...args] = cmd;
@@ -63,32 +119,76 @@ function one(
       stderr += d;
     });
     let reason = "";
+    let stoppedMs = 0;
     let killer: ReturnType<typeof setTimeout> | undefined;
-    const timer = setTimeout(() => {
-      reason = `timed out after ${Math.round(timeoutMs / 1000)} s`;
-      child.kill("SIGTERM");
-      killer = setTimeout(() => child.kill("SIGKILL"), KILL_AFTER_MS);
-    }, timeoutMs);
+    let leftover: ReturnType<typeof setTimeout> | undefined;
     const end = (status: number | null, why: string) => {
       clearTimeout(timer);
       clearTimeout(killer);
+      clearTimeout(leftover);
+      // Looked at here too: after a gap, the command's end can be the first
+      // thing this process hears of. A gap after the limit cut nothing.
+      if (!reason) stoppedMs = look().stoppedMs;
       const out = [`${stdout}${stderr}`.trim(), reason || why]
         .filter(Boolean)
         .join("\n");
-      resolve({ ok: status === 0 && !reason, out, status });
+      resolve({
+        ok: status === 0 && !reason,
+        out,
+        status,
+        ...(stoppedMs > 0 ? { stoppedMs } : {}),
+      });
     };
+    const letGo = () => {
+      leftover ??= setTimeout(() => end(child.exitCode, ""), LEFTOVER_MS);
+    };
+    // The timer goes on while the Mac sleeps, so when it fires the limit may
+    // not be used up: then it is set again, for what is left.
+    const onTimer = () => {
+      const time = look();
+      if (time.ranMs < timeoutMs) {
+        timer = setTimeout(onTimer, timeoutMs - time.ranMs);
+        return;
+      }
+      stoppedMs = time.stoppedMs;
+      reason = `timed out after ${Math.round(timeoutMs / 1000)} s`;
+      if (child.exitCode !== null || child.signalCode !== null) {
+        letGo();
+        return;
+      }
+      child.kill("SIGTERM");
+      killer = setTimeout(() => {
+        child.kill("SIGKILL");
+        letGo();
+      }, KILL_AFTER_MS);
+    };
+    let timer = setTimeout(onTimer, timeoutMs);
+    child.on("exit", () => {
+      if (reason) letGo();
+    });
     child.on("error", (e) => end(null, spawnFailure(e)));
     child.on("close", (code) => end(code, ""));
   });
 }
 
 if (import.meta.main) {
-  const { cwd, timeoutMs, commands } = JSON.parse(readFileSync(0, "utf8")) as {
+  const { cwd, timeoutMs, gapMs, commands } = JSON.parse(
+    readFileSync(0, "utf8"),
+  ) as {
     cwd: string;
     timeoutMs: number;
+    gapMs?: number;
     commands: string[][];
   };
-  Promise.all(commands.map((c) => one(c, cwd, timeoutMs))).then((results) => {
-    console.log(JSON.stringify(results));
-  });
+  const look = awakeClock(gapMs ?? GAP_MS);
+  setInterval(look, TICK_MS);
+  Promise.all(commands.map((c) => one(c, cwd, timeoutMs, look))).then(
+    (results) => {
+      // An exit, not the end of the work: a pipe someone still holds would
+      // keep this process, and the caller, waiting.
+      process.stdout.write(`${JSON.stringify(results)}\n`, () =>
+        process.exit(0),
+      );
+    },
+  );
 }

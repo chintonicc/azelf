@@ -1359,6 +1359,17 @@ blocking call to `scripts/slice-par.ts`. Neither reads the other's answer, and t
 keeps its order. If one cannot run, the other's report still stands: a standards review that
 does not return is skipped, and a spec review that does not return parks the slice as before.
 
+Each review gets ten minutes, not counting time the Mac slept. One that failed or ran out of
+time, and had a sleep of five seconds or more while it ran, is run again once, because its
+request was probably cut:
+
+```
+  ⚠ the spec review gave no answer (timed out after 600 s), and this Mac was asleep, or this run was stopped, for about 47 min while it ran
+  running it again, once: spec …
+```
+
+If the second try fails too, that is the answer, and the slice is parked.
+
 An agent can have the first without the others. `codex()` declares no headless mode
 unless you pass `headless: true`, because its non-interactive invocation has not been
 run against these review prompts — and a review that returns prose with no parseable

@@ -1862,6 +1862,9 @@ const saidQuiet = new Map<TicketId, number>();
 
 /** `14:05`, in this machine's time, for a line a person reads at the time. */
 const clock = (ms: number): string => new Date(ms).toTimeString().slice(0, 5);
+/** `47 min`, or `38 s` under a minute and a half: how long a sleep was. */
+const aboutLong = (ms: number): string =>
+  ms < 90_000 ? `${Math.round(ms / 1000)} s` : `${Math.round(ms / 60_000)} min`;
 /** `2026-11-22 21:40`, local time: for a line read later, in a file. */
 const stamp = (ms: number): string => {
   const d = new Date(ms);
@@ -2602,7 +2605,25 @@ function openSessions(ids: TicketId[]): void {
  * glance; a false pass under --auto puts unreviewed code on master.
  */
 
-const REVIEW_TIMEOUT_MS = 10 * 60 * 1000;
+/**
+ * How long one review may take, not counting time the Mac slept.
+ *
+ * slice-par.ts does the counting, because no timer here can. Measured on macOS
+ * 27.2 with bun 1.3.5 on 2026-12-26, without putting the Mac to sleep: a library
+ * loaded into bun (DYLD_INSERT_LIBRARIES) moved one system clock at a time 60 s
+ * ahead, one second into a five-second wait.
+ *  - `setTimeout` follows CLOCK_MONOTONIC_RAW_APPROX. With that one ahead it
+ *    fired at once, and with the others on time. That clock goes on during sleep
+ *    (it read 37 h more than CLOCK_UPTIME_RAW, which does not), so a limit
+ *    that ran out during a sleep ends the review at the wake.
+ *  - `performance.now()` followed none of the clocks that go on during sleep.
+ *    `Date.now()` follows the wall clock, so a gap shows there only.
+ *  - `spawnSync`'s `timeout` followed none of them: it is one wait in the
+ *    kernel (`kevent64`), and what that does during a real sleep was not seen.
+ *    So the blocking call has no limit of its own.
+ */
+const REVIEW_TIMEOUT_MS =
+  Number(process.env.SLICE_REVIEW_TIMEOUT_SECONDS ?? 600) * 1000;
 const DIFF_BUDGET = 120_000;
 const REVIEW_DIR = join(repoRoot, ".slice-reviews");
 
@@ -2766,8 +2787,8 @@ type AgentAnswer = { text: string | null; why?: string };
  * is a reason to review less, never a reason to refuse to land. `why` is for
  * saying which it was.
  */
-function askAgent(prompt: string, cwd: string): AgentAnswer {
-  return askAgents([{ prompt }], cwd)[0] as AgentAnswer;
+function askAgent(what: string, prompt: string, cwd: string): AgentAnswer {
+  return askAgents([{ what, prompt }], cwd)[0] as AgentAnswer;
 }
 
 const NO_HEADLESS: AgentAnswer = {
@@ -2789,47 +2810,90 @@ function answerOf({ ok, out, status }: ParResult): AgentAnswer {
 const PAR_SCRIPT = fileURLToPath(new URL("./slice-par.ts", import.meta.url));
 
 /**
+ * One blocking call to a helper process (see slice-par.ts), so a land stays
+ * synchronous. A string is why the helper itself failed.
+ *
+ * It gets no limit from here. The helper keeps each command's and always
+ * answers, and a limit of this call's could end it after a sleep, with the
+ * agents left running.
+ */
+function runTogether(commands: string[][], cwd: string): ParResult[] | string {
+  if (commands.length === 0) return [];
+  const gap = process.env.SLICE_SLEEP_GAP_SECONDS;
+  const helper = run([process.execPath, PAR_SCRIPT], {
+    cwd,
+    allowFail: true,
+    input: JSON.stringify({
+      cwd,
+      timeoutMs: REVIEW_TIMEOUT_MS,
+      // Left to the helper otherwise: it looks at the clock far more often than
+      // a round does, and can tell a shorter sleep.
+      gapMs: gap === undefined ? undefined : Number(gap) * 1000,
+      commands,
+    }),
+  });
+  try {
+    // One line, whatever bun said on stderr after it.
+    return JSON.parse(helper.out.split("\n")[0] ?? "") as ParResult[];
+  } catch {
+    const said = helper.out.split("\n").pop() ?? "";
+    return `the helper that runs them failed: ${said || "no output"}`;
+  }
+}
+
+/**
  * Several headless prompts at once, each answered as `askAgent` answers one, in
- * the order asked. One blocking call to a helper process (see slice-par.ts), so
- * a land stays synchronous. A single prompt needs no helper. If the helper
- * itself fails, every prompt it held failed, and says so.
+ * the order asked. If the helper itself fails, every prompt it held failed, and
+ * says so.
+ *
+ * One that gave no answer, and had the Mac asleep while it ran, is asked once
+ * more: on consumer-a one slice was parked twice in a day because the lid was
+ * shut during its spec review, which nobody had judged. Once only. A second
+ * failure is the answer, whatever happened during it.
  */
 function askAgents(
-  asks: { prompt: string; readDirs?: string[] }[],
+  asks: { what: string; prompt: string; readDirs?: string[] }[],
   cwd: string,
 ): AgentAnswer[] {
-  const argvs = asks.map((a) =>
-    agent.review(argSafe(a.prompt), { readDirs: a.readDirs ?? [] }),
-  );
-  const commands = argvs.filter((a): a is string[] => a !== null);
-  let results: ParResult[];
-  if (commands.length < 2) {
-    results = commands.map((argv) =>
-      run(argv, { cwd, allowFail: true, timeoutMs: REVIEW_TIMEOUT_MS }),
-    );
-  } else {
-    const helper = run([process.execPath, PAR_SCRIPT], {
-      cwd,
-      allowFail: true,
-      input: JSON.stringify({ cwd, timeoutMs: REVIEW_TIMEOUT_MS, commands }),
-      // Its own limit has to come first: this one leaves the agents running.
-      timeoutMs: REVIEW_TIMEOUT_MS + 30_000,
+  const answers = asks.map(() => NO_HEADLESS);
+  const calls = asks.flatMap((a, at) => {
+    const argv = agent.review(argSafe(a.prompt), {
+      readDirs: a.readDirs ?? [],
     });
-    try {
-      // One line, whatever bun said on stderr after it.
-      results = JSON.parse(helper.out.split("\n")[0] ?? "") as ParResult[];
-    } catch {
-      const said = helper.out.split("\n").pop() ?? "";
-      return asks.map(() => ({
-        text: null,
-        why: `the helper that runs them failed: ${said || "no output"}`,
-      }));
-    }
+    return argv ? [{ at, what: a.what, argv }] : [];
+  });
+  const ask = (now: typeof calls) => {
+    const results = runTogether(
+      now.map((c) => c.argv),
+      cwd,
+    );
+    const cut: typeof calls = [];
+    now.forEach((c, i) => {
+      const result = typeof results === "string" ? null : results[i];
+      const answer: AgentAnswer = result
+        ? answerOf(result)
+        : { text: null, why: String(results) };
+      answers[c.at] = answer;
+      if (answer.text !== null || !result?.stoppedMs) return;
+      console.log(
+        `  ⚠ the ${c.what} review gave no answer (${
+          answer.why
+        }), and this Mac was asleep, or this run was stopped, for about ${aboutLong(
+          result.stoppedMs,
+        )} while it ran`,
+      );
+      cut.push(c);
+    });
+    return cut;
+  };
+  const cut = ask(calls);
+  if (cut.length > 0) {
+    console.log(
+      `  running it again, once: ${cut.map((c) => c.what).join(" + ")} …`,
+    );
+    ask(cut);
   }
-  let next = 0;
-  return argvs.map((argv) =>
-    argv ? answerOf(results[next++] as ParResult) : NO_HEADLESS,
-  );
+  return answers;
 }
 
 /**
@@ -3579,6 +3643,7 @@ function reviewSlice(t: Ticket): string | null {
   const [specAnswer, standardsAnswer] = askAgents(
     [
       {
+        what: "spec",
         prompt: specPrompt(
           `${ref(t.id)} — ${t.title}\n\n${ticketBody(t.id)}`,
           scope,
@@ -3595,7 +3660,10 @@ function reviewSlice(t: Ticket): string | null {
         ),
         readDirs: readDirs.dirs,
       },
-      { prompt: standardsPrompt(scope, commits, diff, gateRuns.get(t.id)) },
+      {
+        what: "standards",
+        prompt: standardsPrompt(scope, commits, diff, gateRuns.get(t.id)),
+      },
     ],
     wt,
   ) as [AgentAnswer, AgentAnswer];
@@ -3719,6 +3787,7 @@ function reviewPlan(tickets: Ticket[], base: string): PlanReview | null {
 
   console.log("\n── plan-level review (the seam between slices) ────────");
   const { text: answer } = askAgent(
+    "plan",
     `Several tickets were implemented independently, each in its own worktree, each reviewed and gate-checked ALONE. They have all landed on ${baseBranch}. Your job is the one thing none of those per-slice reviews could see: how the slices fit together.
 
 Report ONLY cross-cutting findings — things invisible when reading any single slice's diff on its own:
@@ -8412,14 +8481,12 @@ const sleepGapMs = Number(process.env.SLICE_SLEEP_GAP_SECONDS ?? 60) * 1000;
 function noteSleep(from: number, to: number): void {
   const gap = to - from - intervalMs;
   if (gap < sleepGapMs) return;
-  const about =
-    gap < 90_000
-      ? `${Math.round(gap / 1000)} s`
-      : `${Math.round(gap / 60_000)} min`;
   console.log(
-    `\n  this Mac was asleep, or this run was stopped, for about ${about} between ${clock(
-      from,
-    )} and ${clock(to)}; the run was paused, and so were its sessions`,
+    `\n  this Mac was asleep, or this run was stopped, for about ${aboutLong(
+      gap,
+    )} between ${clock(from)} and ${clock(
+      to,
+    )}; the run was paused, and so were its sessions`,
   );
 }
 
