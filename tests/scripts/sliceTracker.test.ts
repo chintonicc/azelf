@@ -540,7 +540,7 @@ describe("compareIds — the tree's sort order", () => {
  * every `#17` as structure would exclude tickets that were only being polite
  * about context. Hence section scoping, and hence the false-positive tests.
  */
-const N = "^[0-9]+$";
+const N = { idPattern: "^[0-9]+$" };
 
 describe("parentFromBody — the `## Parent` convention", () => {
   it("reads the id under the heading", () => {
@@ -578,7 +578,7 @@ describe("parentFromBody — the `## Parent` convention", () => {
 
   it("respects the tracker's idPattern rather than assuming digits", () => {
     const body = "## Parent\n\n#ENG-17 — a thing\n";
-    expect(parentFromBody(body, "^ENG-[0-9]+$")).toBe("ENG-17");
+    expect(parentFromBody(body, { idPattern: "^ENG-[0-9]+$" })).toBe("ENG-17");
     expect(parentFromBody(body, N)).toBeNull();
   });
 
@@ -702,13 +702,145 @@ describe("blockerLine — the line a blocker is read from", () => {
   });
 });
 
+/**
+ * "Backend #281": a project in two repos calls the other one by a name, and
+ * read as a bare number it was this repo's #281, an unrelated ticket or none.
+ */
+describe("github({ repos }) — another repo by its name", () => {
+  const REPO_VIEW = "repo view --json nameWithOwner";
+  const repos = { backend: "Acme/API", frontend: "acme/app" };
+  /** A tracker standing in acme/app, with whatever else `gh` should answer. */
+  const inApp = (answers: Record<string, Answer> = {}) => {
+    const { gh, calls } = fakeGh({
+      [REPO_VIEW]: { stdout: '{"nameWithOwner":"Acme/App"}' },
+      ...answers,
+    });
+    return { t: github({ gh, repos }), calls };
+  };
+  const read = (line: string) =>
+    blockersFromBody(`## Blocked by\n\n${line}\n`, inApp().t);
+
+  it("reads a name before the number, with and without a space, in any case", () => {
+    for (const s of ["Backend #281", "backend#281", "BACKEND  #281"]) {
+      expect(read(`- ${s} — the endpoint`)).toEqual(["acme/api#281"]);
+    }
+    expect(read("_Backend #281, then_ (backend #282)")).toEqual([
+      "acme/api#281",
+      "acme/api#282",
+    ]);
+  });
+
+  it("keeps a plain number this repo's own beside the same one with a name", () => {
+    expect(read("- Backend #281\n- #281\n- acme/api#281")).toEqual([
+      "acme/api#281",
+      "281",
+    ]);
+    expect(read("Backend #281 and #282")).toEqual(["acme/api#281", "282"]);
+  });
+
+  it("gives the plain id for a name of the repo itself", () => {
+    expect(read("Frontend #5")).toEqual(["5"]);
+  });
+
+  it("does not take a word that only ends in a name, or a name that is not right before the number", () => {
+    for (const s of [
+      "mybackend #5",
+      "my-backend #5",
+      "my_backend #5",
+      "übackend #5",
+      "Backend ticket #5",
+    ]) {
+      expect(read(s)).toEqual(["5"]);
+    }
+    const heading = "Blocked by the Backend\n\n## Blocked by\n\n#5\n";
+    expect(blockersFromBody(heading, inApp().t)).toEqual(["5"]);
+  });
+
+  it("leaves owner/repo#n alone when the repo is called like a name", () => {
+    expect(read("other/backend#5")).toEqual(["other/backend#5"]);
+  });
+
+  it("changes nothing without repos, and asks gh for nothing", () => {
+    const { gh, calls } = fakeGh({});
+    const body = "## Blocked by\n\n- Backend #281\n- acme/api#7\n";
+    expect(blockersFromBody(body, github({ gh }))).toEqual([
+      "281",
+      "acme/api#7",
+    ]);
+    expect(calls).toEqual([]);
+  });
+
+  it("reads a blocker line and a Blocked by phrase, and matches the edge", () => {
+    const { t } = inApp();
+    const body =
+      "**Blocked by Backend #281.**\n\n## Blocked by\n\n- Backend #7\n";
+    expect(blockersFromBody(body, t)).toEqual(["acme/api#7", "acme/api#281"]);
+    expect(blockerLine(body, "acme/api#7", t)).toBe("- Backend #7");
+    expect(blockerLine(body, "7", t)).toBeNull();
+    const edge = [{ id: "acme/api#7", state: "open" as const }];
+    expect(bodyOnlyBlockers(body, edge, t, "7")).toEqual(["acme/api#281"]);
+  });
+
+  it("does not hang a ticket under this repo's ticket of the same number", () => {
+    const { t } = inApp();
+    const bodies: Record<string, string> = {
+      "17": "",
+      "18": "## Parent\n\nBackend #17\n",
+      "19": "## Parent\n\nFrontend #17\n",
+    };
+    expect(
+      findEpics(["17", "18", "19"], {
+        idPattern: t.idPattern,
+        idAfter: t.idAfter,
+        body: (id) => bodies[id] ?? "",
+      }),
+    ).toEqual([{ id: "17", children: ["19"], openChildren: ["19"] }]);
+  });
+
+  it("reads the body of a parent in the other repo through -R", () => {
+    const { t } = inApp({
+      "issue view 227 -R acme/api --json body": { stdout: '{"body":"SPEC"}' },
+    });
+    const parent = parentFromBody("## Parent\n\nBackend #227\n", t);
+    expect(parent).toBe("acme/api#227");
+    expect(t.body(parent ?? "")).toBe("SPEC");
+  });
+
+  it("puts the other repo's ticket in .slice-refs.md", () => {
+    const view = (title: string, body: string): Answer => ({
+      stdout: JSON.stringify({ title, url: "", body, comments: [] }),
+    });
+    const json = "--json title,url,body,comments";
+    const { t } = inApp({
+      [`issue view 1 ${json}`]: view("One", "The contract is in Backend #281."),
+      [`issue view 281 ${json}`]: view("Unrelated", "WRONG"),
+      [`issue view 281 -R acme/api ${json}`]: view("Contract", "RIGHT"),
+    });
+    const out = refsBrief(t, "1");
+    expect(out).toContain("## acme/api#281 — Contract\n\nRIGHT");
+    expect(out).not.toContain("WRONG");
+  });
+
+  it("refuses an entry that could only be read wrong", () => {
+    expect(() => github({ repos: { backend: "api" } })).toThrow(
+      'github: repos["backend"] must be "owner/repo", not "api"',
+    );
+    expect(() =>
+      github({ repos: { backend: "https://github.com/acme/api" } }),
+    ).toThrow(/must be "owner\/repo"/);
+    expect(() => github({ repos: { "": "acme/api" } })).toThrow(
+      /must not be empty/,
+    );
+  });
+});
+
 describe("findEpics — which tickets are headings, not work", () => {
   /** A tracker stub: bodies by id, and optionally a native child map. */
   const from = (
     bodies: Record<string, string>,
     children?: Record<string, string[]>,
   ) => ({
-    idPattern: N,
+    ...N,
     body: (id: string) => bodies[id] ?? "",
     ...(children ? { children: (id: string) => children[id] ?? [] } : {}),
   });

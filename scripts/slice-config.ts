@@ -807,7 +807,7 @@ function trackerCli(args: string[]): never {
         break;
       }
       case "parent": {
-        const parent = parentFromBody(tracker.body(id), tracker.idPattern);
+        const parent = parentFromBody(tracker.body(id), tracker);
         if (!parent || parent === id) break;
         const t = tracker.get(parent);
         const body = tracker.body(parent) || "(no body)";
@@ -824,7 +824,7 @@ function trackerCli(args: string[]): never {
       case "tab-title": {
         if (config.tabTitle === false) break;
         const t = tracker.get(id);
-        const parent = parentFromBody(tracker.body(id), tracker.idPattern);
+        const parent = parentFromBody(tracker.body(id), tracker);
         // The parent's title is a second tracker call, and the one that may
         // fail without costing the tab its name: it falls back to the ref.
         let parentTitle: string | null = null;

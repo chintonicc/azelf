@@ -518,6 +518,7 @@ function loadTickets(
   // whole spec; now the plan says what was overridden (`printNamed`).
   const found = findEpics(ids, {
     idPattern: tracker.idPattern,
+    idAfter: tracker.idAfter?.bind(tracker),
     body,
     children: tracker.children?.bind(tracker),
     parentClaims: tracker.parentClaims?.bind(tracker),
@@ -594,8 +595,7 @@ function readyUnder(
   return ready.filter(
     (id) =>
       id !== parent &&
-      (native.has(id) ||
-        parentFromBody(body(id), tracker.idPattern) === parent),
+      (native.has(id) || parentFromBody(body(id), tracker) === parent),
   );
 }
 
@@ -631,7 +631,7 @@ function planTicket(
   const claimed = bodyOnlyBlockers(
     body(id),
     declared,
-    tracker.idPattern,
+    tracker,
     id,
     (blocker) => {
       try {
@@ -646,7 +646,7 @@ function planTicket(
   if (claimed.length > 0) {
     const readFrom = new Map<TicketId, string>();
     for (const b of claimed) {
-      const line = blockerLine(body(id), b, tracker.idPattern);
+      const line = blockerLine(body(id), b, tracker);
       if (line !== null) readFrom.set(b, line);
     }
     missing = { id, blockers: claimed, unreadable, readFrom };
@@ -2052,7 +2052,7 @@ function joinChildren(parent: TicketId): void {
     const native = new Set(tracker.children?.(parent) ?? []);
     under = fresh.filter((id) => {
       if (native.has(id)) return true;
-      if (parentFromBody(body(id), tracker.idPattern) === parent) return true;
+      if (parentFromBody(body(id), tracker) === parent) return true;
       notUnder.add(id);
       return false;
     });
@@ -2078,7 +2078,7 @@ function joinChildren(parent: TicketId): void {
       kids = [
         ...(tracker.children?.(id) ?? []),
         ...under.filter(
-          (o) => o !== id && parentFromBody(body(o), tracker.idPattern) === id,
+          (o) => o !== id && parentFromBody(body(o), tracker) === id,
         ),
       ].filter((k) => k !== id);
       built = planTicket(id, inSet, body, get);
@@ -2613,7 +2613,7 @@ const PARENT_BUDGET = 60_000;
 function parentOf(id: TicketId): TicketId | null {
   let named: TicketId | null = null;
   try {
-    named = parentFromBody(tracker.body(id), tracker.idPattern);
+    named = parentFromBody(tracker.body(id), tracker);
   } catch {
     // An unreadable body names nothing; the spec itself says so already.
   }

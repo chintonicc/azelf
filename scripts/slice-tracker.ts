@@ -114,6 +114,16 @@ export type Tracker = {
   idPattern: string;
   /** How a ticket is written for humans; `{n}` is the id. `#{n}` for GitHub. */
   refTemplate: string;
+  /**
+   * The id `#<id>` stands for in a text, when `before` is what is in front of
+   * it on its line. Optional: without it, `#<id>` is always this project's own.
+   *
+   * It is for a project in several repos, whose tickets say "Backend #281" and
+   * mean the other repo's. The adapter knows the names, so it answers with the
+   * id `blockers` gives such a ticket, or with `id` unchanged when `before`
+   * names nothing it knows. Every reader of a ticket's text asks it (`idsIn`).
+   */
+  idAfter?(before: string, id: TicketId): TicketId;
   /** Ids of every OPEN ticket carrying `label`. */
   listReady(label: string): TicketId[];
   /**
@@ -128,7 +138,10 @@ export type Tracker = {
    * (see the header).
    */
   blockers(id: TicketId): Blocker[];
-  /** The ticket text; empty string when it has none. */
+  /**
+   * The ticket text; empty string when it has none. Reads another project's
+   * ticket too, under the id `blockers` gives it: a `## Parent` can name one.
+   */
   body(id: TicketId): string;
   /**
    * The ticket with its comments, for what a session may need to read and
@@ -186,6 +199,9 @@ export type Tracker = {
   /** Put the ticket in the state `blockers` reports as `closed`. Throws on failure. */
   close(id: TicketId, comment: string): void;
 };
+
+/** What it takes to read ticket ids out of a text. Every `Tracker` is one. */
+export type IdReader = Pick<Tracker, "idPattern" | "idAfter">;
 
 // ─── shared by both consumers ─────────────────────────────────────────────
 
@@ -277,24 +293,30 @@ function section(body: string, name: string): string {
 }
 
 /**
- * Every id matching `idPattern` in `text`, in order, without duplicates.
+ * Every id matching the tracker's `idPattern` in `text`, in order, without
+ * duplicates.
  *
  * `owner/repo#140` is a ticket in another repo, and is read whole, in lower
  * case, the way `github().blockers` names it. Read as `#140`, it was this
  * repo's #140, and a body naming the other repo's ticket claimed this one.
+ * "Backend #140" is the same mistake in words, and only the tracker knows what
+ * "Backend" is: any other `#140` goes through its `idAfter`.
  */
-function idsIn(text: string, idPattern: string): TicketId[] {
+function idsIn(text: string, ids: IdReader): TicketId[] {
   // The tracker's refTemplate is `#{n}` on GitHub, so the marker is the `#`.
   // Anchors are stripped: this searches within a line rather than matching one.
-  const inner = idPattern.slice(1, -1);
+  const inner = ids.idPattern.slice(1, -1);
   const found = text.matchAll(
     new RegExp(`(?:\\b([\\w.-]+/[\\w.-]+))?#(${inner})\\b`, "g"),
   );
   return [
     ...new Set(
-      [...found].map(([, repo, id]) =>
-        repo ? `${repo.toLowerCase()}#${id}` : (id as string),
-      ),
+      [...found].map((m) => {
+        const [, repo, id = ""] = m;
+        if (repo) return `${repo.toLowerCase()}#${id}`;
+        const line = text.lastIndexOf("\n", m.index) + 1;
+        return ids.idAfter?.(text.slice(line, m.index), id) ?? id;
+      }),
     ),
   ];
 }
@@ -357,19 +379,20 @@ export function refsBrief(tracker: Tracker, id: TicketId): string {
   const ref = (t: TicketId) =>
     t.includes("/") ? t : refFor(tracker.refTemplate, t);
 
-  let own: TicketThread;
+  let named: TicketId[];
   try {
-    own = thread(id);
+    const own = thread(id);
+    const parent = parentFromBody(own.body, tracker);
+    // In the `try` too: a repo's name can cost the tracker a call (`idAfter`).
+    named = idsIn(
+      [own.body, ...own.comments.map((c) => c.body)].join("\n"),
+      tracker,
+    ).filter((t) => t !== id && t !== parent);
   } catch (e) {
     return `# What ${ref(id)} names\n\n(${ref(
       id,
     )} could not be read, so neither could what it names: ${errorLine(e)})`;
   }
-  const parent = parentFromBody(own.body, tracker.idPattern);
-  const named = idsIn(
-    [own.body, ...own.comments.map((c) => c.body)].join("\n"),
-    tracker.idPattern,
-  ).filter((t) => t !== id && t !== parent);
   const reading = named.slice(0, REFS_MAX_TICKETS);
 
   const sections: string[] = [];
@@ -439,11 +462,8 @@ export function errorLine(e: unknown): string {
  * a parent that GitHub has no record of, which is exactly the case that made
  * five overlapping slices look like five independent ones.
  */
-export function parentFromBody(
-  body: string,
-  idPattern: string,
-): TicketId | null {
-  return idsIn(section(body, "parent"), idPattern)[0] ?? null;
+export function parentFromBody(body: string, ids: IdReader): TicketId | null {
+  return idsIn(section(body, "parent"), ids)[0] ?? null;
 }
 
 /**
@@ -474,8 +494,8 @@ export function parentFromBody(
  * the two is the caller's business, and azelf never writes the difference
  * unless asked in so many words.
  */
-export function blockersFromBody(body: string, idPattern: string): TicketId[] {
-  return [...new Set(blockerClaims(body, idPattern).map((c) => c.id))];
+export function blockersFromBody(body: string, ids: IdReader): TicketId[] {
+  return [...new Set(blockerClaims(body, ids).map((c) => c.id))];
 }
 
 /**
@@ -486,15 +506,15 @@ export function blockersFromBody(body: string, idPattern: string): TicketId[] {
 export function blockerLine(
   body: string,
   id: TicketId,
-  idPattern: string,
+  ids: IdReader,
 ): string | null {
-  return blockerClaims(body, idPattern).find((c) => c.id === id)?.line ?? null;
+  return blockerClaims(body, ids).find((c) => c.id === id)?.line ?? null;
 }
 
 /** Each id `blockersFromBody` reads, with the line it is read from, in order. */
 function blockerClaims(
   body: string,
-  idPattern: string,
+  ids: IdReader,
 ): { id: TicketId; line: string }[] {
   const claims: { id: TicketId; line: string }[] = [];
   const lines = section(body, "blocked by")
@@ -505,7 +525,7 @@ function blockerClaims(
   if (!/^[-*_>\s]*none\b/i.test(lines[0] ?? "")) {
     const items = lines.filter((l) => /^(?:[-*+]|\d+[.)])\s/.test(l));
     for (const line of items.length > 0 ? items : lines) {
-      for (const id of idsIn(line, idPattern)) claims.push({ id, line });
+      for (const id of idsIn(line, ids)) claims.push({ id, line });
     }
   }
 
@@ -515,7 +535,7 @@ function blockerClaims(
     const start = body.lastIndexOf("\n", m.index) + 1;
     const end = body.indexOf("\n", m.index);
     const line = body.slice(start, end < 0 ? undefined : end).trim();
-    for (const id of idsIn(m[1] ?? "", idPattern)) claims.push({ id, line });
+    for (const id of idsIn(m[1] ?? "", ids)) claims.push({ id, line });
   }
   return claims;
 }
@@ -548,12 +568,12 @@ function blockerClaims(
 export function bodyOnlyBlockers(
   body: string,
   known: Blocker[],
-  idPattern: string,
+  ids: IdReader,
   self?: TicketId,
   stateOf?: (id: TicketId) => TicketState | undefined,
 ): TicketId[] {
   const have = new Set(known.map((b) => b.id));
-  return blockersFromBody(body, idPattern).filter(
+  return blockersFromBody(body, ids).filter(
     (id) => id !== self && !have.has(id) && stateOf?.(id) !== "closed",
   );
 }
@@ -602,7 +622,8 @@ export type Epic = {
  */
 export function findEpics(
   ids: TicketId[],
-  from: Pick<Tracker, "idPattern" | "body"> &
+  from: IdReader &
+    Pick<Tracker, "body"> &
     Partial<Pick<Tracker, "children" | "parentClaims">> & {
       state?: (id: TicketId) => TicketState;
     },
@@ -612,13 +633,13 @@ export function findEpics(
   const seenState = new Map<TicketId, TicketState>();
 
   for (const id of ids) {
-    const named = parentFromBody(from.body(id), from.idPattern);
+    const named = parentFromBody(from.body(id), from);
     if (named && inSet.has(named) && named !== id) parentOf.set(id, named);
   }
   if (from.parentClaims) {
     for (const claim of from.parentClaims()) {
       seenState.set(claim.id, claim.state);
-      const named = parentFromBody(claim.body, from.idPattern);
+      const named = parentFromBody(claim.body, from);
       if (named && inSet.has(named) && named !== claim.id) {
         parentOf.set(claim.id, named);
       }
@@ -680,6 +701,22 @@ export type GithubOptions = {
    * to the current directory, which every caller has already set.
    */
   cwd?: string;
+  /**
+   * What your tickets call the repos of a project that has several, each name
+   * with its `owner/repo`:
+   *
+   *   github({ repos: { backend: "acme/api", frontend: "acme/app" } })
+   *
+   * "Backend #281" in a ticket is then `acme/api#281`, in a `## Blocked by` and
+   * a `## Parent` as much as in prose. Upper and lower case are the same, and
+   * so are `Backend #281` and `backend#281`, but the name must stand directly
+   * before the number and be a whole word: "mybackend #5" and "my-backend #5"
+   * name nothing. A plain `#281` stays this repo's own, and so does one behind
+   * a name for this very repo, so every repo of the project can use one list.
+   *
+   * Left out, "Backend #281" is read as this repo's #281.
+   */
+  repos?: Record<string, string>;
 };
 
 /**
@@ -766,6 +803,43 @@ function realGh(cwd?: string): GhRunner {
   };
 }
 
+/**
+ * `repos` as a lookup: the `owner/repo` that a line ending just before a `#`
+ * names, in lower case like every other repo here, or nothing. Throws on an
+ * entry that could only ever be read wrong, when the config is loaded.
+ */
+function repoNames(
+  repos: Record<string, string>,
+): (before: string) => string | undefined {
+  const byName = new Map<string, string>();
+  for (const [name, repo] of Object.entries(repos)) {
+    if (!name || name !== name.trim()) {
+      throw new Error(
+        `github: repos has the name "${name}": a name must not be empty, or start or end with a space`,
+      );
+    }
+    if (typeof repo !== "string" || !/^[\w.-]+\/[\w.-]+$/.test(repo)) {
+      throw new Error(
+        `github: repos["${name}"] must be "owner/repo", not ${JSON.stringify(
+          repo,
+        )}`,
+      );
+    }
+    byName.set(name.toLowerCase(), repo.toLowerCase());
+  }
+  if (byName.size === 0) return () => undefined;
+  // A whole word: no letter, digit, `.` or `-` in front. An underscore counts
+  // as one only after a letter, since `_Backend #5 is done_` is emphasis. The
+  // range is the accented Latin letters, which JavaScript's \w leaves out.
+  const names = new RegExp(
+    `(?<!(?:[^\\W_]|[\\u00C0-\\u024F])_*|[.-])(${[...byName.keys()]
+      .map(escapeRegExp)
+      .join("|")})\\s*$`,
+    "i",
+  );
+  return (before) => byName.get(before.match(names)?.[1]?.toLowerCase() ?? "");
+}
+
 /** GitHub says OPEN/CLOSED from `gh issue view` and open/closed from the REST API. */
 const stateOf = (raw: string): TicketState =>
   raw.toLowerCase() === "closed" ? "closed" : "open";
@@ -793,6 +867,7 @@ const READY_QUERY = `query($owner: String!, $repo: String!, $label: String!, $en
  */
 export function github(opts: GithubOptions = {}): Tracker {
   const gh = patient(opts.gh ?? realGh(opts.cwd), { sleep: opts.sleep });
+  const repoNamed = repoNames(opts.repos ?? {});
 
   /** Every failure of `gh`, as what it was: `header`, and what `gh` said below. */
   const failure = (header: string, r: ReturnType<GhRunner>): Error => {
@@ -817,8 +892,8 @@ export function github(opts: GithubOptions = {}): Tracker {
     }
   };
 
-  // This repo's `owner/repo`, in lower case, read the first time a blocker
-  // needs it and then kept: one call per process, not one per ticket.
+  // This repo's `owner/repo`, in lower case, read the first time a blocker or
+  // a name from `repos` needs it and then kept: one call per process, not one per ticket.
   let own: string | undefined;
   const ownRepo = (): string => {
     if (own === undefined) {
@@ -843,6 +918,11 @@ export function github(opts: GithubOptions = {}): Tracker {
     name: "GitHub",
     idPattern: "^[0-9]+$",
     refTemplate: "#{n}",
+
+    idAfter(before, id) {
+      const repo = repoNamed(before);
+      return !repo || repo === ownRepo() ? id : `${repo}#${id}`;
+    },
 
     listReady(label) {
       // Not `gh issue list --label`: gh answers that through the search API,
@@ -975,9 +1055,15 @@ export function github(opts: GithubOptions = {}): Tracker {
     },
 
     body(id) {
+      const other = inOtherRepo(id);
       return (
-        call<{ body: string | null }>(["issue", "view", id, "--json", "body"])
-          .body ?? ""
+        call<{ body: string | null }>([
+          "issue",
+          "view",
+          ...(other ? [other[1], "-R", other[0]] : [id]),
+          "--json",
+          "body",
+        ]).body ?? ""
       );
     },
 

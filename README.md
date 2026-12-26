@@ -900,6 +900,8 @@ contains, so one green run on its head after the last line covers them all:
 ```ts
 tracker: github()                          // reads the repo you are standing in
 tracker: github({ cwd: "../planning" })    // read a different checkout's issues
+tracker: github({ repos: { backend: "acme/api", frontend: "acme/app" } })
+                                           // what your tickets call your other repos
 ```
 
 `github()` shells out to `gh`. It needs a tracker whose *closing* an issue is what
@@ -1084,8 +1086,29 @@ GitHub's own name for it:
   that issue, never on this repo's #140, and the edge satisfies it. A claim without
   an edge stops the dispatch, as above. `--sync-edges` writes that edge too, on this
   repo's ticket, the same as GitHub's "Blocked by" would.
+- **Or by the name you gave the repo.** See below.
 - **A cycle across the two repos waits forever.** Each dispatcher sees only its own
   graph, so neither can see the cycle.
+
+#### "Backend #281" is the other repo's ticket, once you name the repo
+
+People in such a project write "Backend #281", not `acme/api#281`. azelf cannot know
+what "Backend" is, so by default it reads that as this repo's own #281: a ticket that
+does not exist, or an unrelated one. Name the repos and it reads the right one:
+
+```ts
+tracker: github({ repos: { backend: "acme/api", frontend: "acme/app" } })
+```
+
+- `Backend #281` and `backend#281`, in any case, are then `acme/api#281`.
+- The name must be a whole word directly before the number. "mybackend #5",
+  "my-backend #5" and "Backend ticket #5" are this repo's #5, and so is a plain `#5`
+  beside a named one: in "Backend #281 and #282", #282 is this repo's.
+- A name for the repo itself gives its plain id, so both repos can use the same list.
+- It holds wherever azelf reads a ticket's text: a blocker (`## Blocked by`, "blocked
+  by Backend #281"), a `## Parent`, and the tickets in `.slice-refs.md`.
+
+A tracker of your own does the same with the optional `idAfter(before, id)`.
 
 #### A landed ticket carries its leftover checks
 
@@ -1403,11 +1426,12 @@ comment counts as an edit of the ticket. It needs the tracker's optional `thread
 
 **What a ticket names is there too.** A ticket can put deciding facts in a comment on another
 one. `.slice-refs.md` holds every other ticket its body or comments name (`#7`,
-`other/repo#8`), with their comments, except its parent, at most 30 tickets and 256 KB. It is
-rewritten on every prep and read only when the ticket points at it, so over-fetching costs a
-few tracker calls and no context. The start prompt and the spec review name it only when it
-exists. A requirement only those tickets state is not this slice's. Like `.slice-parent.md`, it
-needs a pattern `azelf init` adds to `.git/info/exclude`.
+`other/repo#8`, and `Backend #8` once [`repos` names that repo](#backend-281-is-the-other-repos-ticket-once-you-name-the-repo)),
+with their comments, except its parent, at most 30 tickets and 256 KB. It is rewritten on
+every prep and read only when the ticket points at it, so over-fetching costs a few tracker
+calls and no context. The start prompt and the spec review name it only when it exists. A
+requirement only those tickets state is not this slice's. Like `.slice-parent.md`, it needs a
+pattern `azelf init` adds to `.git/info/exclude`.
 
 ## The exclusive lock
 
