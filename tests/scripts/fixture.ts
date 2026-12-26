@@ -6,6 +6,7 @@ import {
 } from "node:child_process";
 import {
   chmodSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -14,7 +15,8 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join, resolve, sep } from "node:path";
+import { afterEach } from "vitest";
 import { EXCLUDE_BLOCK } from "../../scripts/slice-init";
 import { WAIT_LIMIT_MS } from "../limits";
 
@@ -179,6 +181,8 @@ export function makeConsumer(opts: {
   // Resolved, because git prints worktree paths canonicalized and macOS's
   // tmpdir is a symlink.
   const root = realpathSync(mkdtempSync(join(tmpdir(), "azelf-fx-")));
+  // Before anything below can throw, so that a half-built one is ended too.
+  homes.set(root, newHome(root));
   // The land lock is keyed by the remote under ~/.azelf/locks; under the
   // fixture's root instead, so a test leaves nothing in the real home and
   // every process the test starts (they inherit this environment) agrees.
@@ -267,7 +271,8 @@ export function makeConsumer(opts: {
         } }),`
       : "";
   // Detached and unreferenced, so a `--once` dispatcher exits while the
-  // session it started carries on, as it would in a terminal tab.
+  // session it started carries on, as it would in a terminal tab. Its pid is
+  // written down, because nothing else leads to it then: `endConsumer`.
   const launcher = opts.launch
     ? `
   launcher: {
@@ -277,13 +282,15 @@ export function makeConsumer(opts: {
     problem: () => null,
     open: (ss) =>
       ss.map((s) => {
-        spawn(${
+        const session = spawn(${
           opts.launch === "asleep"
             ? `"bash", [${JSON.stringify(
                 asleepScript(root),
               )}, ...s.cmd.slice(1)]`
             : "s.cmd[0], s.cmd.slice(1)"
-        }, { cwd: s.dir, stdio: "ignore", detached: true }).unref();
+        }, { cwd: s.dir, stdio: "ignore", detached: true });
+        if (session.pid) appendFileSync(${JSON.stringify(sessionPids(root))}, \`\${session.pid} \${Date.now()}\\n\`);
+        session.unref();
         return \`started \${s.ref}\`;
       }),
   },`
@@ -458,6 +465,199 @@ export default {
 }
 
 /**
+ * What a test started for one consumer. The test may be over long before it
+ * is: a `--once` dispatcher returns while the session it started is still
+ * starting up, and a failed test leaves a dispatcher in a gate that waits for
+ * a file nobody will write any more.
+ */
+type Home = {
+  root: string;
+  /** Started by the test itself. */
+  children: { child: ChildProcess; dispatcher: boolean }[];
+  /**
+   * Every process seen so far, by pid, with a time it was running at. A pid is
+   * used again once its process is gone, so one that started later than that
+   * is a stranger's.
+   */
+  seen: Map<number, number>;
+};
+
+/** The consumers that are not ended yet, by root. */
+const homes = new Map<string, Home>();
+const newHome = (root: string): Home => ({
+  root,
+  children: [],
+  seen: new Map(),
+});
+
+/** Where the launcher writes `<pid> <ms>` for each session it starts. */
+const sessionPids = (root: string) => join(root, "session-pids");
+
+/** How long a dispatcher may take to finish its round before it is killed. */
+const ROUND_GRACE_MS = 5_000;
+
+type Process = { pid: number; ppid: number; pgid: number; startedAt: number };
+
+/** Everything running on this machine. One that only waits to be reaped is not. */
+function processes(): Process[] {
+  const r = spawnSync("ps", ["-axo", "pid=,ppid=,pgid=,stat=,lstart="], {
+    encoding: "utf8",
+    env: { ...process.env, LC_ALL: "C" },
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  if (r.status !== 0) {
+    throw new Error(`ps failed: ${r.error?.message ?? r.stderr}`);
+  }
+  return r.stdout
+    .split("\n")
+    .map((line) => line.trim().split(/\s+/))
+    .filter((f) => f.length > 4 && !f[3]?.startsWith("Z"))
+    .map((f) => ({
+      pid: Number(f[0]),
+      ppid: Number(f[1]),
+      pgid: Number(f[2]),
+      startedAt: Date.parse(f.slice(4).join(" ")),
+    }));
+}
+
+/**
+ * The pids of what is still running for a consumer, and a note of each in
+ * `seen`: the ones known already, their children, and the members of a group
+ * one of them leads. A session leads its group, so what it started is found
+ * even when the session itself has gone and its children are init's.
+ */
+function running(home: Home): number[] {
+  const pidFile = sessionPids(home.root);
+  if (existsSync(pidFile)) {
+    for (const line of readFileSync(pidFile, "utf8").split("\n")) {
+      const [pid, at] = line.split(" ").map(Number);
+      if (pid && at && !home.seen.has(pid)) home.seen.set(pid, at);
+    }
+  }
+  const now = Date.now();
+  for (const { child } of home.children) {
+    // Not reaped yet, so the pid is still this child's.
+    if (child.pid && child.exitCode === null && child.signalCode === null) {
+      home.seen.set(child.pid, now);
+    }
+  }
+  if (home.seen.size === 0) return [];
+
+  const all = processes();
+  const taken = new Set(all.map((p) => p.pid));
+  const mine = new Set<number>();
+  const isMine = (p: Process) => {
+    const at = home.seen.get(p.pid);
+    if (at !== undefined && p.startedAt <= at) return true;
+    if (mine.has(p.ppid) || mine.has(p.pgid)) return true;
+    return home.seen.has(p.pgid) && !taken.has(p.pgid);
+  };
+  for (let before = -1; before !== mine.size; ) {
+    before = mine.size;
+    for (const p of all) if (isMine(p)) mine.add(p.pid);
+  }
+  for (const pid of mine) home.seen.set(pid, now);
+  return [...mine];
+}
+
+const signal = (pid: number, sig: NodeJS.Signals) => {
+  try {
+    process.kill(pid, sig);
+  } catch {
+    // Gone in the meantime.
+  }
+};
+
+/**
+ * Kills what is running for a consumer and waits until it is gone. Stopped
+ * first, all of it, and only then killed: killed one by one, a process could
+ * start another in between, whose parent would then be gone.
+ */
+async function killAll(home: Home): Promise<void> {
+  const deadline = Date.now() + WAIT_LIMIT_MS;
+  for (;;) {
+    let pids = running(home);
+    if (pids.length === 0) return;
+    if (Date.now() > deadline) {
+      throw new Error(`still running after SIGKILL: ${pids.join(" ")}`);
+    }
+    for (const stopped = new Set<number>(); ; ) {
+      const fresh = pids.filter((pid) => !stopped.has(pid));
+      if (fresh.length === 0) break;
+      for (const pid of fresh) {
+        signal(pid, "SIGSTOP");
+        stopped.add(pid);
+      }
+      pids = running(home);
+    }
+    for (const pid of pids) signal(pid, "SIGKILL");
+    await new Promise((r) => setTimeout(r, 20));
+  }
+}
+
+const exit = (child: ChildProcess) =>
+  new Promise<void>((r) => {
+    if (child.exitCode !== null || child.signalCode !== null) r();
+    else child.once("exit", () => r());
+  });
+
+/**
+ * Ends a consumer: everything a test started for it, with the processes those
+ * started, and then its folder. The one way to remove a consumer. Without
+ * the first half a session that is still starting up writes into the folder
+ * while it is being removed, and a dispatcher in a gate that never ends
+ * outlives the suite.
+ *
+ * A dispatcher is asked first, because it removes what it keeps outside the
+ * folder on its way out. In a gate it does not hear that, hence the grace.
+ */
+export async function endConsumer({ root }: { root: string }): Promise<void> {
+  const home = homes.get(root) ?? newHome(root);
+  // While its dispatchers still run: what they started is found through them.
+  running(home);
+  const asked = home.children.filter(
+    ({ child, dispatcher }) =>
+      dispatcher && child.exitCode === null && child.signalCode === null,
+  );
+  if (asked.length > 0) {
+    for (const { child } of asked) child.kill("SIGTERM");
+    let grace: NodeJS.Timeout | undefined;
+    await Promise.race([
+      Promise.all(asked.map(({ child }) => exit(child))),
+      new Promise((r) => {
+        grace = setTimeout(r, ROUND_GRACE_MS);
+      }),
+    ]);
+    clearTimeout(grace);
+  }
+  await killAll(home);
+  rmSync(root, {
+    recursive: true,
+    force: true,
+    maxRetries: 5,
+    retryDelay: 100,
+  });
+  homes.delete(root);
+}
+
+/**
+ * For the consumers a test made and did not end: a second one in the same
+ * test, or one no variable of the file's `afterEach` holds.
+ */
+afterEach(async () => {
+  for (const home of [...homes.values()]) await endConsumer(home);
+});
+
+/**
+ * Hands a process the test started by itself to the consumer it belongs to,
+ * so that `endConsumer` ends it when the test did not get that far.
+ */
+export function ownedBy<T extends ChildProcess>(c: Consumer, child: T): T {
+  homes.get(c.root)?.children.push({ child, dispatcher: false });
+  return child;
+}
+
+/**
  * A process the dispatcher takes for ticket `n`'s session: its command line is
  * a `slice-session.sh` with the ticket as an argument, and its pid is in that
  * worktree's `.slice-live`, as a real session writes it. It runs until
@@ -473,6 +673,7 @@ export function fakeSession(c: Consumer, n: number): Dispatcher {
       stdio: ["ignore", "pipe", "pipe"],
     }),
     "the fake session",
+    c.root,
   );
   writeFileSync(join(c.wt(n), ".slice-live"), `${s.pid}\n`);
   return s;
@@ -487,11 +688,14 @@ const asleepScript = (root: string) => join(root, "asleep", "slice-session.sh");
  * fixture root, or the root is gone.
  */
 export function asleepSession(c: Consumer, n: number, cwd: string): void {
-  spawn("bash", [asleepScript(c.root), String(n)], {
-    cwd,
-    stdio: "ignore",
-    detached: true,
-  }).unref();
+  ownedBy(
+    c,
+    spawn("bash", [asleepScript(c.root), String(n)], {
+      cwd,
+      stdio: "ignore",
+      detached: true,
+    }),
+  ).unref();
 }
 
 const DISPATCHER = join(AZELF, "scripts", "slice-run.ts");
@@ -575,7 +779,10 @@ export type Dispatcher = {
   until: (want: string | RegExp) => Promise<void>;
   /** The exit code, once it has exited. */
   exited: Promise<number>;
-  /** SIGTERM it if it is still running; resolves with the exit code. */
+  /**
+   * SIGTERM it if it is still running; resolves with the exit code. What does
+   * not end of that within WAIT_LIMIT_MS is killed, with what it started.
+   */
   stop: () => Promise<number>;
   /** Its pid. */
   pid: number;
@@ -603,6 +810,8 @@ export function startDispatcher(
       env: dispatcherEnv(c, opts.env),
     }),
     "the dispatcher",
+    c.main,
+    true,
   );
 }
 
@@ -633,6 +842,8 @@ export function startAzelf(
       detached: opts.group ?? false,
     }),
     "azelf",
+    c.main,
+    true,
   );
 }
 
@@ -647,10 +858,24 @@ export function startScript(cwd: string, script: string): Dispatcher {
       stdio: ["ignore", "pipe", "pipe"],
     }),
     "the script",
+    cwd,
   );
 }
 
-function watch(child: ChildProcess, what: string): Dispatcher {
+/** The consumer a folder belongs to; one of its own for any other folder. */
+const homeOf = (dir: string): Home =>
+  [...homes.values()].find(
+    ({ root }) => dir === root || dir.startsWith(`${root}${sep}`),
+  ) ?? newHome(dir);
+
+function watch(
+  child: ChildProcess,
+  what: string,
+  cwd: string,
+  dispatcher = false,
+): Dispatcher {
+  const home = homeOf(cwd);
+  home.children.push({ child, dispatcher });
   let out = "";
   child.stdout?.on("data", (d) => {
     out += d;
@@ -679,9 +904,18 @@ function watch(child: ChildProcess, what: string): Dispatcher {
       await new Promise((r) => setTimeout(r, 100));
     }
   };
-  const stop = () => {
-    if (!done) child.kill("SIGTERM");
-    return exited;
+  const stop = async () => {
+    if (done) return exited;
+    // A script dies of the signal and leaves the command it was in, which
+    // holds the output open: `exited` waits for that one too.
+    running(home);
+    child.kill("SIGTERM");
+    const late = setTimeout(() => {
+      killAll(home).catch(() => {});
+    }, WAIT_LIMIT_MS);
+    const code = await exited;
+    clearTimeout(late);
+    return code;
   };
   return { output: () => out, until, exited, stop, pid: child.pid ?? -1 };
 }

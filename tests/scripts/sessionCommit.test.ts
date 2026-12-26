@@ -2,7 +2,6 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
-  rmSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
@@ -12,6 +11,7 @@ import { shimText } from "../../scripts/slice-init";
 import {
   AZELF,
   type Consumer,
+  endConsumer,
   git,
   makeConsumer,
   sh,
@@ -44,7 +44,7 @@ describe("session-commit.sh under an exclusive path", () => {
   beforeEach(() => {
     c = makeConsumer({ lockPaths: [LOCK_PATH], worktrees: [40, 44] });
   });
-  afterEach(() => rmSync(c.root, { recursive: true, force: true }));
+  afterEach(() => endConsumer(c));
 
   it("takes the claim for a late claimer and commits", () => {
     const p = migration(40);
@@ -147,7 +147,7 @@ describe("session-commit.sh and the DB lock on the base branch", () => {
     c = makeConsumer({ lockPaths: [LOCK_PATH], worktrees: [40], remote: true });
     mkdirSync(join(c.main, ".git", "hooks"), { recursive: true });
   });
-  afterEach(() => rmSync(c.root, { recursive: true, force: true }));
+  afterEach(() => endConsumer(c));
 
   it("leaves the lock free after the commit, and a slice can claim it", () => {
     const r = commit(c.main, "feat: migration", migration(c.main));
@@ -292,7 +292,7 @@ describe("session-commit.sh with removals, renames and no terminal", () => {
     git(wt, "add", "lib", "old.txt");
     git(wt, "commit", "-qm", "files");
   });
-  afterEach(() => rmSync(c.root, { recursive: true, force: true }));
+  afterEach(() => endConsumer(c));
 
   it("commits a file removed with git rm", () => {
     git(wt, "rm", "-q", "old.txt");
@@ -346,7 +346,7 @@ describe("session-commit.sh and staged entries it was not given", () => {
   beforeEach(() => {
     c = makeConsumer({ worktrees: [40] });
   });
-  afterEach(() => rmSync(c.root, { recursive: true, force: true }));
+  afterEach(() => endConsumer(c));
 
   /** Commits a.txt next to a staged deletion and a staged file. */
   const commitBeside = (cwd: string) => {
@@ -435,7 +435,7 @@ echo "stat: illegal option -- c" >&2; exit 1`,
     writeFileSync(join(wt, "a.txt"), "a\n");
     fake("sleep", "exit 0");
   });
-  afterEach(() => rmSync(c.root, { recursive: true, force: true }));
+  afterEach(() => endConsumer(c));
 
   it("removes nothing when the age cannot be read, and gives up in the end", () => {
     fake("stat", "exit 1");
@@ -509,7 +509,7 @@ describe("session-commit.sh --push alone", () => {
   beforeEach(() => {
     c = makeConsumer({ remote: true });
   });
-  afterEach(() => rmSync(c.root, { recursive: true, force: true }));
+  afterEach(() => endConsumer(c));
 
   it("pushes the commits that exist, and lists them first", () => {
     commitHere("a.txt", "feat: a");
@@ -567,7 +567,7 @@ describe("session-commit.sh -F", () => {
     c = makeConsumer({});
     writeFileSync(join(c.main, "a.txt"), "a\n");
   });
-  afterEach(() => rmSync(c.root, { recursive: true, force: true }));
+  afterEach(() => endConsumer(c));
 
   it("takes the message from a file, verbatim", () => {
     writeFileSync(join(c.root, "msg.txt"), `${MESSAGE}\n`);
@@ -644,7 +644,7 @@ describe("session-commit.sh and atCommit gates", () => {
     writeFileSync(join(cwd, "a.txt"), "a\n");
     return commit(cwd, "feat: a", "a.txt");
   };
-  afterEach(() => rmSync(c.root, { recursive: true, force: true }));
+  afterEach(() => endConsumer(c));
 
   it("warns on a red gate, and the commit stands with exit 0", () => {
     slice("echo ZONE-RED; exit 1");
@@ -788,7 +788,7 @@ describe("session-commit.sh --amend", () => {
     git(wt, "add", "code.ts");
     git(wt, "commit", "-qm", "feat: the code");
   };
-  afterEach(() => rmSync(c.root, { recursive: true, force: true }));
+  afterEach(() => endConsumer(c));
 
   it("adds a named path to the last commit and keeps its message and changes", () => {
     slice();
@@ -867,14 +867,14 @@ describe("session-commit.sh --amend", () => {
     expect(git(wt, "log", "-1", "--format=%s")).toBe("feat: someone's");
   });
 
-  it("is refused once the slice has handed itself in", () => {
+  it("is refused once the slice has handed itself in", async () => {
     for (const marker of [".slice-ready-to-land", ".slice-finished"]) {
       slice();
       writeFileSync(join(wt, marker), "");
       writeFileSync(join(wt, "docs.md"), "docs\n");
       refused(amend("docs.md"), `this slice has handed itself in (${marker})`);
       expect(files()).toEqual(["code.ts"]);
-      rmSync(c.root, { recursive: true, force: true });
+      await endConsumer(c);
     }
   });
 

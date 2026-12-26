@@ -1,13 +1,14 @@
-import {
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { type Consumer, git, makeConsumer, sh, shResult } from "./fixture";
+import {
+  type Consumer,
+  endConsumer,
+  git,
+  makeConsumer,
+  sh,
+  shResult,
+} from "./fixture";
 
 /**
  * db-lock.sh — the claim — end to end in a real consumer checkout with two
@@ -32,7 +33,7 @@ describe("db-lock.sh", () => {
   beforeEach(() => {
     c = makeConsumer({ lockPaths: [LOCK_PATH], worktrees: [40, 44] });
   });
-  afterEach(() => rmSync(c.root, { recursive: true, force: true }));
+  afterEach(() => endConsumer(c));
 
   it("the first claim wins and the second is refused by name", () => {
     const first = lock(c.wt(40), "claim");
@@ -301,8 +302,8 @@ describe("db-lock.sh", () => {
     expect(existsSync(c.lockDir)).toBe(false);
   });
 
-  it("is a no-op for every subcommand when no exclusive paths are configured", () => {
-    rmSync(c.root, { recursive: true, force: true });
+  it("is a no-op for every subcommand when no exclusive paths are configured", async () => {
+    await endConsumer(c);
     c = makeConsumer({ lockPaths: [], worktrees: [40] });
     for (const args of [
       "claim",

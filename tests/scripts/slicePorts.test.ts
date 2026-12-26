@@ -3,7 +3,7 @@ import { existsSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { type Consumer, git, makeConsumer } from "./fixture";
+import { type Consumer, endConsumer, git, makeConsumer } from "./fixture";
 
 /**
  * `ports` in slice.config.ts: the prep gives each slice a block, keeps it in
@@ -12,8 +12,8 @@ import { type Consumer, git, makeConsumer } from "./fixture";
  */
 
 let c: Consumer | undefined;
-afterEach(() => {
-  if (c) rmSync(c.root, { recursive: true, force: true });
+afterEach(async () => {
+  if (c) await endConsumer(c);
   c = undefined;
 });
 

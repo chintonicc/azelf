@@ -7,7 +7,14 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { AZELF, type Consumer, git, makeConsumer, shResult } from "./fixture";
+import {
+  AZELF,
+  type Consumer,
+  endConsumer,
+  git,
+  makeConsumer,
+  shResult,
+} from "./fixture";
 
 /**
  * format.sh, its paths and its options. A named path nothing knows is an
@@ -49,7 +56,7 @@ describe("format.sh", () => {
     git(c.main, "add", "a.ts", "gone.ts");
     git(c.main, "commit", "-qm", "files");
   });
-  afterEach(() => rmSync(c.root, { recursive: true, force: true }));
+  afterEach(() => endConsumer(c));
 
   it("formats the paths it is given", () => {
     const r = format("a.ts");

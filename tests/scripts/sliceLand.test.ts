@@ -12,6 +12,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   AZELF,
   type Consumer,
+  endConsumer,
   git,
   makeConsumer,
   sh,
@@ -30,7 +31,7 @@ describe("slice-done.sh → slice-land.sh", () => {
   beforeEach(() => {
     c = makeConsumer({ worktrees: [40], remote: true });
   });
-  afterEach(() => rmSync(c.root, { recursive: true, force: true }));
+  afterEach(() => endConsumer(c));
 
   it("records the declared and the landed SHA on the ticket", () => {
     const wt = c.wt(40);
@@ -133,7 +134,7 @@ describe("the boxes a land carries into the close comment", () => {
     git(c.main, "push", "-q", "origin", "main");
     git(c.main, "worktree", "add", "-q", c.wt(40), "-b", "ticket/40");
   });
-  afterEach(() => rmSync(c.root, { recursive: true, force: true }));
+  afterEach(() => endConsumer(c));
 
   /** Commits the doc as the slice leaves it, lands, and returns the comment. */
   const landWith = (doc: string): string => {
@@ -218,7 +219,7 @@ describe("slice-done.sh --hand-over", () => {
   beforeEach(() => {
     c = makeConsumer({ worktrees: [40] });
   });
-  afterEach(() => rmSync(c.root, { recursive: true, force: true }));
+  afterEach(() => endConsumer(c));
 
   /** Git's own list, with `-z` so the reason's `—` is not C-quoted. */
   const locked = () => git(c.main, "worktree", "list", "--porcelain", "-z");
@@ -304,7 +305,7 @@ describe("slice-done.sh and a rebase that conflicts", () => {
     commitIn(c.wt(40), "clean.txt", "clean\n", "feat: also ours");
     commitIn(c.main, "total.txt", "3\n", "feat: theirs");
   };
-  afterEach(() => rmSync(c.root, { recursive: true, force: true }));
+  afterEach(() => endConsumer(c));
 
   it("is refused, with the files, the way out and the flag, and marks nothing", () => {
     conflicting();
@@ -438,7 +439,7 @@ describe("slice-land.sh and the DB lock", () => {
       remote: true,
     });
   });
-  afterEach(() => rmSync(c.root, { recursive: true, force: true }));
+  afterEach(() => endConsumer(c));
 
   it("releases the lock the slice held, once its migration is on base", () => {
     const wt = c.wt(40);
@@ -510,7 +511,7 @@ describe("slice-land.sh and the land lock", () => {
     commitIn(40);
     commitIn(41);
   });
-  afterEach(() => rmSync(c.root, { recursive: true, force: true }));
+  afterEach(() => endConsumer(c));
 
   it("makes a second land wait for the first, which it then refuses as diverged — never a git lock error", async () => {
     // A pre-push hook that holds the first land open until the test says go:
@@ -635,7 +636,7 @@ describe("slice-land.sh and afterLand", () => {
     commitIn(40);
     commitIn(41);
   };
-  afterEach(() => rmSync(c.root, { recursive: true, force: true }));
+  afterEach(() => endConsumer(c));
 
   it("runs after the push and the close, in the main checkout, with the ticket and the landed head", () => {
     consumer(
@@ -735,7 +736,7 @@ describe("finishing a land that was interrupted after the push", () => {
   beforeEach(() => {
     c = makeConsumer({ worktrees: [40], remote: true });
   });
-  afterEach(() => rmSync(c.root, { recursive: true, force: true }));
+  afterEach(() => endConsumer(c));
 
   it("closes the ticket with the saved comment and removes a half-deleted worktree", () => {
     const head = interrupted("scratch.log");
@@ -869,7 +870,7 @@ describe("slice-land.sh and origin's base", () => {
     other = join(c.root, "other");
     git(c.root, "clone", "-q", join(c.root, "remote"), other);
   });
-  afterEach(() => rmSync(c.root, { recursive: true, force: true }));
+  afterEach(() => endConsumer(c));
 
   it("fast-forwards a local base that is behind, then lands a slice cut from origin onto it", () => {
     theirs("feat: theirs");
@@ -1017,7 +1018,7 @@ git push -q origin main
  */
 describe("slice-land.sh and a network that comes and goes", () => {
   let c: Consumer;
-  afterEach(() => rmSync(c.root, { recursive: true, force: true }));
+  afterEach(() => endConsumer(c));
 
   /** The command line for a land under a `git` that fails `failures` pushes. */
   const landWithFlakyGit = (failures: number) => {
@@ -1133,7 +1134,7 @@ describe("slice-done.sh counts against origin's base", () => {
       "origin/main",
     );
   });
-  afterEach(() => rmSync(c.root, { recursive: true, force: true }));
+  afterEach(() => endConsumer(c));
 
   it("counts the slice's own commit, and says which base it counted against", () => {
     const wt = c.wt(40);
@@ -1191,9 +1192,9 @@ describe("the land lock across clones of one remote, and azelf push-main", () =>
     other = join(c.root, "other");
     git(c.root, "clone", "-q", join(c.root, "remote"), other);
   });
-  afterEach(() => rmSync(c.root, { recursive: true, force: true }));
+  afterEach(() => endConsumer(c));
 
-  it("is one directory for every clone of the remote, outside both git dirs, and the git dir without a remote", () => {
+  it("is one directory for every clone of the remote, outside both git dirs, and the git dir without a remote", async () => {
     const lock = landLockDir(c.main);
     expect(landLockDir(other)).toBe(lock);
     expect(landLockDir(c.wt(40))).toBe(lock);
@@ -1211,7 +1212,7 @@ describe("the land lock across clones of one remote, and azelf push-main", () =>
         join(alone.main, ".git", "azelf-land.lock"),
       );
     } finally {
-      rmSync(alone.root, { recursive: true, force: true });
+      await endConsumer(alone);
     }
   });
 

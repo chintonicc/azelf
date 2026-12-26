@@ -23,9 +23,11 @@ import {
   PMSET_AC,
   PMSET_BATTERY,
   asleepSession,
+  endConsumer,
   fakeSession,
   git,
   makeConsumer,
+  ownedBy,
   runDispatcher,
   sh,
   shResult,
@@ -51,12 +53,14 @@ let d: Dispatcher | undefined;
 /** Fake sessions a test started, stopped after it. */
 let sessions: Dispatcher[] = [];
 afterEach(async () => {
+  // First, and not after `d.stop()`: that waits for the round, which a test
+  // that failed before it opened its gate has left without an end.
+  if (c) await endConsumer(c);
+  c = undefined;
   await d?.stop();
   d = undefined;
   for (const s of sessions) await s.stop();
   sessions = [];
-  if (c) rmSync(c.root, { recursive: true, force: true });
-  c = undefined;
 });
 
 const commitIn = (cwd: string, file: string, text: string, msg: string) => {
@@ -112,10 +116,10 @@ describe("the dispatcher", () => {
     const nap = String(4000 + Math.floor(Math.random() * 5000));
     const script = join(c.root, "slice-session.sh");
     writeFileSync(script, `sleep ${nap}\n`);
-    const session = spawn("bash", [script, "40"], {
-      cwd: c.root,
-      stdio: "ignore",
-    });
+    const session = ownedBy(
+      c,
+      spawn("bash", [script, "40"], { cwd: c.root, stdio: "ignore" }),
+    );
     const gone = new Promise((r) => session.on("close", r));
     writeFileSync(join(c.wt(40), ".slice-live"), `${session.pid}\n`);
     sh(c.wt(40), "./scripts/slice-done.sh");
@@ -185,7 +189,7 @@ describe("afterLand in the dispatcher", () => {
     expect(r.code).toBe(0);
   });
 
-  it("the config refuses resolverCommands that are not a list of prefixes", () => {
+  it("the config refuses resolverCommands that are not a list of prefixes", async () => {
     for (const value of ['"pytest"', '["pytest", " "]']) {
       c = makeConsumer({ configExtra: `resolverCommands: ${value},` });
       const r = runDispatcher(c, ["--plan"]);
@@ -193,11 +197,11 @@ describe("afterLand in the dispatcher", () => {
       expect(r.out).toContain(
         "resolverCommands must be an array of non-empty command prefixes",
       );
-      rmSync(c.root, { recursive: true, force: true });
+      await endConsumer(c);
     }
   });
 
-  it("the config refuses an afterLand that is not a list of words", () => {
+  it("the config refuses an afterLand that is not a list of words", async () => {
     for (const value of ['"./health.sh"', '["./health.sh", ""]']) {
       c = makeConsumer({ configExtra: `afterLand: ${value},` });
       const r = runDispatcher(c, ["--plan"]);
@@ -205,7 +209,7 @@ describe("afterLand in the dispatcher", () => {
       expect(r.out).toContain(
         "afterLand must be an array of non-empty strings",
       );
-      rmSync(c.root, { recursive: true, force: true });
+      await endConsumer(c);
     }
   });
 });
@@ -2574,13 +2578,13 @@ describe("the prep's install step", () => {
     expect(r.out).toContain("error: 'false' failed in the new worktree.");
   });
 
-  it("the config refuses an install that is not a list of words", () => {
+  it("the config refuses an install that is not a list of words", async () => {
     for (const value of ['"npm ci"', '["npm", ""]']) {
       c = makeConsumer({ configExtra: `install: ${value},` });
       const r = runDispatcher(c, ["--plan"]);
       expect(r.code).not.toBe(0);
       expect(r.out).toContain("install must be an array of non-empty strings");
-      rmSync(c.root, { recursive: true, force: true });
+      await endConsumer(c);
     }
   });
 });
@@ -3209,7 +3213,7 @@ describe("refreshing after a rebase", () => {
     expect(existsSync(join(c.wt(40), "a.txt"))).toBe(true);
   });
 
-  it("the config refuses a step without patterns or without a command", () => {
+  it("the config refuses a step without patterns or without a command", async () => {
     for (const value of [
       '[{ when: [], run: ["true"] }]',
       '[{ when: ["a"], run: "true" }]',
@@ -3221,7 +3225,7 @@ describe("refreshing after a rebase", () => {
       expect(r.out).toContain(
         "refresh must be an array of { when: [path patterns], run: [argv], name? }",
       );
-      rmSync(c.root, { recursive: true, force: true });
+      await endConsumer(c);
     }
   });
 });
@@ -4833,7 +4837,7 @@ exit 1
     );
   });
 
-  it("the config refuses no workflow, and a deadline that is not positive", () => {
+  it("the config refuses no workflow, and a deadline that is not positive", async () => {
     for (const [value, said] of [
       ["{ workflows: [] }", "afterLandCi must be { workflows: [...] }"],
       [
@@ -4846,7 +4850,7 @@ exit 1
 
       expect(r.code).not.toBe(0);
       expect(r.out).toContain(said);
-      rmSync(c.root, { recursive: true, force: true });
+      await endConsumer(c);
     }
   });
 });
@@ -5311,7 +5315,7 @@ describe("the land reservation", () => {
   const WAITS = "#40 waits for #99's land (another run, pid";
   /** Another run on its way: a live process holding the reservation. */
   const holdFor = (fx: Consumer) => {
-    const other = spawn("sleep", ["120"], { stdio: "ignore" });
+    const other = ownedBy(fx, spawn("sleep", ["120"], { stdio: "ignore" }));
     const r = spawnSync(
       "bun",
       [
@@ -5421,15 +5425,13 @@ describe(".slice-run-mode", () => {
     commitIn(fx.wt(40), "a.txt", "a\n", "feat: a");
     const script = join(fx.root, "slice-session.sh");
     writeFileSync(script, "while :; do sleep 0.2; done\n");
-    const s = spawn("bash", [script, "40", ...extra], { stdio: "ignore" });
-    stray.push(s);
+    const s = ownedBy(
+      fx,
+      spawn("bash", [script, "40", ...extra], { stdio: "ignore" }),
+    );
     writeFileSync(join(fx.wt(40), ".slice-live"), `${s.pid}\n`);
     return { fx, pid: s.pid };
   };
-  const stray: ReturnType<typeof spawn>[] = [];
-  afterEach(() => {
-    for (const s of stray.splice(0)) s.kill("SIGKILL");
-  });
 
   it("is written for a session started without --auto, and the slice is not landed for it", () => {
     const { fx, pid } = open();
@@ -5444,13 +5446,13 @@ describe(".slice-run-mode", () => {
     expect(git(fx.wt(40), "status", "--porcelain")).toBe("");
   });
 
-  it("is not written for a session told to land itself, on its command line or in its flags", () => {
+  it("is not written for a session told to land itself, on its command line or in its flags", async () => {
     const a = open(["--self-land"]);
     expect(runDispatcher(a.fx, AUTO).out).not.toContain(
       "started without --auto",
     );
     expect(existsSync(mode(a.fx))).toBe(false);
-    rmSync(a.fx.root, { recursive: true, force: true });
+    await endConsumer(a.fx);
 
     const b = open();
     writeFileSync(join(b.fx.wt(40), ".slice-flags"), "--self-land\n");
@@ -7009,7 +7011,7 @@ describe("a gate scoped by path", () => {
     expect(prompts.join("")).not.toContain("The gates (`false`) ran");
   });
 
-  it("the config refuses an empty when, and a bare string", () => {
+  it("the config refuses an empty when, and a bare string", async () => {
     for (const gateWhen of [[], "ios/**"]) {
       c = makeConsumer({ gate: ["true"], gateWhen });
       const r = runDispatcher(c, ["--plan"]);
@@ -7018,7 +7020,7 @@ describe("a gate scoped by path", () => {
       expect(r.out).toContain(
         'gates[0] (`true`): when must be a non-empty array of path patterns, like ["ios/**"]',
       );
-      rmSync(c.root, { recursive: true, force: true });
+      await endConsumer(c);
     }
   });
 });
@@ -7276,7 +7278,7 @@ describe("a file added under a number the base took meanwhile", () => {
     expect(r.out).not.toContain("editing the same files");
   });
 
-  it("the config refuses a numberedIgnore that is not a list of relative patterns", () => {
+  it("the config refuses a numberedIgnore that is not a list of relative patterns", async () => {
     for (const [value, says] of [
       ['"docs/adr/"', "numberedIgnore must be an array of path patterns"],
       [
@@ -7289,7 +7291,7 @@ describe("a file added under a number the base took meanwhile", () => {
 
       expect(r.code).not.toBe(0);
       expect(r.out).toContain(says);
-      rmSync(c.root, { recursive: true, force: true });
+      await endConsumer(c);
     }
   });
 });
@@ -7669,6 +7671,7 @@ describe("azelf on-base — a command on the slice's base", () => {
       },
     );
     let out = "";
+    ownedBy(fx, p);
     p.stdout.on("data", (b) => {
       out += b;
     });

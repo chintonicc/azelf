@@ -19,6 +19,7 @@ import { WAIT_LIMIT_MS } from "../limits";
 import {
   AZELF,
   type Consumer,
+  endConsumer,
   git,
   makeConsumer,
   runDispatcher,
@@ -145,8 +146,8 @@ describe("what makes an install stale", () => {
  */
 describe("the time limit on the install", () => {
   let c: Consumer | undefined;
-  afterEach(() => {
-    if (c) rmSync(c.root, { recursive: true, force: true });
+  afterEach(async () => {
+    if (c) await endConsumer(c);
     c = undefined;
   });
 

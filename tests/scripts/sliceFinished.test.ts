@@ -1,7 +1,14 @@
-import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { type Consumer, git, makeConsumer, sh, shResult } from "./fixture";
+import {
+  type Consumer,
+  endConsumer,
+  git,
+  makeConsumer,
+  sh,
+  shResult,
+} from "./fixture";
 
 /**
  * slice-finished.sh: a session says its turn is over, with its report, and
@@ -10,8 +17,8 @@ import { type Consumer, git, makeConsumer, sh, shResult } from "./fixture";
  */
 
 let c: Consumer | undefined;
-afterEach(() => {
-  if (c) rmSync(c.root, { recursive: true, force: true });
+afterEach(async () => {
+  if (c) await endConsumer(c);
   c = undefined;
 });
 

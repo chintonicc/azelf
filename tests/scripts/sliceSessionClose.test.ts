@@ -1,13 +1,15 @@
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
-import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { WAIT_LIMIT_MS } from "../limits";
 import {
   AZELF,
   type Consumer,
+  endConsumer,
   git,
   makeConsumer,
+  ownedBy,
   sh,
   shResult,
 } from "./fixture";
@@ -33,9 +35,9 @@ type Session = {
 let fx: Consumer | undefined;
 let sleepArg = "";
 
-afterEach(() => {
+afterEach(async () => {
   if (sleepArg) spawnSync("pkill", ["-f", `sleep ${sleepArg}`]);
-  if (fx) rmSync(fx.root, { recursive: true, force: true });
+  if (fx) await endConsumer(fx);
   fx = undefined;
   sleepArg = "";
 });
@@ -58,6 +60,7 @@ function startSession(c: Consumer, flags = ["--self-land"]): Session {
     cwd: c.main,
     stdio: ["ignore", "pipe", "pipe"],
   });
+  ownedBy(c, child);
   child.stdout?.on("data", (d) => {
     out += d;
   });
@@ -320,7 +323,10 @@ describe("a tab removes only its own marker, and a session does not start over a
     const c = setup();
     const script = join(c.root, "slice-session.sh");
     writeFileSync(script, "while :; do sleep 0.2; done\n");
-    const other = spawn("bash", [script, "41"], { stdio: "ignore" });
+    const other = ownedBy(
+      c,
+      spawn("bash", [script, "41"], { stdio: "ignore" }),
+    );
     try {
       const marker = join(c.wt(40), ".slice-live");
       writeFileSync(marker, `${other.pid}\n`);

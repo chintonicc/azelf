@@ -1,7 +1,13 @@
-import { readFileSync, rmSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { AZELF, type Consumer, makeConsumer, shResult } from "./fixture";
+import {
+  AZELF,
+  type Consumer,
+  endConsumer,
+  makeConsumer,
+  shResult,
+} from "./fixture";
 
 /**
  * slice-session.sh names the tab after the ticket (and the spec it hangs
@@ -12,8 +18,8 @@ import { AZELF, type Consumer, makeConsumer, shResult } from "./fixture";
 
 let fx: Consumer | undefined;
 
-afterEach(() => {
-  if (fx) rmSync(fx.root, { recursive: true, force: true });
+afterEach(async () => {
+  if (fx) await endConsumer(fx);
   fx = undefined;
 });
 

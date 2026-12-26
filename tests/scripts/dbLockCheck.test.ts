@@ -1,7 +1,7 @@
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { type Consumer, makeConsumer, sh } from "./fixture";
+import { type Consumer, endConsumer, makeConsumer, sh } from "./fixture";
 
 /**
  * `db_lock_holder`, driven the way its callers drive it: sourced into bash
@@ -31,7 +31,7 @@ describe("db_lock_holder, across real worktrees", () => {
   beforeEach(() => {
     c = makeConsumer({ lockPaths: [LOCK_PATH], worktrees: [40, 44] });
   });
-  afterEach(() => rmSync(c.root, { recursive: true, force: true }));
+  afterEach(() => endConsumer(c));
 
   it("is free while nobody claims or touches an exclusive path", () => {
     expect(holder(c.wt(40), "ticket/40")).toBe("");
