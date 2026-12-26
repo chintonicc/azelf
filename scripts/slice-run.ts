@@ -1530,7 +1530,7 @@ const lockEnabled = config.exclusiveLockPaths.length > 0;
  */
 const LOCK_WAIT_QUIET = 2;
 const lockWaitSeen = new Map<TicketId, { state: string; rounds: number }>();
-/** Told once per ticket that the lock it waits on is free (without --auto). */
+/** Told once per ticket that the lock it waits on is free, and its session stays. */
 const lockWaitTold = new Set<TicketId>();
 
 /**
@@ -1561,6 +1561,9 @@ function endAgentUnder(pid: number): boolean {
  * start the slice again under the hold. Its rounds of quiet count from the
  * release. The hold is asked of git again before a session is ended, since a
  * land may have taken half an hour after the top of the round.
+ *
+ * Nor one a person answered after it handed its slice over: the answer would go
+ * with it (`answeredAfterHandOver`). It is named once, as without --auto.
  */
 function wakeLockWaiters(tickets: Ticket[], holder: string): void {
   if (!lockEnabled) return;
@@ -1582,8 +1585,8 @@ function wakeLockWaiters(tickets: Ticket[], holder: string): void {
     if (!ids.has(id)) lockWaitTold.delete(id);
   }
   for (const t of waiting) {
+    if (lockWaitTold.has(t.id)) continue;
     if (!autoLand) {
-      if (lockWaitTold.has(t.id)) continue;
       lockWaitTold.add(t.id);
       console.log(
         `  ${ref(
@@ -1603,6 +1606,15 @@ function wakeLockWaiters(tickets: Ticket[], holder: string): void {
     if (rounds < LOCK_WAIT_QUIET || holdOf(repoRoot, wt)) continue;
     const pid = liveSession(t.id);
     if (pid === null) continue;
+    if (answeredAfterHandOver(t.id, pid)) {
+      lockWaitTold.add(t.id);
+      console.log(
+        `  ${ref(
+          t.id,
+        )} waits on the DB lock, which is free now — tell its session to go on: it was answered after it handed its slice over, and a new one would not know the answer`,
+      );
+      continue;
+    }
     lockWaitSeen.delete(t.id);
     let since = "";
     try {

@@ -1626,7 +1626,9 @@ once the lock is free and the worktree has not changed for two rounds:
 The tab closes, and the next round starts the slice again in the same worktree, told
 to continue from its commits. The session of a [held](#fixing-a-slice-by-hand-while-the-dispatcher-runs)
 slice is left alone until the release. Without `--auto` a person reads that tab, so the
-dispatcher only says, once, that the lock it waits on is free.
+dispatcher only says, once, that the lock it waits on is free. It does the same under
+`--auto` for a session that handed its slice over and was answered since: the answer is
+only in that session, so tell it in its tab to go on.
 
 The claim makes the collision safe; a label keeps it from being scheduled at all.
 

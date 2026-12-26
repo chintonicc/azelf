@@ -166,7 +166,9 @@ the plan marks them with the label and says so, and the dispatcher starts the ne
 once the one in flight has landed. That is why two of them in one wave do not start
 together. A ticket that touches `exclusiveLockPaths` without the label still works (it
 is refused at `db-lock.sh claim` and relaunched when the lock frees), so label them
-when you file them.
+when you file them. A session that handed its slice over and was answered since is not
+relaunched for the lock: the log says once that the lock is free, and the session goes
+on when the user tells it to in its tab.
 
 **A session that crashed is relaunched, not landed.** A restart or a killed tab leaves
 a `.slice-live` whose pid is no longer the session; the dispatcher notices, marks the
@@ -177,7 +179,8 @@ the error, at most three times per slice and run, with its commits and uncommitt
 Do not end it or tell it to go on yourself. When the log says a session stopped "on an
 error a new session would run into as well" (signed out, a usage limit), nothing is
 restarted: tell the user, with the error's text. Without `--auto` the quiet line names the
-error, and the session goes on when the user tells it to in its tab.
+error, and the session goes on when the user tells it to in its tab. The same for a
+session that handed its slice over and was answered since: it is never ended for this.
 
 **Bumping azelf mid-wave splits the wave.** The dispatcher keeps the version it
 started with, says `azelf changed under this run`, and every session and land it starts

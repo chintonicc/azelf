@@ -36,6 +36,7 @@ import {
   startDispatcher,
   startScript,
 } from "./fixture";
+import { jsonl, line } from "./transcripts";
 
 /**
  * A fake reviewer's line for keeping its prompt, under a lock because the two
@@ -3422,6 +3423,60 @@ describe("a session waiting on a lock that frees", () => {
     await waitFor("the relaunched session", () =>
       existsSync(join(fx.root, "relaunched")),
     );
+  });
+
+  describe("after it handed its slice over and was released", () => {
+    const TOLD =
+      "#40 waits on the DB lock, which is free now — tell its session to go on: it was answered after it handed its slice over, and a new one would not know the answer";
+
+    /**
+     * #40's waiting session has asked its question, and its transcript has
+     * `said` in it a second after that. Then the lock frees.
+     */
+    const handedOver = async (said: (at: number) => object) => {
+      const fx = waiting("while :; do sleep 1; done");
+      const claude = join(fx.root, "claude");
+      d = startDispatcher(
+        fx,
+        ["--auto", "--no-review", "-y", "--interval", "1", "40"],
+        { env: { CLAUDE_CONFIG_DIR: claude } },
+      );
+      await d.until(WAITING);
+      const wt = fx.wt(40);
+      sh(wt, './scripts/slice-done.sh --hand-over "option A or B?"');
+      const asked = statSync(join(wt, ".slice-interrupted")).mtimeMs;
+      const dir = join(
+        claude,
+        "projects",
+        realpathSync(wt).replace(/[^a-zA-Z0-9]/g, "-"),
+      );
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, "1.jsonl"), jsonl(said(asked + 1000)));
+      sh(fx.main, "./scripts/azelf release 40");
+      sh(fx.wt(44), "./scripts/db-lock.sh release");
+      return fx;
+    };
+
+    it("is left alone when a person answered it, and named once", async () => {
+      await handedOver((at) => line.user(at, "Take option B, and go on"));
+      await d?.until(/#40 waits on the DB lock|ending its session/);
+      const rounds = () => d?.output().match(/\[round \d+\]/g)?.length ?? 0;
+      const seen = rounds();
+      await waitFor("four more rounds", () => rounds() >= seen + 4);
+
+      expect(d?.output()).not.toContain("ending its session");
+      expect(idling()).toBe(true);
+      expect(d?.output().split(TOLD).length).toBe(2);
+    });
+
+    it("is ended and started again when nobody did", async () => {
+      const fx = await handedOver((at) => line.answer(at, "Option A or B?"));
+      await d?.until(ENDING);
+      await waitFor("the relaunched session", () =>
+        existsSync(join(fx.root, "relaunched")),
+      );
+      expect(d?.output()).not.toContain("#40 waits on the DB lock");
+    });
   });
 
   it("does not end a session whose worktree changes every round", async () => {

@@ -9,7 +9,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type Shim, azelfFiles } from "@/scripts/slice-files";
+import { AGENT_FILES, type Shim, azelfFiles } from "@/scripts/slice-files";
 import {
   EXCLUDE_BLOCK,
   GENERATED,
@@ -24,6 +24,7 @@ import {
 } from "@/scripts/slice-init";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { WAIT_LIMIT_MS } from "../limits";
+import { AZELF } from "./fixture";
 
 const BEGIN = "# ─── azelf ──────";
 const END = "# ─── end azelf ──";
@@ -899,6 +900,21 @@ describe("the agent-facing files", () => {
     ).toBe(true);
     expect(readFileSync(dest, "utf8")).toContain("--plan");
   });
+
+  /**
+   * This repo tracks its own copies, which the sessions in it load. A change to
+   * the source alone leaves them with the old text, and nobody sees it.
+   */
+  it.each(AGENT_FILES.map((f) => [f.from.join("/"), f.to.join("/")]))(
+    "%s has the same text as this repo's own copy, %s",
+    (from, to) => {
+      const text = (file: string) => readFileSync(join(AZELF, file), "utf8");
+      expect(
+        text(to) === text(from),
+        `they differ. Make the change in ${from}, then: cp ${from} ${to}`,
+      ).toBe(true);
+    },
+  );
 
   /** Both shipped files must carry the marker, or init can never upgrade them. */
   it("ships files that carry the marker", () => {
