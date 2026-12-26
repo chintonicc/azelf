@@ -3,6 +3,7 @@
 # Mark THIS slice finished, from inside its own worktree.
 #
 #   ./scripts/slice-done.sh
+#   ./scripts/slice-done.sh --leave-conflict
 #   ./scripts/slice-done.sh --hand-over "<what a person has to do>"
 #
 # WHY THIS EXISTS
@@ -42,6 +43,9 @@ set -euo pipefail
 # marked the slice done, and under --auto that lands it.
 handing_over=false
 why=""
+# --leave-conflict marks the slice done although its rebase conflicts (see
+# "Refuse while the rebase conflicts" below).
+leave_conflict=false
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --hand-over)
@@ -50,9 +54,13 @@ while [[ $# -gt 0 ]]; do
       if [[ $# -ge 2 ]]; then shift; fi
       shift
       ;;
+    --leave-conflict)
+      leave_conflict=true
+      shift
+      ;;
     *)
       echo "unknown argument: $1" >&2
-      echo "usage: ${AZELF_INVOKED_AS:-$0} [--hand-over \"<what a person has to do>\"]" >&2
+      echo "usage: ${AZELF_INVOKED_AS:-$0} [--leave-conflict | --hand-over \"<what a person has to do>\"]" >&2
       exit 64
       ;;
   esac
@@ -106,8 +114,8 @@ fi
 # A ready marker from an earlier run of this script goes, or the release
 # would land the slice.
 #
-# Neither refusal below applies. A dirty tree or no commits is what the person
-# picks up.
+# No refusal below applies. A dirty tree, no commits or a conflict is what the
+# person picks up.
 if $handing_over; then
   session_pid="$(head -n 1 "$worktree_root/.slice-live" 2>/dev/null | tr -d '[:space:]' || true)"
   bun "$SLICE_AZELF_DIR/scripts/slice-run.ts" --hold "$ticket" --by "its session" --why "$why"
@@ -146,11 +154,63 @@ fi
 # Said when the two bases differ, because `git log $SLICE_BASE_BRANCH..HEAD`,
 # which the start prompt points at, then shows more than this counted.
 counted=""
+# The newer of the two, which is what the land rebases onto. Local when they
+# are equal or have diverged.
+newest_base="$SLICE_BASE_BRANCH"
 if [[ ${#bases[@]} -eq 2 ]]; then
   behind="$(git rev-list --count "$SLICE_BASE_BRANCH..origin/$SLICE_BASE_BRANCH")"
   if [[ "$behind" != "0" ]]; then
     counted=" — counted against origin/$SLICE_BASE_BRANCH; the local $SLICE_BASE_BRANCH is $behind commit(s) behind it, so git log $SLICE_BASE_BRANCH..HEAD shows more"
+    if git merge-base --is-ancestor "$SLICE_BASE_BRANCH" "origin/$SLICE_BASE_BRANCH"; then
+      newest_base="origin/$SLICE_BASE_BRANCH"
+    fi
   fi
+fi
+
+# ─── Refuse while the rebase conflicts ─────────────────────────────────────
+#
+# The dispatcher says so in .slice-landed.md when another slice lands, but that
+# note often arrives while the gates run, after the session has looked. On
+# consumer-b three slices were marked done over a conflict that way, and it went
+# to the resolver instead of the session that knows the change.
+#
+# Git is asked, and the note is not read: after a rebase the note still lists
+# the conflict that is gone. This is the question `conflictBetween` in
+# slice-run.ts asks: exit 0 is clean, 1 is a conflict, with the merged tree on
+# line 1 and the files after it. Git also exits 1 for a ref it cannot merge, so
+# a conflict is only one that starts with a tree. Any other answer (a git before
+# 2.38, no common history) refuses nothing, because the land checks again.
+#
+# stderr is kept out of the answer, or a warning on it would push the tree off
+# line 1 and a conflict would read as no answer.
+ask_merge() {
+  git -c core.quotePath=false merge-tree --write-tree --name-only --no-messages "$newest_base" HEAD
+}
+merge_status=0
+merge_out="$(ask_merge 2>/dev/null)" || merge_status=$?
+merge_first="${merge_out%%$'\n'*}"
+if [[ "$merge_status" == "1" && "$merge_first" =~ ^[0-9a-f]{40,64}$ ]]; then
+  conflicts="$(printf '%s\n' "$merge_out" | sed -e 1d -e '/^$/d' -e 's/^/         /')"
+  if $leave_conflict; then
+    echo "  the rebase onto $newest_base conflicts, and is left to the land:"
+    printf '%s\n' "$conflicts"
+  else
+    {
+      echo "error: a rebase of $branch onto $newest_base conflicts in:"
+      printf '%s\n' "$conflicts"
+      echo "       you know this change best, so resolve it here:"
+      echo "         git rebase $newest_base     # resolve, git add, git rebase --continue"
+      echo "         ./scripts/slice-gates.sh"
+      echo "         ./scripts/slice-done.sh"
+      echo "       cannot resolve it? ./scripts/slice-done.sh --leave-conflict marks the slice"
+      echo "       done anyway and leaves the conflict to the resolver at the land."
+    } >&2
+    exit 1
+  fi
+elif [[ "$merge_status" != "0" ]]; then
+  # Asked once more for git's own words, which the first call dropped.
+  merge_error="$(ask_merge 2>&1 >/dev/null || true)"
+  echo "  note: git could not say whether the rebase onto $newest_base conflicts (${merge_error%%$'\n'*}) — the land checks it"
 fi
 
 # ─── Handing the worktree back ─────────────────────────────────────────────

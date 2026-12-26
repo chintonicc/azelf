@@ -285,6 +285,145 @@ describe("slice-done.sh --hand-over", () => {
 });
 
 /**
+ * A slice whose rebase conflicts is its own session's to resolve. The
+ * dispatcher's note about it often arrives after the session has looked, so
+ * the script asks git, and never the note.
+ */
+describe("slice-done.sh and a rebase that conflicts", () => {
+  let c: Consumer;
+  const commitIn = (cwd: string, file: string, text: string, msg: string) => {
+    writeFileSync(join(cwd, file), text);
+    git(cwd, "add", file);
+    git(cwd, "commit", "-qm", msg);
+  };
+  const marker = () => join(c.wt(40), ".slice-ready-to-land");
+  /** The slice and the base each add `total.txt`, with another number in it. */
+  const conflicting = (opts: { remote?: boolean } = {}) => {
+    c = makeConsumer({ worktrees: [40], ...opts });
+    commitIn(c.wt(40), "total.txt", "2\n", "feat: ours");
+    commitIn(c.wt(40), "clean.txt", "clean\n", "feat: also ours");
+    commitIn(c.main, "total.txt", "3\n", "feat: theirs");
+  };
+  afterEach(() => rmSync(c.root, { recursive: true, force: true }));
+
+  it("is refused, with the files, the way out and the flag, and marks nothing", () => {
+    conflicting();
+    writeFileSync(join(c.wt(40), ".slice-live"), "4242\n");
+
+    const r = shResult(c.wt(40), "./scripts/slice-done.sh");
+
+    expect(r.code).toBe(1);
+    expect(r.out).toContain(
+      "error: a rebase of ticket/40 onto main conflicts in:\n         total.txt\n",
+    );
+    expect(r.out).not.toContain("clean.txt");
+    expect(r.out).toContain("git rebase main ");
+    expect(r.out).toContain("./scripts/slice-gates.sh");
+    expect(r.out).toContain("./scripts/slice-done.sh --leave-conflict");
+    expect(existsSync(marker())).toBe(false);
+    expect(readFileSync(join(c.wt(40), ".slice-live"), "utf8")).toBe("4242\n");
+  });
+
+  it("is marked done with --leave-conflict", () => {
+    conflicting();
+
+    const done = sh(c.wt(40), "./scripts/slice-done.sh --leave-conflict");
+
+    expect(done).toContain(
+      "the rebase onto main conflicts, and is left to the land:\n         total.txt\n",
+    );
+    expect(done).toContain("✓ #40 marked done (2 commit(s) to land)");
+    expect(existsSync(marker())).toBe(true);
+  });
+
+  it("goes through after the rebase, although the old note is still there", () => {
+    conflicting();
+    const wt = c.wt(40);
+    const note =
+      "# Landed under this slice\n\n### Rebasing now conflicts\n\n- total.txt\n";
+    writeFileSync(join(wt, ".slice-landed.md"), note);
+    expect(shResult(wt, "./scripts/slice-done.sh").code).toBe(1);
+
+    expect(() => git(wt, "rebase", "main")).toThrow();
+    writeFileSync(join(wt, "total.txt"), "4\n");
+    git(wt, "add", "total.txt");
+    git(wt, "-c", "core.editor=true", "rebase", "--continue");
+    const done = sh(wt, "./scripts/slice-done.sh");
+
+    expect(done).toContain("✓ #40 marked done (2 commit(s) to land)");
+    expect(done).not.toContain("conflicts");
+    expect(existsSync(marker())).toBe(true);
+    expect(readFileSync(join(wt, ".slice-landed.md"), "utf8")).toBe(note);
+  });
+
+  it("can still be handed over", () => {
+    conflicting();
+
+    const r = shResult(
+      c.wt(40),
+      './scripts/slice-done.sh --hand-over "sign in"',
+    );
+
+    expect(r.code, r.out).toBe(0);
+    expect(r.out).toContain("✓ held #40 for its session");
+    expect(existsSync(join(c.wt(40), ".slice-interrupted"))).toBe(true);
+    expect(existsSync(marker())).toBe(false);
+  });
+
+  it("is checked against origin's base when the local one is behind it", () => {
+    conflicting({ remote: true });
+    git(c.main, "push", "-q", "origin", "main");
+    git(c.main, "reset", "-q", "--hard", "HEAD~1");
+
+    const r = shResult(c.wt(40), "./scripts/slice-done.sh");
+
+    expect(r.code).toBe(1);
+    expect(r.out).toContain("onto origin/main conflicts in:");
+    expect(r.out).toContain("git rebase origin/main ");
+    expect(existsSync(marker())).toBe(false);
+  });
+
+  it("is checked against the local base when that is ahead of origin's", () => {
+    conflicting({ remote: true });
+
+    const r = shResult(c.wt(40), "./scripts/slice-done.sh");
+
+    expect(r.code).toBe(1);
+    expect(r.out).toContain("onto main conflicts in:");
+  });
+
+  // 129 is a git before 2.38; 1 without a tree is a ref git cannot merge.
+  it.each([
+    [129, "error: unknown option"],
+    [1, "merge-tree: main - not something we can merge"],
+  ])(
+    "blocks nothing when git merge-tree fails with %i, and says so",
+    (status, message) => {
+      conflicting();
+      const bin = join(c.root, "bin");
+      mkdirSync(bin);
+      const real = sh(c.root, "command -v git").trim();
+      writeFileSync(
+        join(bin, "git"),
+        `#!/usr/bin/env bash\nfor a in "$@"; do\n  if [[ "$a" == merge-tree ]]; then echo "${message}" >&2; exit ${status}; fi\ndone\nexec "${real}" "$@"\n`,
+        { mode: 0o755 },
+      );
+
+      const r = shResult(
+        c.wt(40),
+        `PATH="${bin}:$PATH" ./scripts/slice-done.sh`,
+      );
+
+      expect(r.code, r.out).toBe(0);
+      expect(r.out).toContain(
+        `note: git could not say whether the rebase onto main conflicts (${message}) — the land checks it\n`,
+      );
+      expect(existsSync(marker())).toBe(true);
+    },
+  );
+});
+
+/**
  * The DB lock across a land: a slice that claimed it (through
  * session-commit.sh) holds it until this moment, and this is where it is
  * released — from the main checkout, never fatally.

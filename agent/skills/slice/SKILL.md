@@ -164,6 +164,16 @@ and say in your report what you were told.
 `slice-done.sh` refuses on a dirty tree and refuses a branch with no new commits.
 Both refusals are correct — fix the cause, do not work around them.
 
+It also refuses while a rebase onto the base branch conflicts, and lists the files.
+It asks git at that moment, so this can happen when `.slice-landed.md` said nothing,
+and an old conflict in that note does not matter once you have rebased. Do what it
+says: rebase onto the branch it names, resolve, commit, run the gates, and run it
+again. Only if you cannot resolve the conflict, leave it to the resolver at the land:
+
+```sh
+./scripts/slice-done.sh --leave-conflict
+```
+
 A closed ticket means it landed. Landing may rebase your commits, so your SHAs are
 usually **not** ancestors of the base branch afterwards — never test for a land by
 SHA. Match by subject, or read the ticket: its close comment names the commit it

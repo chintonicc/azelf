@@ -543,6 +543,7 @@ Generated into `scripts/`, these are what a session inside a worktree uses:
 ./scripts/session-commit.sh --amend -y path/to/docs.md      # into the last commit, message kept (slice worktree, not yet handed in or pushed)
 ./scripts/session-commit.sh --amend -y -m "message"        # only the last commit's message
 ./scripts/slice-done.sh                                    # mark ready to land — the act that lands and pushes (you, or the session under --auto)
+./scripts/slice-done.sh --leave-conflict                   # the same, although the rebase conflicts: the resolver gets it
 ./scripts/slice-finished.sh -m "<report>"                  # the session's turn is over (no --auto): the dispatcher shows the report; lands nothing
 ./scripts/slice-finished.sh --stuck -m "<what is in the way>"  # the same, for red gates or a held lock
 ./scripts/slice-done.sh --hand-over "<what to do>"         # not done: hold it for a person, with the reason
@@ -1490,7 +1491,11 @@ onto the base now: a section `Rebasing now conflicts` naming the files, and the
 log line adds `(rebase conflicts in …)`, or one line that it goes through cleanly.
 The session is told to rebase at once on a conflict, since it knows its own change
 better than the resolver at the land does. Only committed work is checked, and a
-git older than 2.38 adds neither. And when that open slice comes to land, with review on, its spec review
+git older than 2.38 adds neither. The note can arrive after the session has looked, so
+`slice-done.sh` asks git the same question, against the newer of the local base and
+`origin/<base>`: on a conflict it marks nothing, lists the files and says to rebase.
+`slice-done.sh --leave-conflict` marks the slice done anyway, for a session that
+cannot resolve it. A git that cannot answer refuses nothing. And when that open slice comes to land, with review on, its spec review
 is shown the landed slice's commit subjects and its diff in the shared files, under
 `LANDED WHILE THIS SLICE WAS OPEN`, with one more kind of finding: something the
 landed work set up for this slice to join, extend or respect, that its diff does

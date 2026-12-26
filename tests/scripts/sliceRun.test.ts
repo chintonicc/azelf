@@ -3092,7 +3092,7 @@ done`;
     });
     for (const f of files) commitIn(fx.wt(40), f, "branch\n", `feat: ${f}`);
     for (const f of files) commitIn(fx.main, f, "main\n", `main: ${f}`);
-    sh(fx.wt(40), "./scripts/slice-done.sh");
+    sh(fx.wt(40), "./scripts/slice-done.sh --leave-conflict");
     return fx;
   };
 
