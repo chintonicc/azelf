@@ -7415,7 +7415,7 @@ describe("azelf run --parent", () => {
     expect(d.output().match(/#44 is ready under #206/g)).toHaveLength(1);
   });
 
-  it("lets a child that lost its label before it started leave, and resumes by the parent alone", async () => {
+  it("pauses a child that lost its label before it started, and resumes by the parent alone", async () => {
     c = makeConsumer({ worktrees: [40], remote: true, agent: ["true"] });
     c.setTicket("206", { title: "the wave" });
     c.setTicket("40", { body: PARENT });
@@ -7425,16 +7425,169 @@ describe("azelf run --parent", () => {
 
     d = startDispatcher(c, ["-y", "--interval", "1", "--parent", "206"]);
     await d.until("[round 1]");
-    expect(existsSync(claimOf(c, "42"))).toBe(true);
     c.setTicket("42", { ready: false });
-    await d.until(
-      "#42 left the run — it is no longer labelled ready, and nothing had started on it",
-    );
-    expect(existsSync(claimOf(c, "42"))).toBe(false);
+    await d.until("#42 is paused — no longer labelled ready");
+    await d.until("1 running · 0 blocked · 1 paused · 1 open");
 
     expect(await d.stop()).toBe(143);
     expect(d.output()).toContain(
       "To pick the run up again:\n\n    ./scripts/azelf run -y --interval 1 --parent 206\n",
     );
+    expect(d.output()).toContain(
+      "with the label or without it:\n\n    ./scripts/azelf run -y --interval 1 40 42\n",
+    );
+  });
+});
+
+/**
+ * Taking the ready label off is how a person keeps a ticket back while a run
+ * is going. On consumer-b five such tickets failed to prep in every round,
+ * each in a slot another ticket could have had.
+ */
+describe("a ticket that loses its ready label during the run", () => {
+  const args = (...more: string[]) => ["-y", "--interval", "1", ...more];
+  const PAUSED =
+    "#41 is paused — no longer labelled ready, so it is not started until the label is back";
+  const times = (text: string) => (d?.output() ?? "").split(text).length - 1;
+
+  /** #40 is running; #41 and #42 are ready. */
+  const wave = () => {
+    const fx = makeConsumer({
+      worktrees: [40],
+      remote: true,
+      agent: ["true"],
+      launch: true,
+      startingGraceMs: 500,
+    });
+    commitIn(fx.wt(40), "a.txt", "a\n", "feat: a");
+    sessions.push(fakeSession(fx, 40));
+    for (const id of ["40", "41", "42"]) fx.setTicket(id, {});
+    return fx;
+  };
+
+  it("takes no slot: the next ticket starts in the same round, and it is said once", async () => {
+    c = wave();
+    d = startDispatcher(c, args("--max", "1", "40", "41", "42"));
+    await d.until("[round 1] 1 running · 2 queued · 0 blocked · 3 open");
+    c.setTicket("41", { ready: false });
+    await d.until(PAUSED);
+    await d.until("1 running · 1 queued · 0 blocked · 1 paused · 2 open");
+
+    sh(c.wt(40), "./scripts/slice-done.sh");
+    await d.until("landing #40");
+    await d.until("prepping #42");
+    const landed = /\[round (\d+)\] 1 marked done/.exec(d.output())?.[1];
+    expect(d.output()).toContain(`[round ${landed}] starting #42\n`);
+
+    expect(d.output()).not.toContain("prepping #41");
+    expect(d.output()).not.toContain("failed to prep");
+    expect(d.output()).not.toContain("triage");
+    expect(times(PAUSED)).toBe(1);
+    expect(existsSync(c.wt(41))).toBe(false);
+  });
+
+  it("starts once the label is back, and says that once", async () => {
+    c = wave();
+    d = startDispatcher(c, args("--max", "1", "40", "41"));
+    await d.until("[round 1] 1 running · 1 queued");
+    c.setTicket("41", { ready: false });
+    await d.until(PAUSED);
+    c.setTicket("41", { ready: true });
+    await d.until("#41 is in the run again — labelled ready");
+
+    sh(c.wt(40), "./scripts/slice-done.sh");
+    await d.until("prepping #41");
+    expect(times("#41 is in the run again")).toBe(1);
+    expect(times(PAUSED)).toBe(1);
+  });
+
+  it("ends a run with only paused tickets left, names them and what they block, and prints the command that starts them", async () => {
+    c = wave();
+    c.setTicket("42", { blockedBy: ["41"] });
+    d = startDispatcher(c, args("--max", "1", "40", "41", "42"));
+    await d.until("[round 1] 1 running · 1 queued · 1 blocked · 3 open");
+    c.setTicket("41", { ready: false });
+    await d.until("1 running · 1 blocked · 1 paused · 2 open");
+    sh(c.wt(40), "./scripts/slice-done.sh");
+
+    expect(await d.exited).toBe(1);
+    const out = d.output();
+    expect(out).toContain("landing #40");
+    expect(out).toContain(
+      "nothing can advance — every ticket left is paused, or waits on one that is.",
+    );
+    expect(out).toContain(
+      "  #41  no longer labelled ready, not started — blocks #42\n\n  To start it with the rest of this run, with the label or without it:\n\n    ./scripts/azelf run -y --interval 1 --max 1 41 42\n",
+    );
+    expect(out).not.toContain("prepping");
+    expect(out).not.toContain("plan complete");
+
+    // The command does what it says: named, #41 runs without its label.
+    const r = runDispatcher(c, ["-y", "--once", "41", "42"]);
+    expect(r.out).toContain("prepping #41");
+    expect(r.out).toContain("✓ prepped");
+    expect(r.out).not.toContain("is paused");
+  });
+
+  it("is left out of the resume command of a run that was stopped", async () => {
+    c = wave();
+    d = startDispatcher(c, args("--max", "1", "40", "41"));
+    await d.until("[round 1]");
+    c.setTicket("41", { ready: false });
+    await d.until(PAUSED);
+
+    expect(await d.stop()).toBe(143);
+    expect(d.output()).toContain(
+      "To pick the run up again:\n\n    ./scripts/azelf run -y --interval 1 --max 1 40\n",
+    );
+    expect(d.output()).toContain("── paused (1)");
+  });
+
+  it("sees a label that came off while a land was going on", async () => {
+    c = makeConsumer({
+      worktrees: [40],
+      remote: true,
+      agent: ["true"],
+      gate: ["bash", "-c", "until [ -e ../gate-go ]; do sleep 0.1; done"],
+    });
+    commitIn(c.wt(40), "a.txt", "a\n", "feat: a");
+    for (const id of ["40", "41"]) c.setTicket(id, {});
+    sh(c.wt(40), "./scripts/slice-done.sh");
+    c.setTicket("41", { blockedBy: ["40"] });
+    d = startDispatcher(c, args("40", "41"));
+    await d.until("1 marked done — landing one");
+    c.setTicket("41", { ready: false });
+    writeFileSync(join(c.root, "gate-go"), "");
+
+    expect(await d.exited).toBe(1);
+    expect(d.output()).toContain(PAUSED);
+    expect(d.output()).not.toContain("prepping #41");
+  });
+
+  it("relaunches a slice that has a worktree, label or not", async () => {
+    c = makeConsumer({ worktrees: [40], remote: true, agent: ["true"] });
+    c.setTicket("40", {});
+    const session = fakeSession(c, 40);
+    sessions.push(session);
+    d = startDispatcher(c, args("40"));
+    await d.until("[round 1] 1 running");
+    c.setTicket("40", { ready: false });
+    await session.stop();
+
+    await d.until("run because its worktree is already there");
+    await d.until("✓ prepped");
+    expect(d.output()).not.toContain("paused");
+    expect(d.output()).not.toContain("failed to prep");
+  });
+
+  it("does not pause a ticket that was named without the label from the start", async () => {
+    c = wave();
+    c.setTicket("41", { ready: false });
+    d = startDispatcher(c, args("--max", "1", "40", "41"));
+    await d.until("[round 1] 1 running · 1 queued");
+    sh(c.wt(40), "./scripts/slice-done.sh");
+    await d.until("prepping #41");
+    await d.until("not labelled ready, run because it was named");
+    expect(d.output()).not.toContain("paused");
   });
 });

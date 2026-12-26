@@ -444,6 +444,8 @@ type Ticket = {
   exclusive: boolean;
   /** Carries `humanLabel`: a person's ticket, never dispatched. */
   human: boolean;
+  /** Carries `readyLabel`, as last read. Off during the run is `paused`. */
+  ready: boolean;
   /** The subset of `foreignBlockers` that carry `humanLabel`. */
   foreignHuman: TicketId[];
 };
@@ -533,12 +535,8 @@ function loadTickets(
   const missingEdges: MissingEdge[] = [];
   const unlabelled: TicketId[] = [];
   for (const id of runnable) {
-    const { ticket, missing, labels } = planTicket(id, inSet, body, get);
-    if (
-      explicit.length &&
-      !ticket.human &&
-      !labels.includes(config.readyLabel)
-    ) {
+    const { ticket, missing } = planTicket(id, inSet, body, get);
+    if (explicit.length && !ticket.human && !ticket.ready) {
       unlabelled.push(id);
     }
     if (missing) missingEdges.push(missing);
@@ -612,7 +610,7 @@ function planTicket(
   inSet: Set<TicketId>,
   body: (id: TicketId) => string,
   get: (id: TicketId) => TicketInfo,
-): { ticket: Ticket; missing: MissingEdge | null; labels: string[] } {
+): { ticket: Ticket; missing: MissingEdge | null } {
   const lockLabel = config.exclusiveLockLabel;
   const meta = get(id);
   const human = isHumanTicket(meta);
@@ -663,6 +661,7 @@ function planTicket(
     wave: 0,
     exclusive: lockLabel !== undefined && meta.labels.includes(lockLabel),
     human,
+    ready: meta.labels.includes(config.readyLabel),
     // Read only to say what the wait is for. One that cannot be read holds
     // all the same: it is still an open blocker.
     foreignHuman: foreignBlockers.filter((b) => {
@@ -673,7 +672,7 @@ function planTicket(
       }
     }),
   };
-  return { ticket, missing, labels: meta.labels };
+  return { ticket, missing };
 }
 
 /** "#47 #48 #49, 1 open" or "#47 #48 #49, all closed". */
@@ -1963,9 +1962,10 @@ function dbLockStatusLine(): string {
 }
 
 /**
- * Every ticket's state, read again at the top of a round. Each read on its
- * own: one that fails leaves that ticket as it was, and is returned rather
- * than thrown. The adapter throws on any failed `gh` call, and is right to at
+ * Every ticket's state and ready label, read again at the top of a round, in
+ * the one call per ticket the state takes anyway. Each read on its own: one
+ * that fails leaves that ticket as it was, and is returned rather than thrown.
+ * The adapter throws on any failed `gh` call, and is right to at
  * plan time, where nothing has started yet. Here it ended runs: one `EOF` from
  * GitHub, seconds before it answered normally again, and the live sessions
  * were left with nothing to land them. A state read a round late is safe: a
@@ -1992,7 +1992,7 @@ function refreshOpenState(tickets: Ticket[]): {
     if (landedFiles.has(t.id)) continue;
     read += 1;
     try {
-      t.open = tracker.get(t.id).state === "open";
+      readAgain(t);
     } catch (e) {
       failed.push({ id: t.id, error: errorLine(e) });
     }
@@ -2016,7 +2016,60 @@ function refreshOpenState(tickets: Ticket[]): {
   return { failed, allFailed: read > 0 && failed.length === read };
 }
 
-// ─── --parent: the children that join, and the ones that leave ────────────
+/** What can change about a ticket while the run is going. Throws as `get` does. */
+function readAgain(t: Ticket): void {
+  const meta = tracker.get(t.id);
+  t.open = meta.state === "open";
+  t.ready = meta.labels.includes(config.readyLabel);
+}
+
+// ─── paused: a ticket whose ready label was taken off ─────────────────────
+
+/**
+ * Tickets that were planned with the ready label, have no worktree, and do not
+ * carry the label now. Taking it off is how a person keeps a ticket back while
+ * a run is going. The run used to find out from `slice-session.sh` refusing
+ * the prep: on consumer-b that was the same error every round for five tickets,
+ * each try in a slot the next ticket could have had.
+ *
+ * Not one named without the label (`unlabelled`), which runs because it was
+ * named, nor a person's ticket, which waits on its person. One with a worktree
+ * has started, and its work goes on whatever the label says.
+ */
+const paused = new Set<TicketId>();
+
+/** Bring `paused` up to date, and say each change once. */
+function notePaused(tickets: Ticket[]): void {
+  for (const t of tickets) {
+    const now =
+      t.open &&
+      !t.ready &&
+      !t.human &&
+      !unlabelled.includes(t.id) &&
+      !parked.has(t.id) &&
+      !hasWorktree(t.id);
+    if (now === paused.has(t.id)) continue;
+    if (now) {
+      paused.add(t.id);
+      console.log(
+        `\n[round ${round}] ${ref(t.id)} is paused — no longer labelled ${
+          config.readyLabel
+        }, so it is not started until the label is back`,
+      );
+      continue;
+    }
+    paused.delete(t.id);
+    // Closed while it was paused: it is not coming back.
+    if (!t.open) continue;
+    console.log(
+      `\n[round ${round}] ${ref(t.id)} is in the run again — ${
+        t.ready ? `labelled ${config.readyLabel}` : "it has a worktree now"
+      }`,
+    );
+  }
+}
+
+// ─── --parent: the children that join ─────────────────────────────────────
 
 /** Ready tickets read and found not to be under the parent: not read again. */
 const notUnder = new Set<TicketId>();
@@ -2027,7 +2080,7 @@ const leftOut = new Set<TicketId>();
  * Under `--parent`, at the top of each round after the first: the run's set is
  * read again. A ready ticket under the parent that the run does not have joins
  * it, the way the plan took its tickets — claimed, given its wave, one line. One
- * the run has that lost the ready label before anything started on it leaves.
+ * the run has that lost the ready label is paused, as in any run (`paused`).
  *
  * A bare run does not do this, on purpose: it would pull in every ticket
  * labelled after it started, which nobody planned for it. Here the parent is
@@ -2047,7 +2100,6 @@ function joinChildren(parent: TicketId): void {
   } catch {
     return;
   }
-  leaveUnlabelled(new Set(ready));
 
   const known = new Set(tickets.map((t) => t.id));
   const fresh = ready.filter(
@@ -2095,7 +2147,8 @@ function joinChildren(parent: TicketId): void {
       continue;
     }
     const { ticket, missing } = built;
-    if (!ticket.open) continue;
+    // The list can lag a label that was just taken off again.
+    if (!ticket.open || !ticket.ready) continue;
     if (kids.length) {
       leave(
         id,
@@ -2172,50 +2225,6 @@ function joinChildren(parent: TicketId): void {
       `  concurrency cap: ${cap} → ${maxParallel}, the widest wave now`,
     );
   }
-}
-
-/**
- * A ticket of a `--parent` run that lost the ready label before anything
- * started on it leaves the run, and its claim is given back. One that has
- * started stays: its worktree is work. `listReady` can lag a label, so the
- * ticket itself is read before it goes. Tickets it blocked wait on it as one
- * outside the set, as they would on any other.
- */
-function leaveUnlabelled(ready: Set<TicketId>): void {
-  let left = false;
-  for (const t of [...tickets]) {
-    if (!t.open || ready.has(t.id) || hasWorktree(t.id)) continue;
-    let labels: string[];
-    try {
-      const meta = tracker.get(t.id);
-      if (meta.state !== "open") continue;
-      labels = meta.labels;
-    } catch {
-      continue;
-    }
-    if (labels.includes(config.readyLabel)) continue;
-    tickets.splice(tickets.indexOf(t), 1);
-    for (const o of tickets) {
-      if (!o.blockedBy.includes(t.id)) continue;
-      o.blockedBy = o.blockedBy.filter((b) => b !== t.id);
-      o.foreignBlockers = [...o.foreignBlockers, t.id];
-      if (t.human) o.foreignHuman = [...o.foreignHuman, t.id];
-    }
-    const i = claimed.indexOf(t.id);
-    if (i >= 0) {
-      claimed.splice(i, 1);
-      release(runLock(t.id), process.pid);
-    }
-    console.log(
-      `\n[round ${round}] ${ref(
-        t.id,
-      )} left the run — it is no longer labelled ${
-        config.readyLabel
-      }, and nothing had started on it`,
-    );
-    left = true;
-  }
-  if (left) assignWaves(tickets);
 }
 
 // How long every read may fail before the run gives up: long enough to ride
@@ -2328,7 +2337,7 @@ function unparkClosed(tickets: Ticket[]): void {
  * (`inProgress`): a session opened there would work on top of someone's
  * half-finished fix.
  *
- * And not a person's ticket (`humanLabel`), named or not.
+ * And not a person's ticket (`humanLabel`), named or not, nor a `paused` one.
  *
  * Last, `exclusiveLockLabel` tickets are a group of size one: while one is in
  * flight (see `exclusiveInFlight`) only that one may be relaunched, and with
@@ -2346,6 +2355,7 @@ function runnable(tickets: Ticket[], lockHeld: boolean): Ticket[] {
       !occupied(t.id) &&
       !isReadyToLand(t.id) &&
       !parked.has(t.id) &&
+      !paused.has(t.id) &&
       !handsOff(t.id) &&
       !hasLandRecord(t.id) &&
       !(lockHeld && isWaitingOnLock(t.id)) &&
@@ -2367,15 +2377,25 @@ function runnable(tickets: Ticket[], lockHeld: boolean): Ticket[] {
  * an outside blocker that does, and one whose open blocker in the set waits
  * on a person, however far down the chain.
  */
-function waitingOnHuman(tickets: Ticket[]): Set<TicketId> {
+const waitingOnHuman = (tickets: Ticket[]): Set<TicketId> =>
+  waitingOn(tickets, (t) => t.human || t.foreignHuman.length > 0);
+
+/** The paused tickets, and the open ones that wait on one the same way. */
+const waitingOnPaused = (tickets: Ticket[]): Set<TicketId> =>
+  waitingOn(tickets, (t) => paused.has(t.id));
+
+/** Open tickets for which `self` holds, or that are blocked by one, however deep. */
+function waitingOn(
+  tickets: Ticket[],
+  self: (t: Ticket) => boolean,
+): Set<TicketId> {
   const byId = new Map(tickets.map((t) => [t.id, t]));
   const memo = new Map<TicketId, boolean>();
   const waits = (t: Ticket): boolean => {
     const hit = memo.get(t.id);
     if (hit !== undefined) return hit;
     const w =
-      t.human ||
-      t.foreignHuman.length > 0 ||
+      self(t) ||
       t.blockedBy.some((b) => {
         const o = byId.get(b);
         return o?.open === true && waits(o);
@@ -8427,6 +8447,7 @@ try {
       unparkClosed(tickets);
       if (parentId !== undefined) joinChildren(parentId);
     }
+    notePaused(tickets);
 
     const remaining = tickets.filter((t) => t.open);
     if (remaining.length === 0) {
@@ -8459,6 +8480,7 @@ try {
     lookAtLandedCi();
     if (stopForBase()) break;
     const finished = tickets.filter((t) => awaitingLand(t, isParked));
+    let landTried = false;
     if (finished.length) {
       const next = landOrder(finished)[0] as Ticket;
       // The line after the reservation: a wait is said once, and this would
@@ -8468,6 +8490,7 @@ try {
           `\n[round ${round}] ${finished.length} marked done — landing one`,
         );
         retriedFor.delete(next.id);
+        landTried = true;
         try {
           tryLand(next);
         } finally {
@@ -8529,12 +8552,32 @@ try {
 
     const up = tickets.filter((t) => t.open && occupied(t.id));
     const free = maxParallel - up.length;
-    const ready = runnable(tickets, holder !== "");
+    let ready = runnable(tickets, holder !== "");
+    // A land takes as long as its gates and its review do, so the labels read
+    // at the top of this round are old by now. Read again for what is about to
+    // start, and only then.
+    if (landTried && free > 0) {
+      const next = ready.slice(0, free).filter((t) => !hasWorktree(t.id));
+      for (const t of next) {
+        try {
+          readAgain(t);
+        } catch {
+          // Its last state stands, as in refreshOpenState.
+        }
+      }
+      if (next.length) {
+        notePaused(tickets);
+        ready = runnable(tickets, holder !== "");
+      }
+    }
 
     // Once when it changes: a label wait lasts as long as a whole slice does.
     const flying = exclusiveInFlight(tickets);
     const labelWaiting = flying
-      ? tickets.filter((t) => t.open && t.exclusive && t.id !== flying.id)
+      ? tickets.filter(
+          (t) =>
+            t.open && t.exclusive && t.id !== flying.id && !paused.has(t.id),
+        )
       : [];
     const labelLine = labelWaiting.length
       ? `[${config.exclusiveLockLabel}] one at a time: ${ref(
@@ -8649,8 +8692,10 @@ try {
     // reads word for word as it always did, so a watcher that matches it keeps
     // working. A ticket waiting on a person is counted there and not as
     // blocked, even when its blocker is open: what it waits for is the person.
-    const openNow = tickets.filter((t) => t.open);
-    const stillOpen = new Set(openNow.map((t) => t.id));
+    // A paused ticket is counted as that and nothing else, `open` included.
+    const openNow = tickets.filter((t) => t.open && !paused.has(t.id));
+    const pausedNow = tickets.filter((t) => t.open && paused.has(t.id));
+    const stillOpen = new Set([...openNow, ...pausedNow].map((t) => t.id));
     const waiting = waitingOnHuman(tickets);
     const onHuman = openNow.filter(
       (t) =>
@@ -8718,7 +8763,9 @@ try {
       toLand.length ? `${toLand.length} to land · ` : ""
     }${queued > 0 ? `${queued} queued · ` : ""}${blocked.length} blocked · ${
       onHuman.length ? `${onHuman.length} waiting on a human · ` : ""
-    }${openNow.length} open${parked.size ? ` · ${parked.size} parked` : ""}${
+    }${pausedNow.length ? `${pausedNow.length} paused · ` : ""}${
+      openNow.length
+    } open${parked.size ? ` · ${parked.size} parked` : ""}${
       held ? ` · ${held} held` : ""
     } — ${advance}`;
     if (
@@ -8763,16 +8810,17 @@ try {
     /**
      * The same stop, when what holds the rest is a person: nothing running or
      * startable, and every ticket left either waits on a `humanLabel` ticket
-     * or is parked with nothing due. It does not wait for the person, who may
-     * be days: it names the tickets to close and the command that picks the
-     * run up after.
+     * or a paused one, or is parked with nothing due. It does not wait for the
+     * person, who may be days: it names the tickets to close and the command
+     * that picks the run up after.
      */
+    const waitsOnPaused = waitingOnPaused(tickets);
     if (
       up.length === 0 &&
       ready.length === 0 &&
       onHuman.length > 0 &&
       remaining.every((t) => {
-        if (waiting.has(t.id)) return true;
+        if (waiting.has(t.id) || waitsOnPaused.has(t.id)) return true;
         const p = parked.get(t.id);
         return p !== undefined && !handsOff(t.id) && retryDue(t.id, p) === null;
       })
@@ -8810,6 +8858,33 @@ try {
         `  Close ${
           gates.size === 1 ? "it" : "them"
         } when done, then pick the run up again:\n\n    ${resumeCommand()}`,
+      );
+      process.exitCode = 1;
+      break;
+    }
+
+    /**
+     * The same stop, when what holds the rest is a label someone took off. It
+     * may never come back, so the run does not wait for it; the list after the
+     * loop names the paused tickets and the command that starts them.
+     */
+    if (
+      up.length === 0 &&
+      ready.length === 0 &&
+      toLand.length === 0 &&
+      pausedNow.length > 0 &&
+      remaining.every((t) => {
+        if (waitsOnPaused.has(t.id) && !handsOff(t.id)) return true;
+        const p = parked.get(t.id);
+        return p !== undefined && !handsOff(t.id) && retryDue(t.id, p) === null;
+      })
+    ) {
+      console.log(
+        `\n  nothing can advance — every ticket left is paused${
+          remaining.some((t) => waitsOnPaused.has(t.id) && !paused.has(t.id))
+            ? ", or waits on one that is"
+            : ""
+        }${remaining.some((t) => parked.has(t.id)) ? ", or is parked" : ""}.`,
       );
       process.exitCode = 1;
       break;
@@ -8911,7 +8986,9 @@ if (landedOnRetry.size > 0) {
  * parking is what stopped it. Ids rather than none: a run of every ready
  * ticket would plan again from the tracker, and that can be a different set.
  * Under --parent, none: the parent IS the set, read again on resume, and ids
- * beside it would only be refused.
+ * beside it would only be refused. Not the paused ones: a ticket that is named
+ * runs without the label, so the resume would start what someone held back.
+ * The list of them at the end has its own command.
  */
 function resumeCommand(): string {
   return runCommand(openIds());
@@ -8925,7 +9002,7 @@ function noCiCommand(): string {
 /** The run's open tickets, as a resume names them: none under --parent. */
 function openIds(): TicketId[] {
   return parentId === undefined
-    ? tickets.filter((t) => t.open).map((t) => t.id)
+    ? tickets.filter((t) => t.open && !paused.has(t.id)).map((t) => t.id)
     : [];
 }
 
@@ -9003,8 +9080,41 @@ if (parked.size > 0) {
   );
   console.log(`  To pick the run up again:\n\n    ${resumeCommand()}`);
   process.exitCode = 1;
-} else if (stoppedOnError || stoppedBy) {
+} else if (
+  (stoppedOnError || stoppedBy) &&
+  // With only paused tickets left there are no ids to name, and a run without
+  // ids is a run of every ready ticket.
+  (parentId !== undefined || openIds().length > 0 || paused.size === 0)
+) {
   console.log(`\n  To pick the run up again:\n\n    ${resumeCommand()}`);
+}
+
+// Whatever ended the run: a paused ticket was not started, and the resume
+// command above leaves it out.
+const pausedAtEnd = tickets.filter((t) => t.open && paused.has(t.id));
+if (pausedAtEnd.length > 0) {
+  console.log(
+    `\n── paused (${pausedAtEnd.length}) ─────────────────────────────`,
+  );
+  for (const t of pausedAtEnd) {
+    const blocks = tickets
+      .filter((o) => o.open && o.blockedBy.includes(t.id))
+      .map((o) => ref(o.id));
+    console.log(
+      `  ${ref(t.id)}  no longer labelled ${config.readyLabel}, not started${
+        blocks.length ? ` — blocks ${blocks.join(", ")}` : ""
+      }`,
+    );
+  }
+  const left = tickets.filter((t) => t.open);
+  const it = pausedAtEnd.length === 1 ? "it" : "them";
+  console.log(
+    `\n  To start ${it}${
+      left.length > pausedAtEnd.length ? " with the rest of this run" : ""
+    }, with the label or without it:\n\n    ${runCommand(
+      left.map((t) => t.id),
+    )}`,
+  );
 }
 
 // Landed, with nothing in CI having judged them: the file says what clears

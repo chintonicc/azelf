@@ -23,7 +23,10 @@ export type SliceConfig = {
   branchPattern: string;
   /** Worktree location, relative to the repo root. `{repo}` and `{n}`. */
   worktreeDir: string;
-  /** Issue label marking a ticket as runnable. */
+  /**
+   * Issue label marking a ticket as runnable. Taking it off a ticket that has
+   * not started pauses the ticket in a run that is going.
+   */
   readyLabel: string;
   /** Paths only one worktree may hold changes to at a time. `[]` disables. */
   exclusiveLockPaths: string[];

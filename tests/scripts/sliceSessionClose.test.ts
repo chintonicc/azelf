@@ -734,6 +734,13 @@ describe("which tickets a prep refuses", () => {
       "has no open blockers — not labelled ready, run because it was named",
     );
     expect(named.out).toContain("✓ prepped");
+
+    // It has a worktree now, so it has started: the label no longer decides.
+    const again = run();
+    expect(again.ok, again.out).toBe(true);
+    expect(again.out).toContain(
+      "not labelled ready, run because its worktree is already there",
+    );
   });
 
   it("refuses a person's ticket, named or not", () => {

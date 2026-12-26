@@ -305,7 +305,10 @@ if ! $provision; then
     echo "error: $ticket_ref is labelled $SLICE_HUMAN_LABEL — a person does this one, not a session." >&2
     exit 1
   fi
-  if [[ "$has_label" != "true" ]] && ! $named; then
+  # The label decides whether a ticket starts. With a worktree there it has
+  # started ($claimed: this script claimed it above), so taking the label off
+  # does not stop a relaunch, nor a session whose prep was just before.
+  if [[ "$has_label" != "true" ]] && ! $named && ! $claimed; then
     echo "error: $ticket_ref is missing the '$SLICE_READY_LABEL' label." >&2
     echo "       run /mattpocock-skills:triage or /mattpocock-skills:to-tickets on it first." >&2
     exit 1
@@ -328,8 +331,10 @@ if ! $provision; then
 
   if [[ "$has_label" == "true" ]]; then
     echo "✓ $ticket_ref \"$title\" is $SLICE_READY_LABEL with no open blockers"
-  else
+  elif $named; then
     echo "✓ $ticket_ref \"$title\" has no open blockers — not labelled $SLICE_READY_LABEL, run because it was named"
+  else
+    echo "✓ $ticket_ref \"$title\" has no open blockers — not labelled $SLICE_READY_LABEL, run because its worktree is already there"
   fi
 fi
 

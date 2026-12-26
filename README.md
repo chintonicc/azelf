@@ -311,6 +311,8 @@ and `N queued` for slices that could start but have no slot, no disk or no lock:
 
 `N waiting on a human` appears the same way, for tickets held by a `humanLabel`
 ticket (see [Epics are excluded from the plan](#epics-are-excluded-from-the-plan)).
+So does `N paused`, for tickets whose ready label was taken off (see
+[Pausing a ticket](#pausing-a-ticket)); they are not in the `open` count.
 
 `N waiting for you` appears when a session has said its turn is over with
 `./scripts/slice-finished.sh` — the ending of a run without `--auto`. Its shell is
@@ -600,7 +602,7 @@ export default {
 | `baseBranch` | `string` | branch slices are cut from and land onto |
 | `branchPattern` | `string` | branch template; must contain `{n}` and must round-trip |
 | `worktreeDir` | `string` | worktree location relative to repo root; `{repo}` and `{n}` |
-| `readyLabel` | `string` | issue label marking a ticket runnable |
+| `readyLabel` | `string` | issue label marking a ticket runnable. Taking it off during a run [pauses the ticket](#pausing-a-ticket) |
 | `exclusiveLockPaths` | `string[]` | paths only one worktree may hold changes to; `[]` disables |
 | `exclusiveLockLabel` | `string?` | tracker label on tickets that will touch `exclusiveLockPaths`; they are started one at a time. Needs `exclusiveLockPaths` |
 | `humanLabel` | `string?` | tracker label on tickets only a person can do. They are never dispatched, even when named, and they hold their dependents until closed. `init` writes `ready-for-human` |
@@ -968,8 +970,8 @@ top of every round:
 A child labelled ready after the run started joins it, claimed and given its wave,
 and without `--max` the cap grows with the tree. One that another dispatcher holds,
 that is a parent itself, or that has a blocker only its body names is said once and
-left out. One that loses the ready label before anything started on it leaves the
-run. A resume command names `--parent` and no ids. A ticket that only says "Part of
+left out. One that loses the ready label before anything started on it is
+[paused](#pausing-a-ticket). A resume command names `--parent` and no ids. A ticket that only says "Part of
 #206" in its text is not under #206: azelf reads structure, not prose, so give it a
 `## Parent` section or make it a sub-issue. `--parent` with ticket ids is refused
 (exit 64): they are two answers to which tickets run.
@@ -1006,6 +1008,35 @@ A run whose remaining work all waits on a person stops, rather than waiting days
 
 A blocker outside the run's set is read again every round, so a ticket held by one
 starts the round after a person, or another dispatcher, closes it.
+
+#### Pausing a ticket
+
+Removing the ready label pauses a ticket. To keep one back while a run is going, take
+the label off; put it back and the run starts the ticket when its turn comes:
+
+```
+[round 4] #41 is paused — no longer labelled ready-for-agent, so it is not started until the label is back
+[round 9] #41 is in the run again — labelled ready-for-agent
+```
+
+A paused ticket takes no slot, so the next ticket that can start does, and the tickets
+it blocks stay blocked. The label is read again every round. It only matters before the
+start: a slice that has a worktree goes on without it. A ticket you named that had no
+label from the beginning is not paused either; it runs because you named it.
+
+A run with nothing left but paused tickets, and tickets that wait on them, ends and
+exits 1. Whatever ends a run, the paused tickets are listed with the command that
+starts them. It names them, so it works without the label too. The other resume
+commands leave them out:
+
+```
+── paused (1) ─────────────────────────────
+  #41  no longer labelled ready-for-agent, not started — blocks #42
+
+  To start it with the rest of this run, with the label or without it:
+
+    ./scripts/azelf run -y 41 42
+```
 
 #### A claimed blocker stops the dispatch, and is never assumed
 
