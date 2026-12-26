@@ -1636,7 +1636,9 @@ because it asks git which pairs will conflict:
 The first block is `git merge-tree --write-tree` on each pair (both branches, or the
 base branch against the open one once the other has landed), one call per pair per
 commit, and it lists the files git names as conflicted. It needs git 2.38; an older
-git is said once and the report names shared files only. The report used to claim
+git is said once and the report names shared files only. Where git cannot say for a
+pair (a ref it cannot merge), the report names the pair instead of calling it clean,
+and git is asked again the next round. The report used to claim
 that clashing edits "are already caught" by the land's rebase. They are — an hour
 later, with the slice parked. On consumer-b two slices each raised one inventory
 total by one, and the report had called that a clean pair.

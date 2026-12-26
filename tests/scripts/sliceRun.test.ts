@@ -1601,7 +1601,7 @@ describe("which overlaps will conflict", () => {
     writeFileSync(
       join(bin, "git"),
       `#!/usr/bin/env bash
-if [[ "$1" == merge-tree && " $* " == *" --write-tree "* ]]; then
+if [[ " $* " == *" merge-tree --write-tree "* ]]; then
   echo "error: unknown option \\\`write-tree'" >&2
   echo "usage: git merge-tree [--write-tree] [<options>] <branch1> <branch2>" >&2
   exit 129
@@ -1626,6 +1626,50 @@ exec ${realGit} "$@"
       "A land rebases, so edits that CLASH are caught there.",
     );
     expect(r.out).not.toContain("will conflict at the land");
+  });
+
+  // Git exits 1 for a ref it cannot merge too, the code of a conflict, with
+  // no tree on line 1. The real git's own answer, for a ref that is not there
+  // while the file `gone` is.
+  it("does not call a pair clean when git cannot merge a ref, and asks again", async () => {
+    c = onFile();
+    commitIn(c.wt(40), "n.txt", "1\n2\n3a\n4\n5\n", "feat: 40");
+    commitIn(c.wt(41), "n.txt", "1\n2\n3b\n4\n5\n", "feat: 41");
+    sessions.push(fakeSession(c, 40), fakeSession(c, 41));
+    const realGit = spawnSync("bash", ["-c", "command -v git"], {
+      encoding: "utf8",
+    }).stdout.trim();
+    const bin = join(c.root, "no-ref-git");
+    const gone = join(c.root, "gone");
+    mkdirSync(bin);
+    writeFileSync(gone, "");
+    writeFileSync(
+      join(bin, "git"),
+      `#!/usr/bin/env bash
+if [[ " $* " == *" merge-tree "* && -e "${gone}" ]]; then
+  exec ${realGit} "\${@:1:$#-1}" nosuch
+fi
+exec ${realGit} "$@"
+`,
+    );
+    chmodSync(join(bin, "git"), 0o755);
+
+    d = startDispatcher(c, ["-y", "--interval", "1", "40", "41"], {
+      env: { PATH: `${bin}:${process.env.PATH}` },
+    });
+    await d.until("Uncommitted work is not visible here.");
+    expect(d.output()).toContain(
+      "⚠ slices are editing the same files\n     #40 #41  n.txt",
+    );
+    expect(d.output()).toContain(
+      "git could not say whether these conflict: #40 #41",
+    );
+    expect(d.output()).not.toContain("merge cleanly onto each other");
+    expect(d.output()).not.toContain("will conflict at the land");
+
+    // Neither branch moves: only an answer that was not kept can change.
+    rmSync(gone);
+    await d.until("⚠ slices will conflict at the land\n     #40 #41  n.txt");
   });
 });
 
@@ -2196,6 +2240,24 @@ describe("a slice that lands onto a sibling's files", () => {
     expect(note).not.toContain("goes through cleanly");
   });
 
+  it("names a conflicting file with an umlaut as it is, not as git quotes it", async () => {
+    const fx = siblings({}, [40, 41]);
+    // 40 is marked done by now, so its second file needs a new marker.
+    commitIn(fx.wt(40), "ü.txt", "40\n", "feat: ü in 40");
+    sh(fx.wt(40), "./scripts/slice-done.sh");
+    commitIn(fx.wt(41), "ü.txt", "41\n", "feat: ü in 41");
+    sessions.push(fakeSession(fx, 41));
+
+    d = startDispatcher(fx, ["-y", "--interval", "1", "40", "41"]);
+    await d.until(
+      "noted in #41's worktree: .slice-landed.md (rebase conflicts in ü.txt)",
+    );
+    const note = readFileSync(join(fx.wt(41), ".slice-landed.md"), "utf8");
+    expect(note).toContain(
+      "A rebase of this branch onto main conflicts in:\n- ü.txt\n",
+    );
+  });
+
   it("says neither on a git without merge-tree --write-tree", async () => {
     const fx = siblings({}, [40, 41]);
     commitIn(
@@ -2213,7 +2275,7 @@ describe("a slice that lands onto a sibling's files", () => {
     writeFileSync(
       join(bin, "git"),
       `#!/usr/bin/env bash
-if [[ "$1" == merge-tree && " $* " == *" --write-tree "* ]]; then
+if [[ " $* " == *" merge-tree --write-tree "* ]]; then
   echo "usage: git merge-tree [--write-tree] [<options>] <branch1> <branch2>" >&2
   exit 129
 fi

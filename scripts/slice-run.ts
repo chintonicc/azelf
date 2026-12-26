@@ -7526,8 +7526,8 @@ function containsLanded(landed: TicketId, open: TicketId): boolean {
   return ok;
 }
 
-/** Pairs of heads already asked of git this run, by their answer. */
-const conflictCache = new Map<string, string[] | null>();
+/** Pairs of heads git has answered for this run, by their answer. */
+const conflictCache = new Map<string, string[]>();
 
 /** Set when this git has no `merge-tree --write-tree` (before 2.38); said once. */
 let mergeTreeUnavailable = false;
@@ -7536,9 +7536,11 @@ let mergeTreeUnavailable = false;
  * The files that conflict when `a` and `b` merge — asked of git, not inferred
  * from file names. `git merge-tree --write-tree` does the merge in memory and
  * names the conflicted paths without touching a worktree: exit 0 is clean, 1
- * is a conflict with the paths after the tree on the first line, anything
- * else is git unable to say (no merge base; a git too old for the flag), and
- * that is null — the pair is then reported by file name alone, as before.
+ * is a conflict with the paths after the tree on the first line. Git also
+ * exits 1 for a ref it cannot merge, so a conflict is only one that starts
+ * with a tree. Anything else is git unable to say (such a ref; no merge base;
+ * a git too old for the flag), and that is null, which is not "clean": the
+ * pair is then reported by file name alone. `slice-done.sh` asks the same.
  *
  * WHY THE REPORT ASKS
  * -------------------
@@ -7551,6 +7553,7 @@ let mergeTreeUnavailable = false;
  *
  * Cached by the two heads: a pair is asked again only when one of them moves,
  * so this costs one git call per overlapping pair per commit, not per round.
+ * Null is not kept: a ref that is missing now can be there next round.
  */
 function conflictBetween(
   a: { ref: string; head: string },
@@ -7563,6 +7566,9 @@ function conflictBetween(
   const r = run(
     [
       "git",
+      // Without it a name like ü.txt comes back as "\303\274.txt".
+      "-c",
+      "core.quotePath=false",
       "merge-tree",
       "--write-tree",
       "--name-only",
@@ -7572,25 +7578,20 @@ function conflictBetween(
     ],
     { allowFail: true },
   );
-  let files: string[] | null;
+  const [first = "", ...rest] = r.out.split("\n").map((l) => l.trim());
+  let files: string[];
   if (r.status === 0) {
     files = [];
-  } else if (r.status === 1) {
-    files = r.out
-      .split("\n")
-      .slice(1)
-      .map((l) => l.trim())
-      .filter(Boolean);
+  } else if (r.status === 1 && /^[0-9a-f]{40,64}$/.test(first)) {
+    files = rest.filter(Boolean);
   } else if (/unknown option|usage: git merge-tree/i.test(r.out)) {
     mergeTreeUnavailable = true;
     console.log(
-      `\n  note: this git cannot say which overlapping slices will conflict (${
-        r.out.split("\n")[0]
-      }); git 2.38 or later can. The report below names shared files only.`,
+      `\n  note: this git cannot say which overlapping slices will conflict (${first}); git 2.38 or later can. The report below names shared files only.`,
     );
     return null;
   } else {
-    files = null;
+    return null;
   }
   conflictCache.set(key, files);
   return files;
@@ -7601,10 +7602,15 @@ function conflictBetween(
  * its members, one merge-tree each. A landed member is stood in for by the
  * base branch, which contains it — so the round after a land, the open half
  * of a pair is checked against what actually landed, with no second code
- * path. Empty when every pair merges clean, or when git cannot say.
+ * path. No files means every pair merges clean, unless `unsure`: git could
+ * not say for at least one of them.
  */
-function conflictsIn(o: Overlap, open: Set<TicketId>): string[] {
+function conflictsIn(
+  o: Overlap,
+  open: Set<TicketId>,
+): { files: string[]; unsure: boolean } {
   const files = new Set<string>();
+  let unsure = false;
   const side = (id: TicketId) => {
     if (open.has(id)) {
       const head = branchHead(id);
@@ -7621,11 +7627,12 @@ function conflictsIn(o: Overlap, open: Set<TicketId>): string[] {
       if (!open.has(a) && !open.has(b)) continue;
       const sa = side(a);
       const sb = side(b);
-      if (!sa || !sb) continue;
-      for (const f of conflictBetween(sa, sb) ?? []) files.add(f);
+      const found = sa && sb ? conflictBetween(sa, sb) : null;
+      if (!found) unsure = true;
+      for (const f of found ?? []) files.add(f);
     }
   }
-  return [...files].sort();
+  return { files: [...files].sort(), unsure };
 }
 
 /** The last report printed, so an unchanged one is not printed again. */
@@ -7690,33 +7697,33 @@ function reportOverlaps(all: Ticket[]): void {
   // change worth reprinting for.
   const verdicts = overlaps.map((o) => conflictsIn(o, open));
   const key = overlaps
-    .map(
-      (o, i) =>
-        `${o.tickets.join(",")}:${o.files.join(",")}${
-          verdicts[i]?.length ? `!${(verdicts[i] as string[]).join(",")}` : ""
-        }`,
-    )
+    .map((o, i) => {
+      const v = verdicts[i];
+      return `${o.tickets.join(",")}:${o.files.join(",")}${
+        v?.files.length ? `!${v.files.join(",")}` : ""
+      }${v?.unsure ? "?" : ""}`;
+    })
     .join("|");
   if (key === lastOverlaps) return;
   lastOverlaps = key;
   if (overlaps.length === 0) return;
 
   const anyLanded = overlaps.some((o) => o.tickets.some((id) => !open.has(id)));
+  const idsOf = (o: Overlap) =>
+    o.tickets.map((id) => (open.has(id) ? ref(id) : `${ref(id)}✓`)).join(" ");
   const line = (o: Overlap, files: string[]) => {
     const shown = files.slice(0, OVERLAP_FILES_SHOWN).join("  ");
     const rest = files.length - OVERLAP_FILES_SHOWN;
     const more = rest > 0 ? `  +${rest} more` : "";
-    const ids = o.tickets
-      .map((id) => (open.has(id) ? ref(id) : `${ref(id)}✓`))
-      .join(" ");
-    console.log(`     ${ids}  ${shown}${more}`);
+    console.log(`     ${idsOf(o)}  ${shown}${more}`);
   };
-  const clashing = overlaps.filter((_, i) => (verdicts[i] ?? []).length > 0);
-  const soft = overlaps.filter((_, i) => (verdicts[i] ?? []).length === 0);
+  const clashing = overlaps.filter((_, i) => verdicts[i]?.files.length);
+  const soft = overlaps.filter((_, i) => !verdicts[i]?.files.length);
+  const unsure = soft.filter((o) => verdicts[overlaps.indexOf(o)]?.unsure);
   if (clashing.length) {
     console.log("\n  ⚠ slices will conflict at the land");
     for (const o of clashing) {
-      line(o, verdicts[overlaps.indexOf(o)] as string[]);
+      line(o, verdicts[overlaps.indexOf(o)]?.files ?? []);
     }
     console.log(
       "     The second of each pair to land meets this at its rebase: the resolver,",
@@ -7728,7 +7735,15 @@ function reportOverlaps(all: Ticket[]): void {
   if (soft.length) {
     console.log("\n  ⚠ slices are editing the same files");
     for (const o of soft) line(o, o.files);
-    if (mergeTreeUnavailable) {
+    if (unsure.length) {
+      // A git too old to ask has been named once already.
+      if (!mergeTreeUnavailable) {
+        console.log(
+          `     git could not say whether these conflict: ${unsure
+            .map(idsOf)
+            .join(", ")}`,
+        );
+      }
       console.log(
         "     A land rebases, so edits that CLASH are caught there. These may be",
       );
