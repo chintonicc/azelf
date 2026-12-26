@@ -3151,6 +3151,122 @@ describe("a start the Mac slept on", () => {
 });
 
 /**
+ * Who gets a free slot. A done slice whose agent stays at its prompt used to
+ * keep one, because its slice-session.sh looks like a start on its way, and a
+ * new ticket earlier in the plan went before a slice that was sent back.
+ */
+describe("the slots", () => {
+  const ONE_SLOT = ["--auto", "-y", "--no-review", "--max", "1"];
+  const POLL = ["--interval", "0.5", "40", "41"];
+  /** An agent at its prompt after its turn. The fixture ends it. */
+  const IDLE = "while :; do sleep 0.2; done";
+  /** Red once main's b.txt is under #41's a.txt, until its next session. */
+  const RED_AFTER_REBASE = [
+    "bash",
+    "-c",
+    "if [ -f a.txt ] && [ -f b.txt ] && [ ! -f more.txt ]; then exit 1; fi",
+  ];
+  const MORE =
+    'echo more > more.txt; git add more.txt; git commit -qm "fix: more"; ./scripts/slice-done.sh';
+  const firstStart = (out: string) => out.match(/starting (#\d+.*)/)?.[1];
+
+  it("a done slice whose agent is still open gives its slot back, and the run ends when its land parked", async () => {
+    c = makeConsumer({
+      remote: true,
+      launch: true,
+      startingGraceMs: 1_000,
+      gate: ["bash", "-c", "[ ! -f a40.txt ]"],
+      agent: [
+        "bash",
+        "-c",
+        `n=\${PWD##*-}; echo a > a$n.txt; git add a$n.txt; git commit -qm "feat: $n"; ./scripts/slice-done.sh; ${IDLE}`,
+        "agent",
+      ],
+    });
+    const fx = c;
+    d = startDispatcher(fx, [...ONE_SLOT, ...POLL]);
+    await d.until("#40 did not land — the gates are red");
+    await d.until("starting #41");
+    await d.until("nothing can advance — every open slice is parked.");
+
+    expect(await d.exited).toBe(1);
+    expect(d.output()).toContain("── parked (1) ──");
+    expect(git(fx.main, "log", "-1", "--format=%s")).toBe("feat: 41");
+    // The agent #40 left at its prompt is still there: it was not what ended.
+    const pid = readFileSync(join(fx.wt(40), ".slice-ready-to-land"), "utf8")
+      .split("\n")[0]
+      ?.trim();
+    expect(() => process.kill(Number(pid), 0)).not.toThrow();
+  });
+
+  it("a session that is still starting keeps its slot", () => {
+    c = makeConsumer({ worktrees: [40], remote: true });
+    asleepSession(c, 40, c.main);
+
+    const r = runDispatcher(c, [...ONE_SLOT, "--once", "40", "41"]);
+
+    expect(r.out).toContain("--once: stopping here.");
+    expect(r.out).not.toContain("starting #");
+  });
+
+  it("a slice sent back with the DB lock starts before a new ticket that is earlier in the plan", async () => {
+    c = makeConsumer({
+      worktrees: [41],
+      remote: true,
+      launch: true,
+      startingGraceMs: 1_000,
+      lockPaths: ["db"],
+      gate: RED_AFTER_REBASE,
+      agent: [
+        "bash",
+        "-c",
+        `if [ "\${PWD##*-}" = 40 ]; then ./scripts/db-lock.sh claim || ${IDLE}; echo x > x.txt; git add x.txt; git commit -qm "feat: x"; ./scripts/slice-done.sh; exit 0; fi; ${MORE}`,
+        "agent",
+      ],
+    });
+    const fx = c;
+    sh(fx.wt(41), "./scripts/db-lock.sh claim");
+    writeFileSync(join(fx.wt(41), "db", "1.sql"), "select 1;\n");
+    git(fx.wt(41), "add", "db/1.sql");
+    commitIn(fx.wt(41), "a.txt", "a\n", "feat: a");
+    sh(fx.wt(41), "./scripts/slice-done.sh");
+    commitIn(fx.main, "b.txt", "b\n", "feat: b");
+
+    d = startDispatcher(fx, [...ONE_SLOT, ...POLL]);
+    await d.until(/starting #\d+/);
+    expect(d.output()).toContain("#41 goes back to a session, once");
+    expect(firstStart(d.output())).toBe("#41");
+    await d.until("plan complete");
+    expect(await d.exited).toBe(0);
+  });
+
+  it("a new ticket held for disk space takes no slot from a slice sent back", () => {
+    c = makeConsumer({
+      worktrees: [41],
+      remote: true,
+      launch: true,
+      startingGraceMs: 1_000,
+      configExtra: "minFreeDiskGb: 1e9,",
+      gate: RED_AFTER_REBASE,
+      agent: ["bash", "-c", MORE, "agent"],
+    });
+    commitIn(c.wt(41), "a.txt", "a\n", "feat: a");
+    sh(c.wt(41), "./scripts/slice-done.sh");
+    commitIn(c.main, "b.txt", "b\n", "feat: b");
+
+    const r = runDispatcher(c, [...ONE_SLOT, ...POLL]);
+
+    expect(firstStart(r.out), r.ending).toBe("#41");
+    expect(git(c.main, "log", "-1", "--format=%s")).toBe("fix: more");
+    // Then the disk is all that is left, and only #40 waits for it.
+    expect(r.out).toContain(
+      "nothing is running or left to land, and #40 cannot start",
+    );
+    expect(r.code).toBe(1);
+  });
+});
+
+/**
  * A slice refused the DB lock ends its turn, and an agent in a REPL can do no
  * more: its process stays, so the session stays live and the dispatcher never
  * relaunched it. On consumer-a one waited twelve hours on a free lock. #44
@@ -3316,6 +3432,18 @@ describe("a hand fix in progress", () => {
     expect(rebaseInProgress(c.wt(40))).toBe(true);
     expect(readFileSync(join(c.wt(40), "a.txt"), "utf8")).toBe("resolved\n");
     expect(git(c.main, "log", "-1", "--format=%s")).toBe("main: b");
+  });
+
+  it("does not call it a hand fix while a session that said done is still open", () => {
+    c = midRebase();
+    asleepSession(c, 40, c.main);
+
+    const r = runDispatcher(c, ["--auto", "--once", "-y", "--no-review", "40"]);
+
+    expect(r.out).toContain("--once: stopping here.");
+    expect(r.out).not.toContain("with no session running there");
+    expect(r.out).not.toContain("marked done");
+    expect(rebaseInProgress(c.wt(40))).toBe(true);
   });
 
   it("says so once, and lands it once the rebase is finished", async () => {

@@ -312,6 +312,10 @@ and `N queued` for slices that could start but have no slot, no disk or no lock:
 [round 14] 1 running · 2 to land · 1 queued · 0 blocked · 4 open — land one to advance
 ```
 
+Free slots go to the slices that already have a worktree first (one sent back to a
+session, for example), then to new tickets, both in plan order. A slice that is done
+takes no slot, even while its agent is still open at its prompt.
+
 `N waiting on a human` appears the same way, for tickets held by a `humanLabel`
 ticket (see [Epics are excluded from the plan](#epics-are-excluded-from-the-plan)).
 So does `N paused`, for tickets whose ready label was taken off (see

@@ -1279,7 +1279,8 @@ const FINISHED_MARKER = ".slice-finished";
  *  - occupied      — hasSession, plus a grace window after we launched it but
  *                    before its shell has got as far as writing the marker.
  *                    Without it the next round would open a second session for
- *                    the same ticket.
+ *                    the same ticket. A slice that said done is past that: only
+ *                    hasSession counts for it.
  *
  * The first two markers are mutually exclusive by construction: slice-done.sh
  * writes the done marker and clears the live one in the same breath, because
@@ -1629,8 +1630,15 @@ const launchedAt = new Map<TicketId, number>();
 // Past the window, a slice-session.sh for the ticket that is still running
 // keeps it occupied: the window is wall-clock time, and a Mac that sleeps
 // right after a start lets it run out (`startingSession`).
+//
+// Neither counts for a slice that is marked done. Its agent often stays at its
+// prompt, and slice-done.sh has cleared `.slice-live`, so its slice-session.sh
+// looks like one that has not claimed the slice yet. Counted as that, a slice
+// whose land parked kept its slot, and the run neither started the next ticket
+// nor ended.
 function occupied(n: TicketId): boolean {
   if (hasSession(n)) return true;
+  if (isReadyToLand(n)) return false;
   const t = launchedAt.get(n);
   if (t !== undefined && Date.now() - t < launcher.startingGraceMs) return true;
   return startingSession(n);
@@ -2529,6 +2537,13 @@ function unparkClosed(tickets: Ticket[]): void {
  * none in flight only the first of them may start. Without this, two
  * labelled tickets in one round both open a session, both reach `db-lock.sh
  * claim`, and the loser exits having done nothing but be refused.
+ *
+ * In plan order, but the tickets that already have a worktree first: the caller
+ * gives out the free slots from the front. A slice sent back after red gates
+ * can hold the DB lock, and a new ticket that took the only slot would wait for
+ * that lock while the slice waited for the slot. And a new ticket can be held
+ * for disk space, which only a land frees: behind the others, it takes no slot
+ * that one of them could use.
  */
 function runnable(tickets: Ticket[], lockHeld: boolean): Ticket[] {
   const flying = exclusiveInFlight(tickets);
@@ -2536,13 +2551,17 @@ function runnable(tickets: Ticket[], lockHeld: boolean): Ticket[] {
   const ready = tickets.filter(
     (t) => !occupied(t.id) && mayStart(t, tickets, lockHeld),
   );
-  return ready.filter((t) => {
+  const startable = ready.filter((t) => {
     if (!t.exclusive) return true;
     if (flying) return t.id === flying.id;
     if (exclusiveTaken) return false;
     exclusiveTaken = true;
     return true;
   });
+  return [
+    ...startable.filter((t) => hasWorktree(t.id)),
+    ...startable.filter((t) => !hasWorktree(t.id)),
+  ];
 }
 
 /**
@@ -4735,8 +4754,15 @@ function noteHandWork(tickets: Ticket[]): void {
     // Recorded but not announced while a session runs there: that is the
     // agent's own rebase, and a running session is neither landed nor
     // relaunched anyway. Recording it still covers the session ending
-    // mid-operation, which leaves the same state a person would.
-    if (what && !announced.has(t.id) && !occupied(t.id)) {
+    // mid-operation, which leaves the same state a person would. A session
+    // that said done and is still open can be the one rebasing, and `occupied`
+    // no longer counts it.
+    if (
+      what &&
+      !announced.has(t.id) &&
+      !occupied(t.id) &&
+      !startingSession(t.id)
+    ) {
       announced.add(t.id);
       const wt = worktreeFor(t.id);
       const gone = what === "rebase" ? deadResolver(wt) : null;
@@ -9350,9 +9376,10 @@ try {
 
     // Below minFreeDiskGb, a slice that needs a NEW worktree waits. A relaunch
     // reuses its worktree, costs next to nothing on disk, and leads to a land,
-    // which is what frees space, so it is never held. The first new one is
-    // checked before the round's line, so a held round does not announce
-    // starts it will not make.
+    // which is what frees space, so it is never held, and `runnable` puts it
+    // first, so a held one takes no slot from it. The first new one is checked
+    // before the round's line, so a held round does not announce starts it will
+    // not make.
     const wanted = free > 0 ? ready.slice(0, free) : [];
     const isNew = (t: Ticket) => !hasWorktree(t.id);
     const firstNew = wanted.find(isNew);
