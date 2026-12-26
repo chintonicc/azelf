@@ -3903,6 +3903,34 @@ const gatesLock = () => {
 };
 
 /**
+ * One gate run per repo at a time. This process already gates one slice at a
+ * time; the lock stops a second dispatcher's gates running on top of them,
+ * which on consumer-a meant a load average near 30 and green slices parked on
+ * test timeouts. Waits for as long as the holder is running: this round has
+ * nothing to do until its gates have run, and a holder that dies is taken
+ * over. The sessions' own test runs are not covered; that is what a gate's
+ * `retries` is for. The caller releases it, in a `finally`.
+ */
+function takeGatesLock(n: TicketId): void {
+  acquire(gatesLock(), {
+    pid: process.pid,
+    label: ref(n),
+    onWait: (h) =>
+      console.log(
+        h
+          ? `  waiting for ${h.label}'s gates (another dispatcher, pid ${h.pid}) …`
+          : "  waiting for the gate lock …",
+      ),
+    onTakeover: (h) =>
+      console.log(
+        `  took over the gate lock${
+          h ? ` from ${h.label} (pid ${h.pid})` : ""
+        } — that process is no longer running`,
+      ),
+  });
+}
+
+/**
  * Gates that passed only on a retry: per slice from its last gate run, and
  * per LANDED slice for the end of the run. A pass on a retry lands, and the
  * summary names it, so a flaky suite is seen and not buried.
@@ -3923,6 +3951,8 @@ type GatesByHand = { byHand?: boolean; lock?: boolean; keepGoing?: boolean };
 const gateRuns = new Map<TicketId, GateRun>();
 /** The failing gate's output, from the last `gatesPass` that failed on a gate. */
 const gateFailures = new Map<TicketId, string>();
+/** The same failures as `runGates` gave them, with their whole output. */
+const redGates = new Map<TicketId, GateFailure[]>();
 /**
  * Set by `gatesPass` when what failed could not judge the slice (CI that never
  * started), with the gate's line. `tryLand` parks such a slice as `ci`.
@@ -3960,6 +3990,7 @@ function gatesPass(
   flakyGates.delete(n);
   gateRuns.delete(n);
   gateFailures.delete(n);
+  redGates.delete(n);
   gatesUnavailable.delete(n);
   skippedForNoCi.delete(n);
   const wt = worktreeFor(n);
@@ -4034,34 +4065,10 @@ function gatesPass(
     } …`,
   );
 
-  // One gate run per repo at a time. This process already gates one slice at
-  // a time; the lock stops a second dispatcher's gates running on top of
-  // them, which on consumer-a meant a load average near 30 and green slices
-  // parked on test timeouts. Waits for as long as the holder is running: this
-  // round has nothing to do until its gates have run, and a holder that dies
-  // is taken over. The sessions' own test runs are not covered; that is what
-  // a gate's `retries` is for — and a session checking itself with
-  // `azelf gates` is one of those runs, so it does not take the lock either:
-  // it would wait behind a land's gates, CI included, for nothing it needs.
+  // `azelf gates` does not take the lock: it is a session's own check, and would
+  // wait behind a land's gates, CI included, for nothing it needs.
   const lock = opts.lock ?? true;
-  if (lock) {
-    acquire(gatesLock(), {
-      pid: process.pid,
-      label: ref(n),
-      onWait: (h) =>
-        console.log(
-          h
-            ? `  waiting for ${h.label}'s gates (another dispatcher, pid ${h.pid}) …`
-            : "  waiting for the gate lock …",
-        ),
-      onTakeover: (h) =>
-        console.log(
-          `  took over the gate lock${
-            h ? ` from ${h.label} (pid ${h.pid})` : ""
-          } — that process is no longer running`,
-        ),
-    });
-  }
+  if (lock) takeGatesLock(n);
   const green: GateEnd[] = [];
   let result: ReturnType<typeof runGates>;
   try {
@@ -4107,6 +4114,7 @@ function gatesPass(
   const DETAIL_LINES = 10;
   const detail = result.detail ?? [];
   const whole = keepGateOutput(wt, result.failures);
+  redGates.set(n, result.failures);
   gateFailures.set(
     n,
     [
@@ -5577,7 +5585,11 @@ function relaunchRequested(id: TicketId): boolean {
   }
 }
 
-/** Where a session sent back after a BLOCK finds the finding, in its worktree. */
+/**
+ * Where a session sent back finds why its last land was refused, in its
+ * worktree: the review's finding after a BLOCK, or what the red gate said.
+ * slice-session.sh tells the two apart by the first line, RED_GATES_HEADING.
+ */
 const LAST_BLOCK_DIR = ".slice-reviews";
 const LAST_BLOCK_FILE = "last-block.md";
 
@@ -5603,6 +5615,15 @@ function lastBlock(id: TicketId): string | null {
     ? attempt
     : null;
 }
+
+const RED_GATES_HEADING = "# Red gates";
+/**
+ * What the red gates of this slice's last land said, in the main checkout,
+ * beside its review: `azelf relaunch` is another process and has to find it.
+ * `tryLand` removes it when it starts and writes it when the gates are red, so
+ * it is there only while red gates are what the last land stopped on.
+ */
+const gateReportPath = (id: TicketId) => join(REVIEW_DIR, `gates-${id}.md`);
 
 /** Why this slice cannot be sent back to a session now, or null if it can. */
 function relaunchRefusal(id: TicketId): string | null {
@@ -5638,6 +5659,9 @@ function relaunchRefusal(id: TicketId): string | null {
  * and nothing could send the slice back but that marker made by hand, read out
  * of this source, and the new session got the ticket but not the finding.
  *
+ * Red gates (`gateReportPath`) go before a BLOCK: that review is of an earlier
+ * land, since a land that got as far as its review has no red gate.
+ *
  * Beyond the crash path: what says "finished" goes, the finding goes where the
  * new session finds it, and the old session is ended, because a session that
  * said done often still sits at its REPL, and its tab would stay. The marker is
@@ -5654,6 +5678,8 @@ function relaunchRefusal(id: TicketId): string | null {
  */
 function markForRelaunch(id: TicketId): {
   finding: string | null;
+  /** The finding is what the gates said, not a review's. */
+  gates: boolean;
   ended: number | null;
   stuck: boolean;
 } {
@@ -5666,7 +5692,10 @@ function markForRelaunch(id: TicketId): {
     // Not declared done: a parked slice that --auto read as finished.
   }
 
-  const block = lastBlock(id);
+  const gates = existsSync(gateReportPath(id));
+  const block = gates
+    ? readFileSync(gateReportPath(id), "utf8")
+    : lastBlock(id);
   const finding = join(wt, LAST_BLOCK_DIR, LAST_BLOCK_FILE);
   if (block && ignoredIn(wt, `${LAST_BLOCK_DIR}/${LAST_BLOCK_FILE}`)) {
     mkdirSync(join(wt, LAST_BLOCK_DIR), { recursive: true });
@@ -5683,7 +5712,12 @@ function markForRelaunch(id: TicketId): {
   const ended =
     /^[0-9]+$/.test(pid) && isSessionOf(id, Number(pid)) ? Number(pid) : null;
   const stuck = ended !== null && !endAgentUnder(ended);
-  return { finding: existsSync(finding) ? finding : null, ended, stuck };
+  return {
+    finding: existsSync(finding) ? finding : null,
+    gates,
+    ended,
+    stuck,
+  };
 }
 
 /** The old session's fate, for the line after a relaunch. Empty when there was none. */
@@ -5773,6 +5807,9 @@ function waysOut(id: TicketId, kind: ParkKind, spent: number): string {
       ? " once CI runs again; to land it without CI, stop this run and start it again with --no-ci"
       : ""
   }`;
+  if (kind === "gates" && existsSync(gateReportPath(id))) {
+    return `${retried}; sent back to a session with: azelf relaunch ${id}`;
+  }
   if (kind !== "review") return retried;
   return `${retried}; sent back to a session${
     edit ? " when the ticket is edited, or now" : ""
@@ -6212,6 +6249,247 @@ function baseTouched(id: TicketId, from: string, to: string): string[] {
   return names(`${from}..${to}`).filter((f) => mine.has(f));
 }
 
+/** Slices this run sent back to a session for red gates: once each. */
+const sentBackRed = new Set<TicketId>();
+
+/** The throwaway worktree a red gate is run in on the base alone. */
+const baseGateDir = (id: TicketId) => `${worktreeFor(id)}-gate-on-base`;
+
+type OnBase =
+  | { verdict: "green" | "red" }
+  | { verdict: "unknown"; why: string };
+
+/**
+ * How a gate that is red on a slice does on the base alone, in a throwaway
+ * checkout of `sha` installed like a prep (as `azelf on-base` does).
+ *
+ * "unknown" is every answer that is not the gate's own: the checkout or its
+ * install failed, the gate judges a pushed commit, its command could not be
+ * started or was killed, or it ran no command there. The last is a gate over
+ * the changed files when the base has none of them: it passes for nothing.
+ */
+function gateOnBase(
+  id: TicketId,
+  gate: Gate,
+  sha: string,
+  changed: string[],
+): OnBase {
+  const unknown = (why: string): OnBase => ({ verdict: "unknown", why });
+  if (gate.landOnly) return unknown("it judges a pushed commit");
+  const dir = baseGateDir(id);
+  let ran = 0;
+  let unrunnable = false;
+  // Runs whatever the diff is, and its commands are watched. `runGates` asks git
+  // for the tree's state itself, and that must not count as the gate's.
+  const watched: Gate = {
+    ...gate,
+    when: undefined,
+    run: (ctx) =>
+      gate.run({
+        ...ctx,
+        exec: (cmd, cwd) => {
+          const r = run(cmd, { cwd, allowFail: true, inOrder: true });
+          ran += 1;
+          if (r.status === null || r.status === 126 || r.status === 127) {
+            unrunnable = true;
+          }
+          return r;
+        },
+      }),
+  };
+  takeGatesLock(id);
+  try {
+    const unmade = throwawayCheckout(dir, sha, "install");
+    if (unmade) return unknown(unmade);
+    const result = runGates([watched], {
+      worktree: dir,
+      baselineDir: repoRoot,
+      changedFiles: changed,
+      exec: (cmd, cwd) => run(cmd, { cwd, allowFail: true, inOrder: true }),
+      log: (line) => console.log(`    ${line}`),
+      onGateEnd: (end) => console.log(`    on ${baseBranch}: ${gateLine(end)}`),
+      // An install may leave a file git does not ignore. It is not the gate's.
+      dirtyOk: true,
+    });
+    if (result.ok) {
+      return ran ? { verdict: "green" } : unknown("it ran no command there");
+    }
+    if (unrunnable) return unknown("its command could not be run there");
+    if (result.unavailable || result.failures[0]?.gate !== gate.name) {
+      return unknown(result.why);
+    }
+    return { verdict: "red" };
+  } catch (e) {
+    return unknown(errorLine(e));
+  } finally {
+    removeThrowaway(dir);
+    release(gatesLock(), process.pid);
+  }
+}
+
+/**
+ * What the red gates said, for the session that gets this slice next: kept in
+ * `gateReportPath`, and put into the worktree by `markForRelaunch`. The gate's
+ * whole output, not a pointer to `last-gate.log`, which that session overwrites
+ * with its first gate run. `cameIn` is the base before and after a clean
+ * rebase in this land, or null when there was none.
+ */
+function saveGateReport(
+  t: Ticket,
+  cameIn: { from: string; to: string } | null,
+  onBase?: OnBase,
+): void {
+  const red = redGates.get(t.id);
+  if (!red?.length) return;
+  const parts = [`${RED_GATES_HEADING} — ${ref(t.id)} ${t.title}`];
+  const names = red.map((f) => gateLabel(f.gate)).join(", ");
+  parts.push(
+    `The last land of this slice stopped on ${names}. The branch is on ${baseBranch} at ${(
+      mergeBase(t.id) ?? ""
+    ).slice(0, 12)}.`,
+  );
+  if (onBase?.verdict === "green") {
+    parts.push(
+      `On ${baseBranch} alone, without this slice, the gate is green: it is red only with the two together.`,
+    );
+  } else if (onBase?.verdict === "red") {
+    parts.push(
+      `On ${baseBranch} alone, without this slice, the gate is red too.`,
+    );
+  }
+  if (cameIn) {
+    const range = `${cameIn.from.slice(0, 12)}..${cameIn.to.slice(0, 12)}`;
+    const shared = baseTouched(t.id, cameIn.from, cameIn.to);
+    const commits = shared.length
+      ? run(
+          [
+            "git",
+            "--literal-pathspecs",
+            "log",
+            "--no-merges",
+            "--name-only",
+            "--format=- %h %s",
+            `${cameIn.from}..${cameIn.to}`,
+            "--",
+            ...shared,
+          ],
+          { allowFail: true },
+        )
+          .out.split("\n")
+          .filter((l) => l.trim())
+          .map((l) => (l.startsWith("- ") ? l : `    ${l}`))
+          .join("\n")
+      : "";
+    parts.push(
+      `## What the rebase brought in\n\nThe land rebased this slice without a conflict. All of what came in: \`git log ${range}\`.\n\n${
+        commits
+          ? `Commits in it that change files this slice changes too:\n\n${commits}`
+          : "None of it changes a file this slice changes."
+      }`,
+    );
+  }
+  for (const f of red) {
+    parts.push(
+      `## What ${gateLabel(f.gate)} said\n\n${f.why}\n\n${
+        (f.output ?? (f.detail ?? []).join("\n")).trimEnd() || "(no output)"
+      }`,
+    );
+  }
+  saveReport(`gates-${t.id}.md`, `${parts.join("\n\n")}\n`);
+}
+
+/**
+ * Red gates on a slice whose rebase had no conflict: sent back to a session, or
+ * the reason to park with.
+ *
+ * Two slices can break each other without a conflict in git. On consumer-b
+ * one added an entry to a list a guard test checks, the next had made that
+ * entry obsolete, and one dead line kept the second parked until a person
+ * looked. A session can do that, and it is the slice's to do when the gate is
+ * red only with the two together. So, under --auto, once per slice and run,
+ * when its session had declared it done, this land moved it onto a newer base,
+ * and the same gate is green on that base alone.
+ *
+ * Everything that costs nothing to ask comes first: the run on the base pays
+ * for an install and the gate.
+ */
+function redAfterRebase(
+  t: Ticket,
+  from: string | null,
+  changed: string[],
+): { sentBack: true } | { sentBack: false; reason: string } {
+  const to = mergeBase(t.id);
+  const cameIn = from && to && from !== to ? { from, to } : null;
+  const parks = (onBase?: OnBase, more = "") => {
+    saveGateReport(t, cameIn, onBase);
+    return { sentBack: false, reason: `the gates are red${more}` } as const;
+  };
+  const red = redGates.get(t.id)?.[0];
+  const gate = config.gates.find((g) => g.name === red?.gate);
+  if (
+    !autoLand ||
+    !gate ||
+    !cameIn ||
+    !isReadyToLand(t.id) ||
+    // A gate that wrote to the tree: what is in it now is nobody's work.
+    worktreeDirty(t.id) ||
+    // Ctrl-C reaches the gate too, and one that died of it judged nothing.
+    stoppedBy
+  ) {
+    return parks();
+  }
+  const label = gateLabel(gate.name);
+  if (sentBackRed.has(t.id)) {
+    console.log(
+      `  ${ref(t.id)} was sent back to a session for red gates once already`,
+    );
+    return parks();
+  }
+  const stays = (why: string) =>
+    console.log(`  ${ref(t.id)} is not sent back to a session — ${why}`);
+  if (!ignoredIn(worktreeFor(t.id), `${LAST_BLOCK_DIR}/${LAST_BLOCK_FILE}`)) {
+    stays(
+      `git does not ignore ${LAST_BLOCK_DIR}/ in its worktree, so the gate's output cannot go there: run azelf init in the main checkout`,
+    );
+    return parks();
+  }
+
+  console.log(
+    `  red after a rebase without a conflict — running ${label} on ${baseBranch} alone (${cameIn.to.slice(
+      0,
+      7,
+    )}) …`,
+  );
+  const onBase = gateOnBase(t.id, gate, cameIn.to, changed);
+  if (stoppedBy) return parks();
+  if (onBase.verdict === "red") {
+    return parks(onBase, ` — ${label} is also red on ${baseBranch}`);
+  }
+  if (onBase.verdict === "unknown") {
+    stays(`${label} could not be judged on ${baseBranch}: ${onBase.why}`);
+    return parks(onBase);
+  }
+  // Asked last: the run on the base takes minutes, and a person may have taken
+  // the worktree meanwhile.
+  const refused = relaunchRefusal(t.id);
+  if (refused) {
+    stays(refused);
+    return parks(onBase);
+  }
+  saveGateReport(t, cameIn, onBase);
+  const r = markForRelaunch(t.id);
+  sentBackRed.add(t.id);
+  retriesSpent.delete(t.id);
+  console.log(
+    `  ↩ ${ref(
+      t.id,
+    )} goes back to a session, once: ${label} is red after the rebase and green on ${baseBranch} alone. Its output is in ${
+      r.finding
+    }.${endedSaid(r)}`,
+  );
+  return { sentBack: true };
+}
+
 function tryLand(t: Ticket, opts: { force?: boolean } = {}): boolean {
   // The merge-base the review passed against in this call, while the base
   // keeps moving under it. See "rebasing again" below.
@@ -6225,6 +6503,7 @@ function tryLand(t: Ticket, opts: { force?: boolean } = {}): boolean {
     // twenty minutes a stop, and a base that outruns the resolver twice will a
     // third time.
     const baseBefore = mergeBase(t.id);
+    rmSync(gateReportPath(t.id), { force: true });
     let resolved = false;
     for (let passes = 0; ; passes += 1) {
       const rebase = rebaseOntoBase(t);
@@ -6296,17 +6575,22 @@ function tryLand(t: Ticket, opts: { force?: boolean } = {}): boolean {
       // resolver to repair, and the slice is not the cause.
       const unjudged = gatesUnavailable.get(t.id);
       if (unjudged) return park(t, "ci", unjudged);
-      // A resolution the gates refuse goes back to its resolver once, with
-      // what they said. Anything else parks as it always did.
-      if (
-        !resolved ||
-        !repairResolution(t, gateFailures.get(t.id) ?? "(no output)")
-      ) {
+      // A clean rebase the gates refuse goes back to a session once, under
+      // --auto. A resolution goes back to its resolver once, with what they
+      // said. Anything else parks as it always did.
+      if (!resolved) {
+        const red = redAfterRebase(t, baseBefore, changed);
+        if (red.sentBack) return false;
+        return park(t, "gates", red.reason);
+      }
+      if (!repairResolution(t, gateFailures.get(t.id) ?? "(no output)")) {
+        saveGateReport(t, null);
         return park(t, "gates", "the gates are red");
       }
       if (!gatesPass(t.id, worktreeChanges(t.id))) {
         const unjudgedNow = gatesUnavailable.get(t.id);
         if (unjudgedNow) return park(t, "ci", unjudgedNow);
+        saveGateReport(t, null);
         return park(t, "gates", "the gates are red after the repair too");
       }
     }
@@ -7303,7 +7587,9 @@ if (flag("--relaunch")) {
   console.log(
     `  ✓ ${ref(id)} goes back to a session${
       r.finding
-        ? `, with the review's finding in ${r.finding}`
+        ? `, with ${
+            r.gates ? "what the red gates said" : "the review's finding"
+          } in ${r.finding}`
         : " — its last review gave no BLOCK to pass on"
     }.${endedSaid(r)}`,
   );
@@ -8035,8 +8321,9 @@ const planBase = run(["git", "rev-parse", baseBranch]).out.trim();
 // for nothing. This run's tickets only: another dispatcher may own the rest.
 for (const t of tickets) {
   rmSync(join(worktreeFor(t.id), RETRY_MARKER), { force: true });
-  // A `testOnBase` worktree a crashed run left behind.
+  // Throwaway worktrees a crashed run left behind.
   removeThrowaway(baseTestDir(t.id));
+  removeThrowaway(baseGateDir(t.id));
 }
 
 // Lands an earlier process pushed and never finished: a dispatcher killed with

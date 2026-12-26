@@ -137,10 +137,15 @@ landed a slice whose CI on the base failed. The land stands. Tell the user, with
 run's URL from the line above it, and do not start the run again until the base has been
 looked at: every land after it would go on top.
 
+Under `--auto`, a slice whose gates are red after a rebase without a conflict goes back to
+a session by itself, once per run, when the same gate is green on the base alone. The log
+line starts with `↩`. A red gate that is `also red on <base>` is not the slice's to fix:
+look at the base.
+
 `azelf relaunch <ticket>` sends a slice back to a new session in its worktree, with the
-ticket as it reads now and the last review's finding in `.slice-reviews/last-block.md`.
-Use it when a BLOCK needs the code changed, or when a slice that said done needs a
-follow-up: do not hand-write markers, and do not tell the old session to go on, since it
+ticket as it reads now and, in `.slice-reviews/last-block.md`, what the last land was
+refused for: the red gate's output, or the review's finding. Use it when a red gate or a
+BLOCK needs the code changed, or when a slice that said done needs a follow-up: do not hand-write markers, and do not tell the old session to go on, since it
 no longer has a marker and a retried land can start under it. Under `--auto`, editing the
 ticket after a BLOCK does this by itself.
 

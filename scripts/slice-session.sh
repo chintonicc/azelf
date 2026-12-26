@@ -482,9 +482,26 @@ fi
 #
 # Never fatal: a slice whose brief failed to write can still be driven by
 # pasting the ticket, which is exactly where we were before this existed.
+#
+# A slice that was sent back has a file saying why its last land was refused:
+# what the red gate said, when its first line is slice-run.ts's
+# RED_GATES_HEADING, and a spec review's finding otherwise. The brief ends with
+# a pointer to it, and so does the start prompt below.
 ticket_file="$worktree_path/.slice-ticket.md"
+sent_back=""
+if [[ -f "$worktree_path/.slice-reviews/last-block.md" ]]; then
+  sent_back="review"
+  if [[ "$(head -n 1 "$worktree_path/.slice-reviews/last-block.md")" == "# Red gates"* ]]; then
+    sent_back="gates"
+  fi
+fi
 if brief=$(slice_tracker_brief "$ticket" 2>&1); then
   printf '%s\n' "$brief" >"$ticket_file"
+  if [[ "$sent_back" == "gates" ]]; then
+    printf '\n---\n\n(from azelf, not part of the ticket) The last land of this slice stopped on a red gate. What it said is in .slice-reviews/last-block.md in this worktree.\n' >>"$ticket_file"
+  elif [[ "$sent_back" == "review" ]]; then
+    printf '\n---\n\n(from azelf, not part of the ticket) The last land of this slice was refused by the spec review. Its finding is in .slice-reviews/last-block.md in this worktree.\n' >>"$ticket_file"
+  fi
   echo "✓ wrote .slice-ticket.md — the ticket, readable without gh"
 else
   echo "warning: couldn't write .slice-ticket.md; paste the ticket by hand:" >&2
@@ -794,7 +811,12 @@ fi
 # under --auto). The file is what the review said, and the prompt names it
 # because the skill may be an older copy. "If nothing is left" because the fix may
 # have been the ticket's: a session that finds the code right should finish.
-if [[ -f "$worktree_path/.slice-reviews/last-block.md" ]]; then
+#
+# Or sent back for red gates, by hand or by a run whose rebase turned them red.
+# "If they are green as they are" because a gate can be flaky, or the base fixed.
+if [[ "$sent_back" == "gates" ]]; then
+  start_prompt="$start_prompt The last land of this slice stopped on a red gate. What the gate said, and what the rebase brought in, is in .slice-reviews/last-block.md in this worktree. Fix it here, keeping what other slices landed, and run the gates; if they are green as they are, say so and finish."
+elif [[ "$sent_back" == "review" ]]; then
   start_prompt="$start_prompt The last land of this slice was refused by the spec review. Its finding is in .slice-reviews/last-block.md in this worktree, and .slice-ticket.md is the ticket as it reads now. Fix what the finding names that the ticket still asks for; if nothing is left, say so and finish."
 fi
 

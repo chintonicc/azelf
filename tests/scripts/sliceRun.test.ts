@@ -4140,8 +4140,11 @@ case "$1" in *CORRECTED*) echo "VERDICT: PASS" ;; *) echo "VERDICT: BLOCK" ;; es
 
     const r = azelfRelaunch(c, "40");
     expect(r.code).toBe(0);
-    expect(r.out).toContain("#40 goes back to a session");
-    expect(r.out).toContain("its last review gave no BLOCK to pass on");
+    expect(r.out).toContain(
+      `#40 goes back to a session, with what the red gates said in ${c.wt(
+        40,
+      )}/.slice-reviews/last-block.md.`,
+    );
     expect(r.out).toContain(
       `the running dispatcher (pid ${d.pid}) opens it next round`,
     );
@@ -5491,6 +5494,284 @@ describe(".slice-run-mode", () => {
     sh(fx.main, "./scripts/slice-session.sh 40");
 
     expect(existsSync(mode(fx))).toBe(false);
+  });
+});
+
+/**
+ * Two slices that break each other without a conflict: main has a list entry
+ * the slice made obsolete. The gate is red only with both files there, so each
+ * of them is green on its own.
+ */
+describe("gates red after a rebase without a conflict", () => {
+  const BOTH = [
+    "bash",
+    "-c",
+    'echo "checking the list"; if [ -f a.txt ] && [ -f b.txt ]; then echo "stale entry: b"; exit 1; fi',
+  ];
+  const FIX = "git rm -q b.txt && git commit -qm 'fix: the stale entry'";
+  /** What the new session does first: keep what it was given to read. */
+  const SEEN = `echo session >> ../events
+printf "%s" "$1" > ../prompt
+cp .slice-ticket.md ../ticket-seen
+cp .slice-reviews/last-block.md ../finding-seen
+git status --porcelain > ../status-seen`;
+  const FINDING = ".slice-reviews/last-block.md";
+  const RED = "✗ #40 did not land — the gates are red";
+  const RELAUNCH = "sent back to a session with: azelf relaunch 40";
+
+  /** #40 done on the old base; main moves by b.txt and a change to shared.txt. */
+  const broken = (
+    opts: Parameters<typeof makeConsumer>[0] = {},
+    done = true,
+  ) => {
+    const fx = makeConsumer({
+      worktrees: [40],
+      remote: true,
+      gate: BOTH,
+      agent: [
+        "bash",
+        "-c",
+        `${SEEN}\n${FIX}\n./scripts/slice-done.sh`,
+        "agent",
+      ],
+      launch: true,
+      startingGraceMs: 1_000,
+      ...opts,
+    });
+    c = fx;
+    commitIn(fx.main, "shared.txt", "1\n2\n3\n4\n5\n6\n7\n", "base: shared");
+    git(fx.main, "push", "-q", "origin", "main");
+    git(fx.wt(40), "rebase", "-q", "main");
+    writeFileSync(join(fx.wt(40), "shared.txt"), "one\n2\n3\n4\n5\n6\n7\n");
+    git(fx.wt(40), "add", "shared.txt");
+    commitIn(fx.wt(40), "a.txt", "a\n", "feat: a");
+    if (done) sh(fx.wt(40), "./scripts/slice-done.sh");
+    commitIn(fx.main, "b.txt", "b\n", "feat: the entry");
+    commitIn(
+      fx.main,
+      "shared.txt",
+      "1\n2\n3\n4\n5\n6\nseven\n",
+      "feat: the last line",
+    );
+    return fx;
+  };
+  const AUTO = ["--auto", "-y", "--no-review", "--interval", "1", "40"];
+  const seen = (fx: Consumer, name: string) =>
+    readFileSync(join(fx.root, name), "utf8");
+  const count = (out: string, text: string) => out.split(text).length - 1;
+  /** Replaces the fixture's one gate with `gate`, as source text. */
+  const setGate = (fx: Consumer, gate: string) => {
+    const config = join(fx.main, "slice.config.ts");
+    writeFileSync(
+      config,
+      readFileSync(config, "utf8").replace(
+        /gates: \[.*\],/,
+        () => `gates: [${gate}],`,
+      ),
+    );
+    git(fx.main, "commit", "-qam", "chore: the gate");
+  };
+  const parkedAsBefore = (fx: Consumer, r: { out: string; code: number }) => {
+    expect(r.out).toContain(RED);
+    expect(r.out).not.toContain("goes back to a session");
+    expect(r.out).not.toContain("starting #40");
+    expect(r.code).toBe(1);
+    expect(existsSync(join(fx.wt(40), ".slice-ready-to-land"))).toBe(true);
+    expect(existsSync(`${fx.wt(40)}-gate-on-base`)).toBe(false);
+  };
+
+  it("sends it back to a session once, with the gate's output, and lands what that session fixed", () => {
+    const fx = broken();
+
+    const r = runDispatcher(fx, AUTO);
+
+    expect(r.out).toMatch(
+      /red after a rebase without a conflict — running `bash -c .*` on main alone \([0-9a-f]{7}\) …/,
+    );
+    expect(r.out).toMatch(/ {4}on main: ✓ `bash -c .*checking the list\n/);
+    expect(r.out).toMatch(
+      /↩ #40 goes back to a session, once: `bash -c .*` is red after the rebase and green on main alone\. Its output is in \S+\/\.slice-reviews\/last-block\.md\./,
+    );
+    expect(r.out).not.toContain(RED);
+    expect(r.code).toBe(0);
+    expect(seen(fx, "events")).toBe("session\n");
+    expect(existsSync(join(fx.main, "b.txt"))).toBe(false);
+    expect(git(fx.main, "log", "-1", "--format=%s")).toBe(
+      "fix: the stale entry",
+    );
+
+    const finding = seen(fx, "finding-seen");
+    expect(finding).toMatch(/^# Red gates — #40 t\n/);
+    expect(finding).toContain("checking the list\nstale entry: b");
+    expect(finding).toContain(
+      "On main alone, without this slice, the gate is green",
+    );
+    // Only the commit that touches a file of the slice's, with that file.
+    expect(finding).toMatch(
+      /\n- [0-9a-f]+ feat: the last line\n {4}shared\.txt\n/,
+    );
+    expect(finding).not.toContain("feat: the entry");
+    expect(finding).toMatch(/`git log [0-9a-f]{12}\.\.[0-9a-f]{12}`/);
+    expect(seen(fx, "prompt")).toContain(
+      "The last land of this slice stopped on a red gate. What the gate said, and what the rebase brought in, is in .slice-reviews/last-block.md",
+    );
+    expect(seen(fx, "prompt")).not.toContain("refused by the spec review");
+    expect(seen(fx, "ticket-seen")).toContain(
+      `The last land of this slice stopped on a red gate. What it said is in ${FINDING}`,
+    );
+    expect(seen(fx, "status-seen")).toBe("");
+    // Gone once the gates were green: a later relaunch must not find it.
+    expect(existsSync(join(fx.main, ".slice-reviews", "gates-40.md"))).toBe(
+      false,
+    );
+  });
+
+  it("parks when the gates are red again after the session, also when the base moved again", () => {
+    // The session fixes nothing, and main moves under it: every condition but
+    // "once" holds a second time.
+    const fx = broken({
+      agent: [
+        "bash",
+        "-c",
+        `${SEEN}
+(cd ../repo && git commit -q --allow-empty -m "main: moved")
+./scripts/slice-done.sh`,
+        "agent",
+      ],
+    });
+
+    const r = runDispatcher(fx, AUTO);
+
+    expect(count(r.out, "goes back to a session, once")).toBe(1);
+    expect(r.out).toContain(
+      "#40 was sent back to a session for red gates once already",
+    );
+    expect(r.out).toContain(RED);
+    expect(r.out).toContain(RELAUNCH);
+    expect(count(r.out, "on main alone (")).toBe(1);
+    expect(seen(fx, "events")).toBe("session\n");
+    expect(r.code).toBe(1);
+  });
+
+  it("parks when the gate is red on the base too, and says so", () => {
+    const fx = broken({
+      gate: [
+        "bash",
+        "-c",
+        'if [ -f b.txt ]; then echo "b is broken"; exit 1; fi',
+      ],
+    });
+
+    const r = runDispatcher(fx, AUTO);
+
+    parkedAsBefore(fx, r);
+    expect(r.out).toMatch(
+      /#40 did not land — the gates are red — `bash -c .*` is also red on main\n/,
+    );
+  });
+
+  it("parks when the base cannot be judged: the install fails there", () => {
+    // The slice's own worktree is never installed here, only the checkout.
+    const fx = broken({ configExtra: 'install: ["false"],' });
+
+    const r = runDispatcher(fx, AUTO);
+
+    parkedAsBefore(fx, r);
+    expect(r.out).toMatch(
+      /#40 is not sent back to a session — `bash -c .*` could not be judged on main: the install failed there/,
+    );
+    expect(r.out).not.toContain("also red on");
+  });
+
+  it("parks when the gate has nothing to run on the base: only the slice has the file", () => {
+    const fx = broken();
+    setGate(
+      fx,
+      `{ name: "lint", run: (ctx) => { const f = ctx.changedFiles.filter((p) => p === "a.txt" && existsSync(ctx.worktree + "/" + p)); return !f.length || ctx.exec(["false"], ctx.worktree).ok ? { ok: true } : { ok: false, why: "\`lint\` failed" }; } }`,
+    );
+
+    const r = runDispatcher(fx, AUTO);
+
+    parkedAsBefore(fx, r);
+    expect(r.out).toContain(
+      "`lint` could not be judged on main: it ran no command there",
+    );
+  });
+
+  it("parks on red CI without asking the base: it judges a pushed commit", () => {
+    const fx = broken();
+    setGate(
+      fx,
+      `{ name: "CI: Tests", landOnly: true, run: () => ({ ok: false, why: "CI: \`Tests\` is failure" }) }`,
+    );
+
+    const r = runDispatcher(fx, AUTO);
+
+    parkedAsBefore(fx, r);
+    expect(r.out).toContain(
+      "`CI: Tests` could not be judged on main: it judges a pushed commit",
+    );
+  });
+
+  it("parks a gate that was unavailable as ci, and does not run it on the base", () => {
+    const fx = broken();
+    setGate(
+      fx,
+      `{ name: "CI: Tests", landOnly: true, run: () => ({ ok: false, unavailable: true, why: "CI: \`Tests\` did not start" }) }`,
+    );
+
+    const r = runDispatcher(fx, AUTO);
+
+    expect(r.out).toContain("✗ #40 did not land — CI: `Tests` did not start");
+    expect(r.out).toContain("once CI runs again");
+    expect(r.out).not.toContain("on main alone");
+    expect(r.out).not.toContain("goes back to a session");
+    expect(r.out).not.toContain(RELAUNCH);
+    expect(r.code).toBe(1);
+  });
+
+  it("parks without --auto, names azelf relaunch, and that carries the same file", () => {
+    const fx = broken();
+
+    const r = runDispatcher(fx, ["-y", "--interval", "1", "40"]);
+
+    parkedAsBefore(fx, r);
+    expect(r.out).not.toContain("on main alone");
+    expect(r.out).toContain(
+      `parked (non-interactive) — retried when its branch moves, when main moves, or now with: azelf retry 40; ${RELAUNCH}`,
+    );
+
+    const back = azelfRelaunch(fx, "40");
+
+    expect(back.code).toBe(0);
+    expect(back.out).toContain(
+      `with what the red gates said in ${fx.wt(40)}/${FINDING}.`,
+    );
+    const finding = readFileSync(join(fx.wt(40), FINDING), "utf8");
+    expect(finding).toContain("stale entry: b");
+    expect(finding).toContain("feat: the last line");
+    expect(finding).not.toContain("On main alone");
+  });
+
+  it("parks a slice whose session did not declare it done", () => {
+    const fx = broken({}, false);
+
+    const r = runDispatcher(fx, AUTO);
+
+    expect(r.out).toContain(RED);
+    expect(r.out).not.toContain("on main alone");
+    expect(r.out).not.toContain("goes back to a session");
+    expect(r.code).toBe(1);
+  });
+
+  it("parks when the land did not rebase it", () => {
+    const fx = broken();
+    git(fx.wt(40), "rebase", "-q", "main");
+
+    const r = runDispatcher(fx, AUTO);
+
+    parkedAsBefore(fx, r);
+    expect(r.out).not.toContain("on main alone");
   });
 });
 

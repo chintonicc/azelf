@@ -38,6 +38,7 @@ session in each, and lands the finished ones — re-running the gates itself, be
   - [Quieting the paths that never matter](#quieting-the-paths-that-never-matter)
 - [When a slice will not land](#when-a-slice-will-not-land)
   - [Letting an agent resolve a rebase conflict](#letting-an-agent-resolve-a-rebase-conflict)
+  - [A clean rebase that turns a gate red](#a-clean-rebase-that-turns-a-gate-red)
   - [What retries a parked slice](#what-retries-a-parked-slice)
   - [Fixing a slice by hand while the dispatcher runs](#fixing-a-slice-by-hand-while-the-dispatcher-runs)
   - [A check after every land](#a-check-after-every-land)
@@ -416,8 +417,9 @@ parked on. It names the dispatcher that has the ticket (`the running dispatcher 
 ### `azelf relaunch <ticket>`
 
 Sends a slice back to a new session in the same worktree, with the ticket as it reads
-now and the last review's finding. For a review that was right, where someone has to
-change the code, and for a follow-up to a slice that already said done:
+now and what its last land was refused for: the red gate's output, or the review's
+finding. For a refusal that was right, where someone has to change the code, and for a
+follow-up to a slice that already said done:
 
 ```
 ./scripts/azelf relaunch 136
@@ -427,10 +429,12 @@ change the code, and for a follow-up to a slice that already said done:
 
 It removes what says the slice is finished, ends the session that said done if it is still
 sitting at its prompt, and marks the worktree as a crash does, so the ordinary relaunch
-path opens the session and rewrites `.slice-ticket.md`. The finding is the last attempt in
-`.slice-reviews/ticket-<n>.md`, when its spec section says `VERDICT: BLOCK`; otherwise
-there is none and the session starts without one. With no dispatcher running, `azelf run
---auto <ticket>` picks it up.
+path opens the session and rewrites `.slice-ticket.md`, which ends with a pointer to the
+finding. For a slice parked on red gates the finding is what the gate said, the file a
+slice [sent back by the run](#a-clean-rebase-that-turns-a-gate-red) gets too. Else it is
+the last attempt in `.slice-reviews/ticket-<n>.md`, when its spec section says `VERDICT:
+BLOCK`; otherwise there is none and the session starts without one. With no dispatcher
+running, `azelf run --auto <ticket>` picks it up.
 
 It refuses a worktree that is held, one with a git operation in progress, one with a session
 running, and a slice whose land only has to finish.
@@ -1721,11 +1725,13 @@ All four failure paths go through that question: a failed rebase, red gates, a
 blocking review, or `slice-land.sh` refusing. A land refused because the base moved
 after the rebase is not asked about at first: the dispatcher rebases again, twice at
 most (see [Two dispatchers on one repo](#two-dispatchers-on-one-repo)).
+Under `--auto`, gates that turned red after a clean rebase can go back to a session first:
+see [below](#a-clean-rebase-that-turns-a-gate-red).
 Non-interactive runs (`-y`, or no TTY) park automatically, which loses nothing and
 lands nothing unreviewed.
 
 Every review and every conflict resolution is saved in `.slice-reviews/`, one file per
-slice: `ticket-<n>.md` for its reviews, `conflict-<n>.md` for its resolutions. Each
+slice: `ticket-<n>.md` for its reviews, `conflict-<n>.md` for its resolutions. `gates-<n>.md` is what the red gates of its last land said, until its next land. Each
 attempt is added as `## Attempt k — <date> HH:MM`, newest last, so the BLOCK that
 parked a slice is still there after the review that later passed it. A blocked land
 names its file on the line under the ✗, as `review: /…/.slice-reviews/ticket-14.md`.
@@ -1910,6 +1916,48 @@ otherwise advisory without `--auto`. With review off the gates are the only chec
 the resolution, and the run header says so. `--auto-resolve` with an agent that has
 no resolver is refused before anything is dispatched.
 
+### A clean rebase that turns a gate red
+
+Two slices can break each other without a conflict in git: one adds an entry to a list a
+guard test checks, the next has made that entry obsolete. The second is rebased cleanly at
+its land and its gate is red. Under `--auto` it then goes back to a session, once, when all
+of this is true:
+
+- its session declared it done with `slice-done.sh`,
+- this land rebased it onto a newer base, and the rebase had no conflict,
+- a gate is red after that, and it did judge the slice (CI that never started did not),
+- the same gate is green on the base alone.
+
+For the last one the dispatcher runs that one gate on the base's commit in a throwaway
+checkout, `<worktree>-gate-on-base`, installed like a prep, as
+[`azelf on-base`](#azelf-on-base-ticket----command) does. It costs an install and the gate,
+under the [gate lock](#two-dispatchers-on-one-repo).
+
+```
+  ✗ #43 not landed — `bun run test` failed
+  red after a rebase without a conflict — running `bun run test` on main alone (3e812a7) …
+    on main: ✓ `bun run test` — 41s: 212 passed
+  ↩ #43 goes back to a session, once: `bun run test` is red after the rebase and green on main alone. Its output is in /…/repo-ticket-43/.slice-reviews/last-block.md.
+```
+
+The new session works in the same worktree, on the rebased branch. The file has the gate's
+whole output and the commits the rebase brought in that change files this slice changes
+too, and `.slice-ticket.md` and the start prompt point to it. When that session is done, the
+slice is landed like any other.
+
+Otherwise it parks, as red gates do:
+
+- **Red on the base too:** the slice is not the cause, and the line says so: ``the gates are
+  red — `bun run test` is also red on main``.
+- **The base could not be judged:** the install failed there, the command could not be
+  started, a gate over the changed files found none of them, or the gate waits for CI on a
+  pushed commit (`ciRuns`). The log says which.
+- **Red again** after it was sent back once in this run.
+- **Without `--auto`:** nothing is sent back and nothing is run on the base.
+
+The line of a slice parked on a red gate names `azelf relaunch <ticket>`, which sends it
+back with the same file.
+
 ### Refreshing after a rebase
 
 A rebase brings the base's changes under a slice, and some of them want a step run
@@ -1950,7 +1998,7 @@ exactly those:
 ```
   ✗ #42 did not land — the gates are red
      worktree: /…/repo-ticket-42
-     parked (non-interactive) — retried when its branch moves, when master moves, or now with: azelf retry 42
+     parked (non-interactive) — retried when its branch moves, when master moves, or now with: azelf retry 42; sent back to a session with: azelf relaunch 42
 ```
 
 | retried when | for a slice parked on |
