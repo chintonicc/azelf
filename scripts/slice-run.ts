@@ -112,8 +112,11 @@ import {
 import {
   type Flaky,
   type Gate,
+  type GateEnd,
   type GateFailure,
   gateApplies,
+  gateLabel,
+  gateLine,
   runGates,
 } from "./slice-gates";
 // Worktrees held for work by hand, which nothing here lands, relaunches or
@@ -297,9 +300,18 @@ function run(
     env?: Record<string, string>;
     /** Given to the command on stdin. */
     input?: string;
+    /**
+     * stdout and stderr as one stream, in the order they were written. Without
+     * it `out` is all of stdout and then all of stderr, and the last line of
+     * a green `bun run test` is the `$ vitest run` bun wrote first.
+     */
+    inOrder?: boolean;
   } = {},
 ): { ok: boolean; out: string; status: number | null } {
-  const [bin, ...args] = cmd;
+  // `exec`, so the status and the signal are the command's own.
+  const [bin, ...args] = opts.inOrder
+    ? ["sh", "-c", 'exec "$@" 2>&1', "sh", ...cmd]
+    : cmd;
   let proc: ReturnType<typeof spawnSync>;
   try {
     proc = spawnSync(bin as string, args, {
@@ -3913,10 +3925,15 @@ function gatesPass(
       ).join(", ")}`,
     );
   }
+  const willRun = gates.filter((g) => !skipped.includes(g));
   console.log(
-    `  running ${gates.length - skipped.length} gate(s) for ${ref(n)} (${
+    `  running ${willRun.length} gate(s) for ${ref(n)} (${
       changed.length
-    } files) …`,
+    } files)${
+      willRun.length
+        ? `: ${willRun.map((g) => gateLabel(g.name)).join(", ")}`
+        : ""
+    } …`,
   );
 
   // One gate run per repo at a time. This process already gates one slice at
@@ -3947,6 +3964,7 @@ function gatesPass(
         ),
     });
   }
+  const green: GateEnd[] = [];
   let result: ReturnType<typeof runGates>;
   try {
     result = runGates(gates, {
@@ -3955,8 +3973,12 @@ function gatesPass(
       // was just rebased onto, so its errors are exactly the standing debt.
       baselineDir: repoRoot,
       changedFiles: changed,
-      exec: (cmd, cwd) => run(cmd, { cwd, allowFail: true }),
+      exec: (cmd, cwd) => run(cmd, { cwd, allowFail: true, inOrder: true }),
       log: (line) => console.log(`    ${line}`),
+      onGateEnd: (end) => {
+        console.log(`    ${gateLine(end)}`);
+        if (end.ok) green.push(end);
+      },
       keepGoing: opts.keepGoing,
     });
   } finally {
@@ -3967,10 +3989,18 @@ function gatesPass(
       `  ⚠ \`${f.gate}\` failed, then passed on retry ${f.retry} — flaky under load`,
     );
   }
+  const kept = keepGreenOutput(wt, green);
+  if (kept) {
+    console.log(
+      `  output of the green gates: ${kept}${
+        opts.byHand ? "" : " (until the land removes the worktree)"
+      }`,
+    );
+  }
   if (result.ok) {
     if (result.flaky.length) flakyGates.set(n, result.flaky);
     gateRuns.set(n, {
-      ran: gates.filter((g) => !skipped.includes(g)).map((g) => g.name),
+      ran: willRun.map((g) => g.name),
       skipped,
     });
     return true;
@@ -4055,6 +4085,31 @@ function keepGateOutput(wt: string, red: GateFailure[]): string | null {
           )
           .join("\n\n");
   writeFileSync(path, text.endsWith("\n") ? text : `${text}\n`);
+  return path;
+}
+
+/**
+ * What the green gates of a run printed, each under its name, so a session that
+ * needs a number from the suite reads it instead of running the suite again.
+ * Its path, or null when there is nothing to keep. Beside `last-gate.log`
+ * and not in it: that one is the red gates', and a run can have both. The
+ * last run's file never outlives it: a run that keeps nothing removes it.
+ */
+function keepGreenOutput(wt: string, green: GateEnd[]): string | null {
+  const dir = ".slice-reviews";
+  const name = "last-gates-green.log";
+  if (!ignoredIn(wt, `${dir}/${name}`)) return null;
+  const path = join(wt, dir, name);
+  if (!green.some((g) => g.output?.trim())) {
+    rmSync(path, { force: true });
+    return null;
+  }
+  mkdirSync(join(wt, dir), { recursive: true });
+  const text = green
+    .filter((g) => g.output !== undefined)
+    .map((g) => `── \`${g.gate}\`\n${g.output?.trimEnd() || "(no output)"}`)
+    .join("\n\n");
+  writeFileSync(path, `${text}\n`);
   return path;
 }
 

@@ -13,11 +13,14 @@ import {
   type Exec,
   type Gate,
   type GateContext,
+  type GateEnd,
   baselineDiff,
   ciRuns,
   exitCode,
   exitCodeOverFiles,
   gateApplies,
+  gateLabel,
+  gateLine,
   ghRepoOf,
   multisetDifference,
   runGates,
@@ -66,9 +69,9 @@ const ctxWith = (
 
 describe("exitCode", () => {
   it("passes on exit zero and runs in the worktree", () => {
-    const { exec, calls } = fakeExec({ bun: { ok: true, out: "" } });
+    const { exec, calls } = fakeExec({ bun: { ok: true, out: "9 passed" } });
     const gate = exitCode(["bun", "run", "test"]);
-    expect(gate.run(ctxWith(exec))).toEqual({ ok: true });
+    expect(gate.run(ctxWith(exec))).toEqual({ ok: true, output: "9 passed" });
     expect(calls).toEqual([{ cmd: ["bun", "run", "test"], cwd: worktree }]);
   });
 
@@ -163,7 +166,7 @@ describe("baselineDiff", () => {
       [`bunx@${BASELINE}`]: { ok: false, out: MAIN },
       [`bunx@${worktree}`]: { ok: false, out: MAIN },
     });
-    expect(tsc().run(ctxWith(exec))).toEqual({ ok: true });
+    expect(tsc().run(ctxWith(exec))).toMatchObject({ ok: true });
     expect(calls.map((c) => c.cwd)).toEqual([BASELINE, worktree]);
   });
 
@@ -175,7 +178,7 @@ describe("baselineDiff", () => {
     const r = tsc().run(
       ctxWith(exec, ["db/remote/queries.ts", "app/_layout.tsx"]),
     );
-    expect(r).toEqual({ ok: true });
+    expect(r).toMatchObject({ ok: true });
   });
 
   it("does NOT block when an existing error only moved lines", () => {
@@ -187,7 +190,7 @@ describe("baselineDiff", () => {
       [`bunx@${BASELINE}`]: { ok: false, out: MAIN },
       [`bunx@${worktree}`]: { ok: false, out: shifted },
     });
-    expect(tsc().run(ctxWith(exec))).toEqual({ ok: true });
+    expect(tsc().run(ctxWith(exec))).toMatchObject({ ok: true });
   });
 
   it("DOES block on a new error, in a file the slice never edited", () => {
@@ -228,7 +231,7 @@ describe("baselineDiff", () => {
       [`bunx@${BASELINE}`]: { ok: false, out: MAIN },
       [`bunx@${worktree}`]: { ok: false, out: fewer },
     });
-    expect(tsc().run(ctxWith(exec))).toEqual({ ok: true });
+    expect(tsc().run(ctxWith(exec))).toMatchObject({ ok: true });
   });
 
   it("reports a non-zero exit with no matching lines as a crash, not a pass", () => {
@@ -523,6 +526,161 @@ describe("atCommit", () => {
  * touches it. A native build is minutes; a slice that changed a locale file
  * should not wait for it, and should not be told it passed.
  */
+describe("runGates with onGateEnd", () => {
+  const ends = (
+    gates: Gate[],
+    exec: Exec,
+    extra: Partial<GateContext> = {},
+  ) => {
+    const seen: GateEnd[] = [];
+    runGates(gates, {
+      ...ctxWith(exec),
+      ...extra,
+      onGateEnd: (e) => seen.push(e),
+    });
+    return seen;
+  };
+
+  it("reports each gate as it ends, with its output, and not a skipped one", () => {
+    const { exec } = fakeExec({
+      one: { ok: true, out: "a\n12 passed" },
+      two: { ok: true, out: "" },
+    });
+    const seen = ends(
+      [
+        exitCode(["one", "--all"]),
+        exitCode(["native"], { when: ["ios/**"] }),
+        exitCode(["two"]),
+        { name: "no command", run: () => ({ ok: true }) },
+      ],
+      exec,
+    );
+    expect(seen.map((e) => ({ ...e, ms: 0 }))).toEqual([
+      { gate: "one --all", ok: true, ms: 0, retry: 0, output: "a\n12 passed" },
+      { gate: "two", ok: true, ms: 0, retry: 0, output: "" },
+      { gate: "no command", ok: true, ms: 0, retry: 0 },
+    ]);
+    expect(seen.every((e) => e.ms >= 0)).toBe(true);
+  });
+
+  it("reports a gate that passes on a retry once, with the output that passed", () => {
+    let runs = 0;
+    const exec: Exec = (cmd) =>
+      cmd[0] !== "test"
+        ? { ok: true, out: "" }
+        : ++runs === 1
+          ? { ok: false, out: "timed out" }
+          : { ok: true, out: "9 passed" };
+    const seen = ends([exitCode(["test"], { retries: 1 })], exec);
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toMatchObject({ ok: true, retry: 1, output: "9 passed" });
+  });
+
+  it("reports a red gate, one that could not judge, and one that wrote", () => {
+    const { exec } = fakeExec({ one: { ok: false, out: "boom" } });
+    const seen = ends(
+      [
+        exitCode(["one"]),
+        {
+          name: "CI: Tests",
+          run: () => ({ ok: false, why: "no minutes", unavailable: true }),
+        },
+      ],
+      exec,
+      { keepGoing: true },
+    );
+    expect(seen.map((e) => ({ ...e, ms: 0 }))).toEqual([
+      { gate: "one", ok: false, ms: 0, retry: 0 },
+      {
+        gate: "CI: Tests",
+        ok: false,
+        ms: 0,
+        retry: 0,
+        note: "could not judge",
+      },
+    ]);
+
+    let wrote = false;
+    const writes: Exec = (cmd) => {
+      if (cmd[0] === "git") return { ok: true, out: wrote ? " M a.ts" : "" };
+      wrote = true;
+      return { ok: true, out: "fixed 1 file" };
+    };
+    expect(ends([exitCode(["fmt"])], writes)).toMatchObject([
+      { gate: "fmt", ok: false },
+    ]);
+  });
+
+  it("says when a linter had no file to run on, and what debt a baseline has", () => {
+    const { exec } = fakeExec({ tsc: { ok: false, out: "a.ts: error 1" } });
+    const [lint, tsc] = ends(
+      [
+        exitCodeOverFiles(["lint"]),
+        baselineDiff({
+          cmd: ["tsc"],
+          errorMatch: /error/,
+          normalize: (l) => l,
+        }),
+      ],
+      exec,
+    );
+    expect(lint?.note).toBe("not run, no changed file is left to check");
+    expect(lint).not.toHaveProperty("output");
+    expect(tsc?.note).toBe("1 known error(s), none new");
+  });
+});
+
+describe("gateLine", () => {
+  const end = (over: Partial<GateEnd> = {}): GateEnd => ({
+    gate: "uv run pytest",
+    ok: true,
+    ms: 541_200,
+    retry: 0,
+    ...over,
+  });
+
+  it("has the name, the duration and the last line that is not empty", () => {
+    expect(
+      gateLine(end({ output: "....\n1423 passed in 541.20s\n  \n\n" })),
+    ).toBe("✓ `uv run pytest` — 9m1s: 1423 passed in 541.20s");
+  });
+
+  it("says no output for a silent command, and nothing for a gate that runs none", () => {
+    expect(gateLine(end({ ms: 412, output: " \n" }))).toBe(
+      "✓ `uv run pytest` — 0.4s, no output",
+    );
+    expect(gateLine(end({ ms: 41_000 }))).toBe("✓ `uv run pytest` — 41s");
+  });
+
+  it("says which retry passed, and the gate's note", () => {
+    expect(gateLine(end({ ms: 120_000, retry: 1, output: "ok" }))).toBe(
+      "✓ `uv run pytest` — 2m, on retry 1: ok",
+    );
+    expect(gateLine(end({ ms: 0, note: "not run" }))).toBe(
+      "✓ `uv run pytest` — 0.0s, not run",
+    );
+  });
+
+  it("marks a red gate, without a last line", () => {
+    expect(gateLine(end({ ok: false }))).toBe("✗ `uv run pytest` — 9m1s");
+  });
+
+  it("drops color codes and the earlier states of a redrawn line", () => {
+    expect(
+      gateLine(end({ output: "\u001b[32m10%\r100% done\u001b[39m\n" })),
+    ).toBe("✓ `uv run pytest` — 9m1s: 100% done");
+  });
+
+  it("cuts a long last line and a long name, and keeps a name on one line", () => {
+    const line = gateLine(end({ output: "x".repeat(500) }));
+    expect(line.endsWith(`: ${"x".repeat(119)}…`)).toBe(true);
+    expect(gateLabel(`bash -c ${"y".repeat(200)}`)).toHaveLength(82);
+    expect(gateLabel("bash -c set -e\n  make test")).toBe(
+      "`bash -c set -e make test`",
+    );
+  });
+});
+
 describe("runGates with when", () => {
   const clean = { ok: true, out: "" };
   const native = exitCode(["native"], { when: ["ios/**", "scripts/*.swift"] });

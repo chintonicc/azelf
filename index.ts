@@ -19,6 +19,7 @@ export type {
   CiRunsOptions,
   Flaky,
   Gate,
+  GateEnd,
   GateOptions,
   GateResult,
   GatesResult,

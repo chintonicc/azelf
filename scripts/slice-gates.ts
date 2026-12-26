@@ -45,6 +45,7 @@
 
 import { existsSync } from "node:fs";
 import { join } from "node:path";
+import { stripVTControlCharacters } from "node:util";
 import {
   type CiRun,
   ghRepoOf,
@@ -86,6 +87,12 @@ export type GateContext = {
    * reports that command's output in `detail` instead.
    */
   log?: (line: string) => void;
+  /**
+   * Called as each gate ends, green or red, once per gate and after its
+   * retries. The dispatcher prints `gateLine` of it and keeps a green one's
+   * output. Not called for a skipped gate, which did not run.
+   */
+  onGateEnd?: (end: GateEnd) => void;
   /** Go on after a red gate and report them all. See `runGates`. */
   keepGoing?: boolean;
   /**
@@ -96,8 +103,34 @@ export type GateContext = {
   dirtyOk?: boolean;
 };
 
+/** How one gate went. See `GateContext.onGateEnd`. */
+export type GateEnd = {
+  gate: string;
+  ok: boolean;
+  /** Wall time, every attempt included. */
+  ms: number;
+  /** The attempt that decided, counted from 0: 1 is the first retry. */
+  retry: number;
+  /** A green gate's `output`, absent for a gate that ran no command. */
+  output?: string;
+  /** What the gate says about its own verdict. */
+  note?: string;
+};
+
 export type GateResult =
-  | { ok: true }
+  | {
+      ok: true;
+      /**
+       * Everything the command printed, "" when it printed nothing. Its last
+       * line is shown and the rest kept in a file: on consumer-b three slices
+       * in one day ran an 11-minute suite again after a green run, because
+       * nothing said that it had run or how many tests it had. Leave it out
+       * when the gate ran no command.
+       */
+      output?: string;
+      /** What the output alone does not say, shown before its last line. */
+      note?: string;
+    }
   | {
       ok: false;
       /** One line, printed after "✗ #n not landed —". */
@@ -204,7 +237,7 @@ export function exitCode(cmd: string[], opts: GateOptions = {}): Gate {
     ...atCommitOf(opts),
     run(ctx) {
       const { ok, out } = ctx.exec(cmd, ctx.worktree);
-      if (ok) return { ok: true };
+      if (ok) return { ok: true, output: out };
       return {
         ok: false,
         why: withHint(`\`${name}\` failed`, opts.hint),
@@ -235,9 +268,11 @@ export function exitCodeOverFiles(cmd: string[], opts: GateOptions = {}): Gate {
       const files = ctx.changedFiles.filter((f) =>
         existsSync(join(ctx.worktree, f)),
       );
-      if (files.length === 0) return { ok: true };
+      if (files.length === 0) {
+        return { ok: true, note: "not run, no changed file is left to check" };
+      }
       const { ok, out } = ctx.exec([...cmd, ...files], ctx.worktree);
-      if (ok) return { ok: true };
+      if (ok) return { ok: true, output: out };
       return {
         ok: false,
         why: withHint(`\`${name}\` failed on the changed files`, opts.hint),
@@ -341,7 +376,16 @@ export function baselineDiff(opts: BaselineDiffOptions): Gate {
         };
       }
       const introduced = multisetDifference(baseline.errors, candidate.errors);
-      if (introduced.length === 0) return { ok: true };
+      if (introduced.length === 0) {
+        // The last line of a run with standing debt is often one of its errors,
+        // which beside a ✓ needs saying.
+        const standing = candidate.errors.length;
+        return {
+          ok: true,
+          output: candidate.out,
+          ...(standing ? { note: `${standing} known error(s), none new` } : {}),
+        };
+      }
       return {
         ok: false,
         why: withHint(
@@ -718,6 +762,60 @@ export function gateApplies(gate: Gate, changedFiles: string[]): boolean {
   return changedFiles.some(ignores(gate.when));
 }
 
+/** `text` on one line, cut to `max` characters. */
+const oneLine = (text: string, max: number): string => {
+  const chars = [...text.replace(/\s+/g, " ").trim()];
+  return chars.length > max
+    ? `${chars.slice(0, max - 1).join("")}…`
+    : chars.join("");
+};
+
+/**
+ * A gate's name as the log shows it. The shapes name a gate after its command,
+ * so it says what ran; a `bash -c` script can be longer than a line.
+ */
+export const gateLabel = (name: string): string => `\`${oneLine(name, 80)}\``;
+
+/** `0.4s`, `41s`, `9m1s`: a gate takes anything from an instant to an hour. */
+const took = (ms: number): string => {
+  if (ms < 9950) return `${(ms / 1000).toFixed(1)}s`;
+  const s = Math.round(ms / 1000);
+  const m = Math.floor(s / 60);
+  if (!m) return `${s}s`;
+  return s % 60 ? `${m}m${s % 60}s` : `${m}m`;
+};
+
+/**
+ * The last line with something on it, as a person would see it: without color
+ * codes, and of a progress line that redraws itself only the last state.
+ */
+const lastLine = (output: string): string | undefined =>
+  stripVTControlCharacters(output)
+    .split(/[\r\n]+/)
+    .filter((l) => l.trim())
+    .at(-1);
+
+/**
+ * One gate's line in the log:
+ *
+ *   ✓ `uv run pytest` — 9m1s: 1423 passed in 541.20s
+ *
+ * A red gate gets its name and duration only; what it printed follows at the
+ * end of the run, with its hint.
+ */
+export function gateLine(end: GateEnd): string {
+  const last = end.output === undefined ? undefined : lastLine(end.output);
+  const facts = [
+    took(end.ms),
+    ...(end.retry ? [`on retry ${end.retry}`] : []),
+    ...(end.note ? [end.note] : []),
+    ...(end.output !== undefined && last === undefined ? ["no output"] : []),
+  ].join(", ");
+  return `${end.ok ? "✓" : "✗"} ${gateLabel(end.gate)} — ${facts}${
+    last === undefined ? "" : `: ${oneLine(last, 120)}`
+  }`;
+}
+
 /**
  * Run the gates in order and stop at the first failure.
  *
@@ -799,10 +897,15 @@ export function runGates(gates: Gate[], ctx: GateContext): GatesResult {
       continue;
     }
     const retries = Math.max(0, Math.floor(gate.retries ?? 0));
+    const started = Date.now();
     for (let attempt = 0; ; attempt++) {
       const result = gate.run(ctx);
+      const ms = Date.now() - started;
+      const ended = (end: Pick<GateEnd, "ok" | "output" | "note">) =>
+        ctx.onGateEnd?.({ gate: gate.name, ms, retry: attempt, ...end });
       const after = dirtyPaths(ctx);
       if (after === null) {
+        ended({ ok: false });
         return stop({ gate: gate.name, why: unreadable(ctx.worktree) });
       }
       const wrote = [
@@ -810,6 +913,7 @@ export function runGates(gates: Gate[], ctx: GateContext): GatesResult {
         ...before.filter((l) => !after.includes(l)),
       ];
       if (wrote.length) {
+        ended({ ok: false });
         return stop({
           gate: gate.name,
           why: `gate \`${gate.name}\` modified the worktree — gates must be read-only (scripts/slice-gates.ts). Revert it, then fix the gate.`,
@@ -817,12 +921,17 @@ export function runGates(gates: Gate[], ctx: GateContext): GatesResult {
         });
       }
       if (result.ok) {
+        ended(result);
         if (attempt > 0) flaky.push({ gate: gate.name, retry: attempt });
         break;
       }
       // A gate that could not judge is not flaky: retrying CI that never
       // started pushes and waits again for the same answer.
       if (attempt >= retries || result.unavailable) {
+        ended({
+          ok: false,
+          ...(result.unavailable ? { note: "could not judge" } : {}),
+        });
         const failure: GateFailure = {
           gate: gate.name,
           why: attempt

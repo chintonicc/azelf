@@ -4943,6 +4943,115 @@ describe("a red gate's whole output", () => {
   });
 });
 
+describe("a green gate says what ran", () => {
+  const SUITE = "echo '$ runner' >&2; echo one; echo '12 passed in 0.1s'; echo";
+  /** #40 with one change, and these scripts as its gates. */
+  const withGates = (scripts: string[], extra = {}) => {
+    const fx = makeConsumer({ worktrees: [40], gate: ["true"], ...extra });
+    c = fx;
+    commitIn(fx.wt(40), "a.txt", "a\n", "feat: a");
+    setGates(fx, scripts);
+    return fx;
+  };
+  const setGates = (fx: Consumer, scripts: string[]) => {
+    const config = join(fx.main, "slice.config.ts");
+    const gates = scripts.map(
+      (s) => `exitCode(["bash", "-c", ${JSON.stringify(s)}])`,
+    );
+    writeFileSync(
+      config,
+      readFileSync(config, "utf8").replace(
+        /gates: \[.*\],/,
+        () => `gates: [${gates.join(", ")}],`,
+      ),
+    );
+  };
+  const logOf = (fx: Consumer) =>
+    join(fx.wt(40), ".slice-reviews", "last-gates-green.log");
+  const SUITE_LINE =
+    /^ {4}✓ `bash -c echo '\$ runner' >&2; .*` — \d+\.\ds: 12 passed in 0\.1s$/m;
+
+  it("names the gates at the start, prints a line for each, and keeps the output", () => {
+    const fx = withGates([SUITE, "true"]);
+    const r = runDispatcher(fx, ["--gates", "40"]);
+
+    expect(r.code, r.out).toBe(0);
+    expect(r.out).toMatch(
+      /running 2 gate\(s\) for #40 \(1 files\): `bash -c echo .*`, `bash -c true` …/,
+    );
+    expect(r.out).toMatch(SUITE_LINE);
+    expect(r.out).toMatch(/^ {4}✓ `bash -c true` — \d+\.\ds, no output$/m);
+    expect(r.out).toContain(`  output of the green gates: ${logOf(fx)}\n`);
+    // In the order it was written, stderr included, each gate under its name.
+    expect(readFileSync(logOf(fx), "utf8")).toBe(
+      `── \`bash -c ${SUITE}\`\n$ runner\none\n12 passed in 0.1s\n\n── \`bash -c true\`\n(no output)\n`,
+    );
+    expect(git(fx.wt(40), "status", "--porcelain")).toBe("");
+  });
+
+  it("the next run overwrites it, and one with nothing to keep removes it", () => {
+    const fx = withGates(["echo first"]);
+    runDispatcher(fx, ["--gates", "40"]);
+    setGates(fx, ["echo second"]);
+    runDispatcher(fx, ["--gates", "40"]);
+    const log = readFileSync(logOf(fx), "utf8");
+    expect(log).toContain("second");
+    expect(log).not.toContain("first");
+
+    setGates(fx, ["true"]);
+    const r = runDispatcher(fx, ["--gates", "40"]);
+    expect(r.out).not.toContain("output of the green gates");
+    expect(existsSync(logOf(fx))).toBe(false);
+  });
+
+  it("keeps the green gates' output beside a red one", () => {
+    const fx = withGates(["echo fine", "echo boom; exit 1"]);
+    const r = runDispatcher(fx, ["--gates", "40"]);
+
+    expect(r.code).toBe(1);
+    expect(r.out).toMatch(/✗ `bash -c echo boom; exit 1` — \d+\.\ds$/m);
+    expect(r.out).toContain(`output of the green gates: ${logOf(fx)}`);
+    expect(readFileSync(logOf(fx), "utf8")).toBe(
+      "── `bash -c echo fine`\nfine\n",
+    );
+  });
+
+  it("writes nothing where git does not ignore it", () => {
+    const fx = withGates(["echo fine"]);
+    const exclude = join(fx.main, ".git", "info", "exclude");
+    writeFileSync(
+      exclude,
+      readFileSync(exclude, "utf8").replace(".slice-reviews/\n", ""),
+    );
+    const r = runDispatcher(fx, ["--gates", "40"]);
+
+    expect(r.code, r.out).toBe(0);
+    expect(r.out).not.toContain("output of the green gates");
+    expect(existsSync(logOf(fx))).toBe(false);
+  });
+
+  it("prints the same lines at the land", () => {
+    const fx = withGates([SUITE], { remote: true, agent: ["true"] });
+    sh(fx.wt(40), "./scripts/slice-done.sh");
+    const r = runDispatcher(fx, [
+      "--auto",
+      "--once",
+      "-y",
+      "--no-review",
+      "40",
+    ]);
+
+    expect(r.out).toMatch(SUITE_LINE);
+    expect(r.out).toContain(
+      `  output of the green gates: ${logOf(
+        fx,
+      )} (until the land removes the worktree)\n`,
+    );
+    expect(r.out).toContain("landing #40");
+    expect(git(fx.main, "log", "--format=%s", "-1")).toBe("feat: a");
+  });
+});
+
 describe("--gates --keep-going", () => {
   const FIRST =
     'echo FIRST-RED; for i in $(seq 40); do echo "row $i"; done; exit 1';
@@ -4972,7 +5081,10 @@ describe("--gates --keep-going", () => {
     const r = runDispatcher(fx, ["--gates", "40"]);
 
     expect(r.code).toBe(1);
-    expect(r.out).not.toContain("SECOND-RED");
+    // Named in the start line, and not run.
+    expect(r.out).toContain("running 2 gate(s) for #40");
+    expect(r.out).not.toContain("✗ `bash -c echo SECOND-RED");
+    expect(r.out).not.toMatch(/^ *SECOND-RED$/m);
     expect(readFileSync(logOf(fx), "utf8")).not.toContain("SECOND-RED");
   });
 
@@ -6401,7 +6513,7 @@ describe("a gate scoped by path", () => {
 
     expect(r.code).toBe(0);
     expect(r.out).toContain(
-      "  running 1 gate(s) for #40 (1 files) …\n    still waiting\n",
+      "  running 1 gate(s) for #40 (1 files): `slow` …\n    still waiting\n    ✓ `slow` — 0.0s\n",
     );
   });
 
@@ -6839,7 +6951,7 @@ describe("azelf gates — the gates from inside the worktree", () => {
 
     expect(r.code, r.out).toBe(0);
     expect(r.out).toContain(
-      "  skipped `CI: Tests` — it judges the pushed commit, and runs at the land\n  running 1 gate(s) for #40 (1 files) …\n",
+      "  skipped `CI: Tests` — it judges the pushed commit, and runs at the land\n  running 1 gate(s) for #40 (1 files): `bash -c touch ../gate-ran` …\n",
     );
     expect(r.out).toContain("✓ #40 passes every gate");
     expect(r.out).not.toContain("CI ran");

@@ -95,6 +95,11 @@ or `$AZELF_DIR/scripts/slice-gates.sh` where azelf runs from a checkout.
 The dispatcher re-runs them all, so the only thing you gain by guessing is a failed
 land. Run them, read the output, fix what you broke.
 
+Each gate prints a line when it ends: what ran, how long, and the last line of its
+output, usually the number of tests. The whole output of the green ones is in the file
+named at the end. A gate with a `✓` there has run: do not run its command again to be
+sure, or to get a number for your report.
+
 If the gates may take longer than a foreground command is allowed to (often ten
 minutes), start `slice-gates.sh` in the background and wait for it to end. A foreground
 command that hits the limit may go on in the background: wait for that one. Never start

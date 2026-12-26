@@ -741,7 +741,7 @@ counts as changed. A slice that touches none of them skips the gate, and says so
 
 ```
   skipped `bun run test:native` — #142 touches none of ios/**, scripts/encode-verify.swift
-  running 2 gate(s) for #142 (3 files) …
+  running 2 gate(s) for #142 (3 files): `bun run test`, `bunx tsc --noEmit` …
 ```
 
 Every shape but `ciRuns` also takes `atCommit`. The gate then runs after each commit a
@@ -767,6 +767,23 @@ committed, not files in progress. A red one prints after the commit:
 
 A config without an `atCommit` gate pays nothing for it. The config refuses `atCommit`
 on a gate that is `landOnly` (`ciRuns`): that one judges a push.
+
+Each gate gets a line as it ends, by hand and at a land: its name (the command it runs, or
+the workflows it waits for), how long it took with its retries, and for a green one the
+last line its command printed.
+
+```
+  running 2 gate(s) for #142 (3 files): `uv run pytest`, `uvx ruff check` …
+    ✓ `uv run pytest` — 9m1s: 1423 passed in 541.20s
+    ✓ `uvx ruff check` — 0.4s: All checks passed!
+  output of the green gates: /…/shop-ticket-142/.slice-reviews/last-gates-green.log
+```
+
+The whole output of the green gates is in that file, each under its name, until the next
+run overwrites it. So a number from the suite is a look and not a second run. A land
+removes it with the worktree. Like every file azelf puts in a worktree, it is written only
+where git ignores it. A gate of your own gets the same by returning what it printed:
+`{ ok: true, output }`.
 
 A red gate shows its last ten lines. When that is not all of it, the whole output goes to
 `.slice-reviews/last-gate.log` in the worktree, and the red line names the file, so a runner
@@ -808,7 +825,8 @@ gates: [
   workflow's state, not every look:
 
   ```
-    running 2 gate(s) for #40 (3 files) …
+    running 2 gate(s) for #40 (3 files): `bun run test`, `CI: Tests, Docker-Gate` …
+      ✓ `bun run test` — 41s: Duration  40.12s
       CI: pushed a1b2c3d as azelf-ci/ticket-40-a1b2c3d4e5f6 — waiting for `Tests`, `Docker-Gate`, at most 45 minutes
       CI: `Tests` running, `Docker-Gate` running (after 40s)
       CI: `Tests` running, `Docker-Gate` passed (after 1m20s)
