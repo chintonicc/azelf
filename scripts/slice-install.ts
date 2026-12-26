@@ -125,3 +125,13 @@ export function installFor(
 
 /** `npm ci`, for a message. */
 export const installName = (argv: string[]): string => argv.join(" ");
+
+/**
+ * What slice-install-run.ts exits with when the install ran out of time, the
+ * code `timeout` uses. Here and not there, because that file runs when loaded.
+ */
+export const INSTALL_TIMED_OUT = 124;
+
+/** `10 minutes`, for a message. */
+export const minutesText = (n: number): string =>
+  `${n} minute${n === 1 ? "" : "s"}`;

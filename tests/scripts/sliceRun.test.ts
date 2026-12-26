@@ -564,8 +564,8 @@ describe("a rebase that brings new dependencies", () => {
    * decides the command. `npm` is a fake on PATH that logs its argv, or fails,
    * so the test needs neither npm nor a registry.
    */
-  const npmRepo = (npm: string) => {
-    const { log } = prep("");
+  const npmRepo = (npm: string, configExtra?: string) => {
+    const { log } = prep("", configExtra);
     const bin = join(c!.root, "bin");
     mkdirSync(bin);
     writeFileSync(
@@ -611,6 +611,29 @@ describe("a rebase that brings new dependencies", () => {
     expect(r.out).not.toContain("bun install");
     expect(r.out).toContain("npm ERR! lockfile out of sync");
     expect(read(log)).toBe("");
+    expect(git(c!.main, "log", "-1", "--format=%s")).toBe("chore: a lockfile");
+  });
+
+  it("parks a slice whose install hangs, after one limit, and runs no gate", () => {
+    const { log, env } = npmRepo(
+      "sleep 600 & wait",
+      "installTimeoutMinutes: 0.02,",
+    );
+
+    const r = runDispatcher(
+      c!,
+      ["--auto", "--once", "-y", "--no-review", "40"],
+      { env },
+    );
+
+    expect(
+      r.out.match(/'npm ci' was still running after 0\.02 minutes/g),
+    ).toHaveLength(1);
+    expect(r.out).toContain(
+      "npm ci was stopped after the rebase: still running after 0.02 minutes (installTimeoutMinutes) — run npm ci in the worktree, and azelf retry 40",
+    );
+    expect(read(log)).toBe("");
+    expect(existsSync(c!.wt(40))).toBe(true);
     expect(git(c!.main, "log", "-1", "--format=%s")).toBe("chore: a lockfile");
   });
 

@@ -64,6 +64,22 @@ export type SliceConfig = {
    */
   install?: string[];
   /**
+   * Minutes the install step may take, at the prep and after a rebase, before
+   * it is stopped together with the processes it started. Optional; 10 when
+   * left out, `0` sets no limit.
+   *
+   * On consumer-a `bun install` sat for 30 minutes on a stalled registry
+   * connection. The prep runs inside the dispatcher's round, so the whole run
+   * stood still and said nothing; the next install took 3 seconds. At the prep
+   * a timeout is said and the install tried once more, with the same limit; a
+   * second one fails the prep. After a rebase one timeout parks the slice, as a
+   * failed install does. An install that fails by itself is never tried again.
+   *
+   * Set it above your slowest honest install, a cold cache included. With a
+   * limit the install has no terminal to ask on (an ssh passphrase, say).
+   */
+  installTimeoutMinutes?: number;
+  /**
    * A command run after every land, in the main checkout, as the last step of
    * slice-land.sh: after the push, the close and the cleanup, and while the
    * land lock is still held, so the next land waits for it. It gets

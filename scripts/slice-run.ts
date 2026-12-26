@@ -94,6 +94,7 @@ import {
   branchFor,
   config,
   configPath,
+  installTimeoutMinutes,
   isTicketId,
   launcher as configuredLauncher,
   minFreeDiskGb,
@@ -128,7 +129,13 @@ import {
   locks,
   releaseCommand,
 } from "./slice-hold";
-import { INSTALL_MANIFESTS, installFor, installName } from "./slice-install";
+import {
+  INSTALL_MANIFESTS,
+  INSTALL_TIMED_OUT,
+  installFor,
+  installName,
+  minutesText,
+} from "./slice-install";
 // The launcher is picked below, in the launching section; `manual` is
 // imported here because it is the fallback as well as the default.
 import { type Launcher, type Session, manual } from "./slice-launcher";
@@ -5793,6 +5800,10 @@ here, covers them all. To start one by hand:
 /** Resolver passes one land attempt gets when the base moves under it. */
 const RESOLVE_PASSES = 2;
 
+const INSTALL_SCRIPT = fileURLToPath(
+  new URL("./slice-install-run.ts", import.meta.url),
+);
+
 /** Slices whose install after a rebase failed, and the manifests that moved. */
 const reinstallOwed = new Map<TicketId, string[]>();
 
@@ -5805,11 +5816,15 @@ const reinstallOwed = new Map<TicketId, string[]>();
  * package). Only what the BASE moved counts: the slice's own manifest changes
  * were installed by its session.
  *
- * False only when the install itself failed. The slice is then owed an
- * install: its retry finds the branch already rebased, and would otherwise run
- * the gates against the stale one.
+ * `true`, or the reason to park when the install itself failed or ran out of
+ * time (`installTimeoutMinutes`; not tried twice here, a retry of the slice
+ * does that). The slice is then owed an install: its retry finds the branch
+ * already rebased, and would otherwise run the gates against the stale one.
  */
-function reinstallAfterRebase(id: TicketId, before: string | null): boolean {
+function reinstallAfterRebase(
+  id: TicketId,
+  before: string | null,
+): true | string {
   const after = mergeBase(id);
   let names = reinstallOwed.get(id);
   if (before && after && before !== after) {
@@ -5839,15 +5854,23 @@ function reinstallAfterRebase(id: TicketId, before: string | null): boolean {
     reinstallOwed.delete(id);
     return true;
   }
+  const name = installName(install.argv);
   console.log(
     `  ${ref(id)}: the rebase brought a new ${names.join(
       ", ",
-    )} — reinstalling in its worktree (${installName(install.argv)}) …`,
+    )} — reinstalling in its worktree (${name}) …`,
   );
-  const { ok, out } = run(install.argv, {
-    cwd: worktreeFor(id),
-    allowFail: true,
-  });
+  const { ok, out, status } = run(
+    [
+      process.execPath,
+      INSTALL_SCRIPT,
+      worktreeFor(id),
+      String(installTimeoutMinutes),
+      "1",
+      ...install.argv,
+    ],
+    { cwd: ownRoot, allowFail: true },
+  );
   if (ok) {
     reinstallOwed.delete(id);
     return true;
@@ -5856,7 +5879,11 @@ function reinstallAfterRebase(id: TicketId, before: string | null): boolean {
   for (const line of out.split("\n").slice(-8)) {
     console.log(`     ${line}`);
   }
-  return false;
+  return status === INSTALL_TIMED_OUT
+    ? `${name} was stopped after the rebase: still running after ${minutesText(
+        installTimeoutMinutes,
+      )} (installTimeoutMinutes) — run ${name} in the worktree, and azelf retry ${id}`
+    : `${name} failed after the rebase (the lockfile may not match package.json) — run ${name} in the worktree, commit the lockfile if it changed, and azelf retry ${id}`;
 }
 
 /** Slices with `refresh` steps owed from a step that failed, by step index. */
@@ -6062,16 +6089,8 @@ function tryLand(t: Ticket, opts: { force?: boolean } = {}): boolean {
       }
       resolved = true;
     }
-    if (!reinstallAfterRebase(t.id, baseBefore)) {
-      const failed = installName(
-        installFor(config.install, worktreeFor(t.id), "reinstall").argv,
-      );
-      return park(
-        t,
-        "gates",
-        `${failed} failed after the rebase (the lockfile may not match package.json) — run ${failed} in the worktree, commit the lockfile if it changed, and azelf retry ${t.id}`,
-      );
-    }
+    const reinstalled = reinstallAfterRebase(t.id, baseBefore);
+    if (reinstalled !== true) return park(t, "gates", reinstalled);
     const refreshed = refreshAfterRebase(t.id, baseBefore);
     if (refreshed !== true) return park(t, "gates", refreshed);
     // A branch the base already contains did not fail a gate: it landed

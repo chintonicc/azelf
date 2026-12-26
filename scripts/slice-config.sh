@@ -29,6 +29,7 @@
 #   SLICE_AZELF_FILES[] (the shims and agent files init writes; the prep copies
 #     each one the main checkout has untracked and the worktree lacks)
 #   SLICE_INSTALL[] SLICE_INSTALL_WHY (the prep's install step, and why)
+#   SLICE_INSTALL_TIMEOUT_MINUTES (the limit of one install; `0` is none)
 #   SLICE_AFTER_LAND[] (slice-land.sh's last step; empty when none)
 #   SLICE_HAS_AT_COMMIT_GATES (`1` when a gate is `atCommit`, else empty)
 #

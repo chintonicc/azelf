@@ -437,6 +437,14 @@ function validate(c: SliceConfig): SliceConfig {
       );
     }
   }
+  if (
+    c.installTimeoutMinutes !== undefined &&
+    !(Number.isFinite(c.installTimeoutMinutes) && c.installTimeoutMinutes >= 0)
+  ) {
+    bad(
+      "installTimeoutMinutes must be a number of minutes, 0 or more — 0 sets no limit",
+    );
+  }
   if (c.afterLand !== undefined) {
     if (
       !Array.isArray(c.afterLand) ||
@@ -636,6 +644,8 @@ export const reviewReadDirs: string[] = (config.reviewReadDirs ?? []).map((d) =>
 );
 /** Minutes without a sign of work before a session is quiet, or 30; 0 is off. */
 export const quietAfterMinutes: number = config.quietAfterMinutes ?? 30;
+/** Minutes one run of the install step may take, or 10; 0 is no limit. */
+export const installTimeoutMinutes: number = config.installTimeoutMinutes ?? 10;
 
 /** Is this argument a ticket id, by the tracker's own definition? */
 export const isTicketId = (s: string): boolean =>
@@ -725,6 +735,7 @@ export function shellAssignments(): string {
     shArray("SLICE_AZELF_FILES", azelfFiles()),
     shArray("SLICE_INSTALL", install.argv),
     `SLICE_INSTALL_WHY=${shq(install.why)}`,
+    `SLICE_INSTALL_TIMEOUT_MINUTES=${shq(String(installTimeoutMinutes))}`,
     shArray("SLICE_AFTER_LAND", config.afterLand ?? []),
     // Whether session-commit.sh asks for the `atCommit` gates after a commit:
     // `1` or empty. Without one, a commit starts no second bun.

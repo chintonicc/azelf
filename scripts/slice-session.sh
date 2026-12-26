@@ -452,8 +452,13 @@ fi
 # package.json lost every session to it, while an npm repo got a bun.lock it
 # did not track. An EMPTY array is "nothing to install", said on purpose, and
 # the reason is printed so a worktree with no node_modules is not a mystery.
+#
+# Under a time limit, and tried twice when the limit is what ended it: an
+# install that hangs holds the dispatcher's whole round. slice-install-run.ts
+# has the limit, the retry and why it is started in azelf's own directory.
 if [[ ${#SLICE_INSTALL[@]} -gt 0 ]]; then
-  if ! (cd "$worktree_path" && "${SLICE_INSTALL[@]}"); then
+  if ! (cd "$SLICE_AZELF_DIR" && bun scripts/slice-install-run.ts \
+    "$worktree_path" "$SLICE_INSTALL_TIMEOUT_MINUTES" 2 "${SLICE_INSTALL[@]}"); then
     echo "error: '${SLICE_INSTALL[*]}' failed in the new worktree." >&2
     exit 1
   fi

@@ -1,4 +1,11 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -8,6 +15,15 @@ import {
   installName,
 } from "@/scripts/slice-install";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { WAIT_LIMIT_MS } from "../limits";
+import {
+  AZELF,
+  type Consumer,
+  git,
+  makeConsumer,
+  runDispatcher,
+  shResult,
+} from "./fixture";
 
 let dir: string;
 beforeEach(() => {
@@ -119,5 +135,163 @@ describe("what makes an install stale", () => {
 
   it("names a command the way a message reads it", () => {
     expect(installName(["npm", "ci"])).toBe("npm ci");
+  });
+});
+
+/**
+ * A hung install held the dispatcher's whole round for 30 minutes on
+ * consumer-a, and said nothing. The installs here are bash one-liners that log
+ * each start and, when they hang, the pid of the child they hang on.
+ */
+describe("the time limit on the install", () => {
+  let c: Consumer | undefined;
+  afterEach(() => {
+    if (c) rmSync(c.root, { recursive: true, force: true });
+    c = undefined;
+  });
+
+  const starts = () => readFileSync(join(dir, "starts"), "utf8");
+  const LOG = () => `echo start >> '${dir}/starts'`;
+  /** Hangs on a child of its own, which is what a stalled postinstall is. */
+  const HANG = () => `sleep 600 & echo $! > '${dir}/child'; wait`;
+  const running = (pid: number) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const childPid = () => Number(readFileSync(join(dir, "child"), "utf8"));
+
+  /** A consumer whose install is `script`; `limit` goes into its config. */
+  const consumer = (script: string, limit = "") =>
+    makeConsumer({
+      remote: true,
+      agent: ["true"],
+      configExtra: `install: ${JSON.stringify([
+        "bash",
+        "-c",
+        script,
+      ])}, ${limit}`,
+    });
+  const prep = (fx: Consumer) =>
+    shResult(fx.main, "./scripts/slice-session.sh 40 --prep-only");
+
+  it("stops a hung install with its child, says so, and goes on when the retry works", () => {
+    // The limit is also what the second install has to finish in, on a busy
+    // machine, so this one is not as short as it could be.
+    c = consumer(
+      `${LOG()}; [ $(wc -l < '${dir}/starts') -gt 1 ] && exit 0; ${HANG()}`,
+      "installTimeoutMinutes: 0.2,",
+    );
+
+    const r = prep(c);
+
+    expect(r.out).toMatch(
+      /warning: 'bash -c .*' was still running after 0\.2 minutes \(installTimeoutMinutes\) — stopped it and its child processes, trying once more …/,
+    );
+    expect(r.out).toContain("✓ dependencies installed (bash -c ");
+    expect(r.ok).toBe(true);
+    expect(starts()).toBe("start\nstart\n");
+    expect(running(childPid())).toBe(false);
+    expect(existsSync(c.wt(40))).toBe(true);
+  });
+
+  it("fails the prep on the second timeout, and leaves no worktree", () => {
+    c = consumer(HANG(), "installTimeoutMinutes: 0.02,");
+
+    const r = runDispatcher(c, ["--once", "-y", "40"]);
+
+    expect(r.out.match(/was still running after 0\.02 minutes/g)).toHaveLength(
+      2,
+    );
+    expect(r.out).toContain(
+      "stopped it and its child processes, for the second time",
+    );
+    expect(r.out).toContain("failed in the new worktree.");
+    expect(r.out).toContain("! #40 failed to prep — skipping this round");
+    expect(r.out).toContain("removed the half-prepped worktree for #40");
+    expect(existsSync(c.wt(40))).toBe(false);
+    expect(git(c.main, "worktree", "list")).not.toContain("ticket-40");
+  });
+
+  it("does not try an install again that failed by itself", () => {
+    c = consumer(`${LOG()}; echo no such package >&2; exit 7`);
+
+    const r = prep(c);
+
+    expect(r.ok).toBe(false);
+    expect(starts()).toBe("start\n");
+    expect(r.out).toContain("no such package");
+    expect(r.out).toContain("failed in the new worktree.");
+    expect(r.out).not.toContain("still running");
+  });
+
+  it("sets no limit with 0", () => {
+    c = consumer(`${LOG()}; sleep 2`, "installTimeoutMinutes: 0,");
+
+    const r = prep(c);
+
+    expect(r.out).not.toContain("still running");
+    expect(r.ok).toBe(true);
+    expect(starts()).toBe("start\n");
+  });
+
+  it("is 10 minutes when left out, and refuses what is not a number of minutes", () => {
+    c = consumer("true");
+    const limit = (fx: Consumer) =>
+      shResult(
+        fx.main,
+        'source scripts/slice-config.sh; echo "limit $SLICE_INSTALL_TIMEOUT_MINUTES"',
+      );
+    expect(limit(c).out).toContain("limit 10\n");
+
+    const config = join(c.main, "slice.config.ts");
+    const text = readFileSync(config, "utf8");
+    for (const bad of ["-1", "Number.NaN", "'10' as never"]) {
+      writeFileSync(
+        config,
+        text.replace("install: [", `installTimeoutMinutes: ${bad}, install: [`),
+      );
+      const r = limit(c);
+      expect(r.ok, bad).toBe(false);
+      expect(r.out).toContain(
+        "installTimeoutMinutes must be a number of minutes, 0 or more",
+      );
+    }
+  });
+
+  /**
+   * The install leads a process group of its own, so the terminal's Ctrl-C no
+   * longer reaches it. The child here ignores the signal, as well.
+   */
+  it("takes the install with it when it is stopped itself, and ends of the same signal", async () => {
+    const p = spawn(
+      "bun",
+      [
+        join(AZELF, "scripts", "slice-install-run.ts"),
+        dir,
+        "10",
+        "2",
+        "bash",
+        "-c",
+        `trap '' INT; ${LOG()}; ${HANG()}`,
+      ],
+      { stdio: "ignore" },
+    );
+    const ended = new Promise((r) => p.on("exit", (_, signal) => r(signal)));
+    const end = Date.now() + WAIT_LIMIT_MS;
+    const child = join(dir, "child");
+    while (!existsSync(child) || !readFileSync(child, "utf8").trim()) {
+      if (Date.now() > end) throw new Error("the install never started");
+      await new Promise((r) => setTimeout(r, 50));
+    }
+
+    p.kill("SIGINT");
+
+    expect(await ended).toBe("SIGINT");
+    expect(running(childPid())).toBe(false);
+    expect(starts()).toBe("start\n");
   });
 });

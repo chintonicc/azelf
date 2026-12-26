@@ -605,6 +605,7 @@ export default {
 | `humanLabel` | `string?` | tracker label on tickets only a person can do. They are never dispatched, even when named, and they hold their dependents until closed. `init` writes `ready-for-human` |
 | `provisionCopy` | `string[]` | gitignored files copied into each new worktree. An untracked `slice.config.ts` belongs here only if sessions are to read it; the shims read it from the main checkout, so `./scripts/slice-gates.sh` and the DB lock work without. The shims and agent files `init` writes need not be listed: the prep copies those by its own list |
 | `install` | `string[]?` | the command that installs a worktree's dependencies, after a prep and after a rebase that moved a manifest. Left out, the lockfile decides: `bun.lock` → `bun install`, `pnpm-lock.yaml` → `pnpm install --frozen-lockfile`, `yarn.lock` → `yarn install --frozen-lockfile`, `package-lock.json` → `npm ci`, a `package.json` with no lockfile → `bun install --frozen-lockfile` (writes none), no `package.json` → nothing. `[]` installs nothing |
+| `installTimeoutMinutes` | `number?` | minutes the install step may take before it is stopped with its child processes. At the prep it is then tried once more, and a second timeout fails the prep; after a rebase one timeout parks the slice. An install that fails by itself is not tried again. Default 10, `0` is no limit. With a limit the install has no terminal to ask on (an ssh passphrase) |
 | `afterLand` | `string[]?` | a command run after every land, in the main checkout, under the land lock; a failure stops the landing. See [A check after every land](#a-check-after-every-land) |
 | `afterLandCi` | `{ workflows: string[]; deadlineMinutes?: number }?` | GitHub Actions workflows whose run on the landed SHA is read after each land; a red one stops the landing. See [CI on the base after a land](#ci-on-the-base-after-a-land) |
 | `refresh` | `{ when, run, name? }[]?` | steps run in the worktree after a rebase brought a change to a file matching `when`; what they change is committed on the branch. See [Refreshing after a rebase](#refreshing-after-a-rebase) |
@@ -2345,6 +2346,12 @@ nothing is left running or to land, the run stops, because nothing inside it wil
 space, and prints the command to run again. Free some space, or lower `minFreeDiskGb`,
 and run it. A prep that fails partway, usually for lack of space, removes the worktree
 it created and keeps the branch.
+
+**"… was still running after 10 minutes (installTimeoutMinutes)".**
+The install hung, on a stalled registry connection for one, and was stopped with the
+processes it started. At a prep it is tried once more by itself; the second time the
+prep fails like any other. After a rebase the slice is parked: `azelf retry <ticket>`
+installs again. If your install honestly takes that long, raise `installTimeoutMinutes`.
 
 **You want to fix a slice yourself while the dispatcher runs.**
 Hold it first (`azelf hold <ticket>`), and release it when you are done. Inside a
