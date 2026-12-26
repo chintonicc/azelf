@@ -742,6 +742,35 @@ const dispatcherEnv = (c: Consumer, env: Record<string, string> = {}) => ({
 });
 
 /**
+ * A sleep of the Mac as the dispatcher's clocks show it: the wall clock is
+ * ahead by it, and `performance.now()` is not. Stopping the process shows the
+ * same to a wait between two rounds and to nothing else, since the second clock
+ * goes on. `env` is for the dispatcher, and the file `path` holds how many
+ * milliseconds it has slept so far, written by the test or by a gate.
+ */
+export function sleepingClock(c: Consumer): {
+  env: Record<string, string>;
+  path: string;
+} {
+  const path = join(c.root, "slept-ms");
+  const preload = join(c.root, "sleeping-clock.ts");
+  writeFileSync(
+    preload,
+    `import { readFileSync } from "node:fs";
+const real = Date.now;
+Date.now = () => {
+  let slept = 0;
+  try {
+    slept = Number(readFileSync(${JSON.stringify(path)}, "utf8"));
+  } catch {}
+  return real() + slept;
+};
+`,
+  );
+  return { env: { BUN_OPTIONS: `--preload=${preload}` }, path };
+}
+
+/**
  * One dispatcher run to completion, from the main checkout — `--once` for a
  * single round. Allowed to fail: a run that parks a slice exits 1, and that
  * is often the assertion.

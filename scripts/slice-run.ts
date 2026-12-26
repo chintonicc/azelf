@@ -1981,8 +1981,38 @@ const CUT_OFF_WAIT_MS = 5 * 60_000;
 /** Times a slice is started again after an API error, per run. */
 const CUT_OFF_RESTARTS = 3;
 const cutOffRestarts = new Map<TicketId, number>();
-/** When this run last came back from a sleep, which gave no session any time. */
+/**
+ * When this run last came back from a sleep, which gave no session any time, and
+ * the tracker none to answer in. Never earlier than the wake, and later by as
+ * long as it took to look (`lookForSleep`).
+ */
 let wokeAt = 0;
+
+/**
+ * A wait between rounds this much longer than `--interval` by the wall clock
+ * was a sleep: the Mac's, or this process stopped. Seconds, like
+ * SLICE_HEARTBEAT_SECONDS, so a test can make it small.
+ */
+const sleepGapMs = Number(process.env.SLICE_SLEEP_GAP_SECONDS ?? 60) * 1000;
+
+/** What the wall clock is ahead by, over the clock that stands still in sleep. */
+const wallAhead = (): number => Date.now() - performance.now();
+let lastAhead = wallAhead();
+
+/**
+ * Notice a sleep since the last look, wherever it fell. `noteSleep` sees one in
+ * the wait between two rounds and no other: a land takes as long as its gates
+ * and its review do, and nothing here runs in the meantime that could look at a
+ * clock. `performance.now()` stands still while the Mac sleeps (measured, see
+ * REVIEW_TIMEOUT_MS), so the wall clock has moved ahead of it by the sleep. A
+ * process that was only stopped is not seen here. A wall clock set ahead is
+ * taken for a sleep, and costs some minutes of patience.
+ */
+function lookForSleep(): void {
+  const ahead = wallAhead();
+  if (ahead - lastAhead >= sleepGapMs) wokeAt = Date.now();
+  lastAhead = ahead;
+}
 
 /**
  * Is this slice to be started again because an API error cut its session off?
@@ -2486,13 +2516,16 @@ let outageSince: number | null = null;
 /**
  * What a round's failed reads print: the first round of a streak, the
  * heartbeat while it lasts, and the round it ends. Returns why the run must
- * stop, once every read has failed for `trackerOutageMs`.
+ * stop, once every read has failed for `trackerOutageMs`. A sleep starts that
+ * time again: the Mac was not asking, and right after the wake its own network
+ * is often not back yet.
  */
 function noteUnreadable(
   failed: { id: TicketId; error: string }[],
   allFailed: boolean,
 ): string | null {
-  outageSince = allFailed ? outageSince ?? Date.now() : null;
+  lookForSleep();
+  outageSince = allFailed ? Math.max(outageSince ?? Date.now(), wokeAt) : null;
   if (failed.length === 0) {
     if (unreadableRounds > 0) {
       console.log(
@@ -8579,9 +8612,10 @@ console.log(`── reading the plan from ${tracker.name} ───────�
  *
  * A retried call has already failed for half a minute by the time it throws. So
  * under -y, where nobody is there to run it again, the wait is the mid-run
- * ceiling and a read a minute. A person at the prompt gets the line at once. In
- * both cases the exit is 75, EX_TEMPFAIL as slice-land.sh uses it, and no stack:
- * this is not a bug. Everything else that throws is one, and keeps its stack.
+ * ceiling and a read a minute, and a sleep starts it again, as it does there. A
+ * person at the prompt gets the line at once. In both cases the exit is 75,
+ * EX_TEMPFAIL as slice-land.sh uses it, and no stack: this is not a bug.
+ * Everything else that throws is one, and keeps its stack.
  */
 function loadPlan(
   ids: TicketId[],
@@ -8600,7 +8634,9 @@ function loadPlan(
         .split("\n")[0]
         ?.replace(/ failed:$/, "");
       const line = `tracker unreachable: ${said} (${errorLine(e)})`;
-      if (!assumeYes || Date.now() - since >= trackerOutageMs) {
+      lookForSleep();
+      const waited = Date.now() - Math.max(since, wokeAt);
+      if (!assumeYes || waited >= trackerOutageMs) {
         console.error(`\n  ✗ ${line}`);
         process.exit(75);
       }
@@ -9324,13 +9360,6 @@ function noteBattery(): void {
 noteBattery();
 
 /**
- * A wait between rounds this much longer than `--interval` by the wall clock
- * was a sleep: the Mac's, or this process stopped. Seconds, like
- * SLICE_HEARTBEAT_SECONDS, so a test can make it small.
- */
-const sleepGapMs = Number(process.env.SLICE_SLEEP_GAP_SECONDS ?? 60) * 1000;
-
-/**
  * Say that the wait from `from` to `to` held a sleep, when it did. A sleeping
  * Mac pauses the run and every session in it, and nothing said so: on
  * consumer-b a night of DarkWakes left a log that read as a run doing
@@ -9476,6 +9505,8 @@ try {
       lastLockBlock = "";
     }
     wakeLockWaiters(tickets, holder);
+    // The land above may have been slept through.
+    lookForSleep();
     restartCutOff(tickets);
 
     const up = tickets.filter((t) => t.open && occupied(t.id));

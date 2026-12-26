@@ -53,17 +53,24 @@ const TICK_MS = 250;
  */
 const GAP_MS = 5_000;
 
+/** The longest delay a timer takes. A longer one fires at once. */
+const MAX_TIMER_MS = 2 ** 31 - 1;
+
+type AwakeTime = { ranMs: number; stoppedMs: number };
+
 /**
- * How long this process has run, and how long it was stopped, since now.
+ * How long this process has run, and how long it was stopped, since now. The
+ * clock looks by itself while it is there, which keeps the process alive: end it
+ * with `process.exit`.
  *
  * By the wall clock: `performance.now()` stands still while a Mac sleeps, so it
  * cannot see a gap. A wall clock set back counts as no time at all.
  */
-function awakeClock(gapMs: number) {
+export function awakeClock(gapMs = GAP_MS): () => AwakeTime {
   let last = Date.now();
   let ranMs = 0;
   let stoppedMs = 0;
-  return () => {
+  const look = () => {
     const now = Date.now();
     const since = Math.max(0, now - last);
     last = now;
@@ -75,6 +82,34 @@ function awakeClock(gapMs: number) {
     }
     return { ranMs, stoppedMs };
   };
+  setInterval(look, TICK_MS);
+  return look;
+}
+
+/**
+ * Calls `fn` once this process has run for `ms` more by `look`, and returns what
+ * cancels that. A timer goes on while the Mac sleeps, so when it fires the time
+ * may not be used up: then it is set again, for what is left.
+ */
+export function afterAwake(
+  ms: number,
+  look: () => AwakeTime,
+  fn: (time: AwakeTime) => void,
+): () => void {
+  const until = look().ranMs + ms;
+  let timer: ReturnType<typeof setTimeout>;
+  const wait = (left: number) => {
+    timer = setTimeout(
+      () => {
+        const time = look();
+        if (time.ranMs < until) wait(until - time.ranMs);
+        else fn(time);
+      },
+      Math.min(left, MAX_TIMER_MS),
+    );
+  };
+  wait(ms);
+  return () => clearTimeout(timer);
 }
 
 /**
@@ -123,7 +158,7 @@ function one(
     let killer: ReturnType<typeof setTimeout> | undefined;
     let leftover: ReturnType<typeof setTimeout> | undefined;
     const end = (status: number | null, why: string) => {
-      clearTimeout(timer);
+      cancelLimit();
       clearTimeout(killer);
       clearTimeout(leftover);
       // Looked at here too: after a gap, the command's end can be the first
@@ -142,14 +177,7 @@ function one(
     const letGo = () => {
       leftover ??= setTimeout(() => end(child.exitCode, ""), LEFTOVER_MS);
     };
-    // The timer goes on while the Mac sleeps, so when it fires the limit may
-    // not be used up: then it is set again, for what is left.
-    const onTimer = () => {
-      const time = look();
-      if (time.ranMs < timeoutMs) {
-        timer = setTimeout(onTimer, timeoutMs - time.ranMs);
-        return;
-      }
+    const cancelLimit = afterAwake(timeoutMs, look, (time) => {
       stoppedMs = time.stoppedMs;
       reason = `timed out after ${Math.round(timeoutMs / 1000)} s`;
       if (child.exitCode !== null || child.signalCode !== null) {
@@ -161,8 +189,7 @@ function one(
         child.kill("SIGKILL");
         letGo();
       }, KILL_AFTER_MS);
-    };
-    let timer = setTimeout(onTimer, timeoutMs);
+    });
     child.on("exit", () => {
       if (reason) letGo();
     });
@@ -180,8 +207,7 @@ if (import.meta.main) {
     gapMs?: number;
     commands: string[][];
   };
-  const look = awakeClock(gapMs ?? GAP_MS);
-  setInterval(look, TICK_MS);
+  const look = awakeClock(gapMs);
   Promise.all(commands.map((c) => one(c, cwd, timeoutMs, look))).then(
     (results) => {
       // An exit, not the end of the work: a pipe someone still holds would

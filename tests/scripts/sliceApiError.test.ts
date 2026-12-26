@@ -18,6 +18,7 @@ import {
   git,
   makeConsumer,
   sh,
+  sleepingClock,
   startDispatcher,
 } from "./fixture";
 import { LIMIT, SLEPT, cutOff, jsonl, line } from "./transcripts";
@@ -209,6 +210,44 @@ describe("a session that stopped on an API error, and is left alone or not", () 
     const s = cutOne();
     run(AUTO);
     await d?.until(CUT);
+    await waitFor("the session's end", () => !s.alive());
+  });
+
+  /**
+   * The Mac slept an hour while another slice landed. The error is from a minute
+   * before that, so the session has had one minute, whatever the clock says.
+   */
+  it("is given its five minutes after a sleep during a land", async () => {
+    const s = cutOne({
+      transcript: cutOff(Date.now() - MIN),
+      transcriptAge: 1,
+      consumer: {
+        worktrees: [40, 41],
+        gate: ["bash", "-c", "echo 3600000 > ../slept-ms"],
+      },
+    });
+    const wt = c.wt(41);
+    writeFileSync(join(wt, "b.txt"), "b\n");
+    git(wt, "add", "b.txt");
+    git(wt, "commit", "-qm", "feat: b");
+    sh(wt, "./scripts/slice-done.sh");
+    const clock = sleepingClock(c);
+    d = startDispatcher(c, [...AUTO, "-y", "--interval", "0.2", "40", "41"], {
+      env: {
+        CLAUDE_CONFIG_DIR: join(c.root, "claude"),
+        SLICE_SLEEP_GAP_SECONDS: "600",
+        ...clock.env,
+      },
+    });
+    await d.until("landing #41");
+    await moreRounds(3);
+    expect(existsSync(clock.path)).toBe(true);
+    expect(d.output()).not.toMatch(CUT);
+    expect(s.alive()).toBe(true);
+
+    // And no more than that: six minutes on, awake, it is ended.
+    writeFileSync(clock.path, String(3_600_000 + 6 * MIN));
+    await d.until(CUT);
     await waitFor("the session's end", () => !s.alive());
   });
 

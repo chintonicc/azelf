@@ -181,8 +181,9 @@ describe("the time limit on the install", () => {
 
   it("stops a hung install with its child, says so, and goes on when the retry works", () => {
     // Ten minutes, so a busy machine cannot run the second install into the
-    // limit. The first one is not waited out: its timer, and only that one,
-    // fires once the install hangs on its child.
+    // limit. The first one is not waited out: once the install hangs on its
+    // child, the clock is moved on in steps too short to be a sleep, with a look
+    // at each, and then its timer, and only that one, fires.
     c = consumer(
       `${LOG()}; [ $(wc -l < '${dir}/starts') -gt 1 ] && exit 0; ${HANG()}`,
       "installTimeoutMinutes: 10,",
@@ -193,13 +194,23 @@ describe("the time limit on the install", () => {
       `import { existsSync, readFileSync } from "node:fs";
 const child = ${JSON.stringify(join(dir, "child"))};
 const real = globalThis.setTimeout;
+const realInterval = globalThis.setInterval;
+const realNow = Date.now;
+let ahead = 0;
+Date.now = () => realNow() + ahead;
+let look;
+globalThis.setInterval = ((fn, ...rest) => {
+  look ??= fn;
+  return realInterval(fn, ...rest);
+}) as typeof setInterval;
 let first = process.argv[1]?.endsWith("slice-install-run.ts");
 globalThis.setTimeout = ((fn, ms, ...args) => {
   if (!first || ms !== 600_000) return real(fn, ms, ...args);
   first = false;
-  const poll = setInterval(() => {
+  const poll = realInterval(() => {
     if (!existsSync(child) || !readFileSync(child, "utf8").trim()) return;
     clearInterval(poll);
+    for (; ahead < 600_000; ahead += 4_000) look();
     fn();
   }, 20);
   return poll;
@@ -301,6 +312,72 @@ globalThis.setTimeout = ((fn, ms, ...args) => {
         "installTimeoutMinutes must be a number of minutes, 0 or more",
       );
     }
+  });
+
+  /**
+   * SIGSTOP and SIGCONT stand in for the Mac's sleep, as in slicePar.test.ts: to
+   * the runner and to the install's own process group, both.
+   */
+  describe("while the Mac sleeps", () => {
+    const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
+    async function asleep(script: string, limitMs: number, stopMs: number) {
+      const p = spawn(
+        "bun",
+        [
+          join(AZELF, "scripts", "slice-install-run.ts"),
+          dir,
+          String(limitMs / 60_000),
+          "1",
+          "bash",
+          "-c",
+          `echo $$ > pid.tmp; mv pid.tmp pid; ${script}`,
+        ],
+        { stdio: ["ignore", "ignore", "pipe"] },
+      );
+      let err = "";
+      p.stderr.on("data", (d) => {
+        err += d;
+      });
+      const ended = new Promise((r) => p.on("close", r));
+      const pid = join(dir, "pid");
+      const end = Date.now() + WAIT_LIMIT_MS;
+      while (!existsSync(pid)) {
+        if (Date.now() > end) throw new Error("the install never started");
+        await pause(20);
+      }
+      const all = [p.pid as number, -Number(readFileSync(pid, "utf8"))];
+      try {
+        for (const at of all) process.kill(at, "SIGSTOP");
+        await pause(stopMs);
+        touch("go");
+        for (const at of all) process.kill(at, "SIGCONT");
+        return { code: await ended, err };
+      } finally {
+        for (const at of all) {
+          try {
+            process.kill(at, "SIGKILL");
+          } catch {
+            // It has ended, as it should have.
+          }
+        }
+      }
+    }
+
+    it("a sleep longer than the limit does not end the install", async () => {
+      const r = await asleep(
+        "until [ -f go ]; do sleep 0.1; done; sleep 1",
+        9_000,
+        10_000,
+      );
+      expect(r).toEqual({ code: 0, err: "" });
+    });
+
+    it("one that hangs is still stopped at the limit after a sleep", async () => {
+      const r = await asleep(HANG(), 3_000, 7_000);
+      expect(r.code).toBe(124);
+      expect(r.err).toContain("was still running after 0.05 minutes");
+      expect(running(childPid())).toBe(false);
+    });
   });
 
   /**

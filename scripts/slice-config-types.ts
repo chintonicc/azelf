@@ -69,7 +69,7 @@ export type SliceConfig = {
   /**
    * Minutes the install step may take, at the prep, after a rebase and in
    * `azelf on-base`, before it is stopped together with the processes it started. Optional; 10 when
-   * left out, `0` sets no limit.
+   * left out, `0` sets no limit. Time the Mac slept does not count.
    *
    * On consumer-a `bun install` sat for 30 minutes on a stalled registry
    * connection. The prep runs inside the dispatcher's round, so the whole run

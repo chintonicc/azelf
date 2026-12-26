@@ -31,6 +31,7 @@ import {
   runDispatcher,
   sh,
   shResult,
+  sleepingClock,
   startAzelf,
   startDispatcher,
   startScript,
@@ -380,6 +381,23 @@ describe("a tracker that stops answering", () => {
       expect(r.out).not.toMatch(/^\s+at /m);
     });
 
+    it("under -y starts the wait again after a sleep", async () => {
+      c = makeConsumer({ worktrees: [40] });
+      sessions.push(fakeSession(c, 40));
+      c.trackerDown(true);
+      const clock = sleepingClock(c);
+      d = startDispatcher(c, ["--once", "-y", "40"], {
+        env: { ...clock.env, SLICE_TRACKER_OUTAGE_SECONDS: "20" },
+      });
+      await d.until("— trying again for up to 20 seconds");
+      writeFileSync(clock.path, "3600000");
+      // It reads every five seconds: one more read has failed since.
+      await new Promise((r) => setTimeout(r, 7_000));
+      c.trackerDown(false);
+      await d.until("--once: stopping here.");
+      expect(await d.exited).toBe(0);
+    });
+
     it("without -y says it at once, exit 75", () => {
       c = makeConsumer({ worktrees: [40] });
       c.trackerDown(true);
@@ -389,6 +407,32 @@ describe("a tracker that stops answering", () => {
       expect(r.out).not.toContain("trying again");
       expect(r.out).not.toMatch(/^\s+at /m);
     });
+  });
+
+  it("does not count time the Mac slept towards the ceiling", async () => {
+    c = makeConsumer({ worktrees: [40] });
+    sessions.push(fakeSession(c, 40));
+    const clock = sleepingClock(c);
+    d = startDispatcher(c, ["-y", "--interval", "1", "40"], {
+      env: { ...clock.env, SLICE_SLEEP_GAP_SECONDS: "600" },
+    });
+    await d.until("[round 1] 1 running");
+    c.trackerDown(true);
+    await d.until("couldn't read #40");
+    writeFileSync(clock.path, "3600000");
+    const round = Number(
+      d.output().match(/\[round (\d+)\](?!.*\[round)/s)?.[1],
+    );
+    await d.until(`[round ${round + 3}]`);
+    expect(d.output()).not.toContain("the dispatcher stopped");
+
+    // Awake for the half hour, in steps that are no sleep: it still ends.
+    for (const min of [5, 10, 15, 20, 25, 31]) {
+      writeFileSync(clock.path, String((60 + min) * 60_000));
+      await new Promise((r) => setTimeout(r, 1_500));
+    }
+    await d.until("Fake has not answered for 30 minutes");
+    expect(await d.exited).toBe(1);
   });
 
   it("stops after the outage ceiling, names what is still running, and says how to resume", async () => {

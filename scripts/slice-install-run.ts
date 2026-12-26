@@ -5,9 +5,11 @@
  *
  *   bun slice-install-run.ts <dir> <minutes> <attempts> <command> [<arg> …]
  *
- * `minutes` is the limit of one attempt, `0` for none. Exits with the install's
- * own code, or 124 (`INSTALL_TIMED_OUT`) when the last attempt ran out of time.
- * Only a timeout is tried again: an install that says no says it again.
+ * `minutes` is the limit of one attempt, `0` for none. It counts the time this
+ * process ran, and not time the Mac slept (`afterAwake` in slice-par.ts). Exits
+ * with the install's own code, or 124 (`INSTALL_TIMED_OUT`) when the last
+ * attempt ran out of time. Only a timeout is tried again: an install that says
+ * no says it again.
  *
  * WHY THIS EXISTS
  * ---------------
@@ -38,12 +40,10 @@
 
 import { type ChildProcess, spawn } from "node:child_process";
 import { INSTALL_TIMED_OUT, installName, minutesText } from "./slice-install";
-import { spawnFailure } from "./slice-par";
+import { afterAwake, awakeClock, spawnFailure } from "./slice-par";
 
 /** How long a stopped install gets to end on its own, before SIGKILL. */
 const KILL_AFTER_MS = 5_000;
-/** The longest delay a timer takes. A longer one fires at once. */
-const MAX_TIMER_MS = 2 ** 31 - 1;
 
 const [dir = "", minutesArg, attemptsArg, bin = "", ...args] =
   process.argv.slice(2);
@@ -57,6 +57,7 @@ if (!bin || !(minutes >= 0) || !(attempts >= 1)) {
 }
 const name = installName([bin, ...args]);
 const grouped = minutes > 0;
+const look = awakeClock();
 let child: ChildProcess | undefined;
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
@@ -112,21 +113,18 @@ function attempt(): Promise<number | null> {
       return;
     }
     child = c;
-    const timer = grouped
-      ? setTimeout(
-          () => {
-            timedOut = true;
-            stop("SIGTERM").then(() => resolve(null));
-          },
-          Math.min(minutes * 60_000, MAX_TIMER_MS),
-        )
-      : undefined;
+    const cancelLimit = grouped
+      ? afterAwake(minutes * 60_000, look, () => {
+          timedOut = true;
+          stop("SIGTERM").then(() => resolve(null));
+        })
+      : () => {};
     c.on("error", (e) => {
-      clearTimeout(timer);
+      cancelLimit();
       notStarted(e);
     });
     c.on("exit", (code) => {
-      clearTimeout(timer);
+      cancelLimit();
       // A signal of someone else's is a failure like any other.
       if (!timedOut) resolve(code ?? 1);
     });

@@ -356,8 +356,9 @@ is never called quiet: it gets a reminder of its hold instead.
 during a response, or the connection is lost, Claude Code ends the turn with an error and
 waits at its prompt. On consumer-a one slice lost its turn four times in a day that way.
 The run reads the end of the session's transcript. When the last thing said there is such
-an error, and nothing has moved for five minutes, it ends the session and starts the slice
-again in the same worktree, with its commits and its uncommitted files:
+an error, and nothing has moved for five minutes since then or since the Mac woke, it
+ends the session and starts the slice again in the same worktree, with its commits and
+its uncommitted files:
 
 ```
 [round 12] #95: an API error cut its session off at 21:13 — ending it, to start the slice again (1 of 3 in this run); its commits and uncommitted files stay
@@ -400,7 +401,8 @@ once, and once more when the tracker answers again:
 ```
 
 Only when every read has failed for 30 minutes does the run stop
-(`SLICE_TRACKER_OUTAGE_SECONDS` changes that). A ticket this run landed is never
+(`SLICE_TRACKER_OUTAGE_SECONDS` changes that). When the Mac sleeps, the 30 minutes start
+again at the wake, at the start of a run too. A ticket this run landed is never
 started again, even if the close after its land failed. The dispatcher retries that
 close every round, and a run that ends with it still unconfirmed lists it under
 `landed, not seen closed`.
@@ -670,7 +672,7 @@ export default {
 | `humanLabel` | `string?` | tracker label on tickets only a person can do. They are never dispatched, even when named, and they hold their dependents until closed. `init` writes `ready-for-human` |
 | `provisionCopy` | `string[]` | gitignored files copied into each new worktree. An untracked `slice.config.ts` belongs here only if sessions are to read it; the shims read it from the main checkout, so `./scripts/slice-gates.sh` and the DB lock work without. The shims and agent files `init` writes need not be listed: the prep copies those by its own list |
 | `install` | `string[]?` | the command that installs a worktree's dependencies, after a prep and after a rebase that moved a manifest. Left out, the lockfile decides: `bun.lock` → `bun install`, `pnpm-lock.yaml` → `pnpm install --frozen-lockfile`, `yarn.lock` → `yarn install --frozen-lockfile`, `package-lock.json` → `npm ci`, a `package.json` with no lockfile → `bun install --frozen-lockfile` (writes none), no `package.json` → nothing. `[]` installs nothing |
-| `installTimeoutMinutes` | `number?` | minutes the install step may take before it is stopped with its child processes. At the prep it is then tried once more, and a second timeout fails the prep; after a rebase one timeout parks the slice, and in `azelf on-base` it ends the command. An install that fails by itself is not tried again. Default 10, `0` is no limit. With a limit the install has no terminal to ask on (an ssh passphrase) |
+| `installTimeoutMinutes` | `number?` | minutes the install step may take before it is stopped with its child processes. At the prep it is then tried once more, and a second timeout fails the prep; after a rebase one timeout parks the slice, and in `azelf on-base` it ends the command. An install that fails by itself is not tried again. Default 10, `0` is no limit; time the Mac slept does not count. With a limit the install has no terminal to ask on (an ssh passphrase) |
 | `afterLand` | `string[]?` | a command run after every land, in the main checkout, under the land lock; a failure stops the landing. See [A check after every land](#a-check-after-every-land) |
 | `afterLandCi` | `{ workflows: string[]; deadlineMinutes?: number }?` | GitHub Actions workflows whose run on the landed SHA is read after each land; a red one stops the landing. See [CI on the base after a land](#ci-on-the-base-after-a-land) |
 | `refresh` | `{ when, run, name? }[]?` | steps run in the worktree after a rebase brought a change to a file matching `when`; what they change is committed on the branch. See [Refreshing after a rebase](#refreshing-after-a-rebase) |
