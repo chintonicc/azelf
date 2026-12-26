@@ -231,6 +231,7 @@ export function makeConsumer(opts: {
     "slice-session.sh",
     "slice-gates.sh",
     "slice-on-base.sh",
+    "slice-refresh.sh",
     "slice-push-main.sh",
   ]) {
     writeFileSync(

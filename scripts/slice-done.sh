@@ -263,11 +263,15 @@ if [[ "$merge_status" == "1" && "$merge_first" =~ ^[0-9a-f]{40,64}$ ]]; then
     echo "  the rebase onto $newest_base conflicts, and is left to the land:"
     printf '%s\n' "$conflicts"
   else
+    # By the package's path where `azelf init` has not run since the shim exists.
+    refresh="./scripts/slice-refresh.sh"
+    if [[ ! -e "$refresh" ]]; then refresh="$SLICE_AZELF_DIR/scripts/slice-refresh.sh"; fi
     {
       echo "error: a rebase of $branch onto $newest_base conflicts in:"
       printf '%s\n' "$conflicts"
       echo "       you know this change best, so resolve it here:"
       echo "         git rebase $newest_base     # resolve, git add, git rebase --continue"
+      echo "         $refresh     # installs and regenerates what the base brought; commit what it changed"
       echo "         ./scripts/slice-gates.sh"
       echo "         ./scripts/slice-done.sh"
       echo "       cannot resolve it? ./scripts/slice-done.sh --leave-conflict marks the slice"

@@ -161,9 +161,11 @@ export type SliceConfig = {
    * red for a reason none of them caused; and a generated file with a count
    * in it, merged by hand at a conflict and wrong by one. Tracked changes a
    * step leaves are committed on the branch as one commit, so a regenerated
-   * file lands; a venv install leaves none. A step that fails parks the
-   * slice, as a red gate would. Lockfiles need no entry: `install` already
-   * runs again when the base moved one.
+   * file lands; a venv install leaves none. After a rebase of its own a
+   * session runs the same steps with `slice-refresh.sh`, and commits what they
+   * change itself. A step that fails parks the slice, as a red gate would.
+   * Lockfiles need no entry: `install` already runs again when the base moved
+   * one.
    */
   refresh?: { when: string[]; run: string[]; name?: string }[];
   /**

@@ -9,6 +9,7 @@
  *   azelf release <id>    give the hold back
  *   azelf provision <id>  re-provision a worktree, launching nothing
  *   azelf gates [<id>] [--keep-going]   run the landing gates on a worktree, land nothing
+ *   azelf refresh [<id>]  install and refresh a worktree after a rebase by hand
  *   azelf push-main       push the base branch from the main checkout, under the land lock
  *   azelf hook            print the shell block, for pasting by hand
  *
@@ -121,6 +122,10 @@ const usage = (asked = false): never => {
       "        run one command at the slice's merge base, without its changes,",
       "        in a throwaway checkout installed like a prep; the exit code is",
       "        the command's, and the result goes to .slice-baseline",
+      "  azelf refresh [<ticket>]",
+      "        after a rebase of a slice by hand: install and run the refresh steps",
+      "        for what the base brought, as the land does after its own rebase;",
+      "        commits nothing",
       "  azelf push-main",
       "        push the base branch from the main checkout, under the land lock,",
       "        once it is a fast-forward of origin's: for merges made by hand",
@@ -196,6 +201,13 @@ if (verb === "init") {
   runChild("bun", [
     `${packageRoot}/scripts/slice-run.ts`,
     "--on-base",
+    ...argv.slice(1),
+  ]);
+} else if (verb === "refresh") {
+  if (argv.length > 2 || argv[1]?.startsWith("-")) usage();
+  runChild("bun", [
+    `${packageRoot}/scripts/slice-run.ts`,
+    "--refresh",
     ...argv.slice(1),
   ]);
 } else if (verb === "provision") {

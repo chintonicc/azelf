@@ -495,6 +495,19 @@ describe("slice-done.sh and a rebase that conflicts", () => {
   };
   afterEach(() => endConsumer(c));
 
+  // A consumer that has bumped azelf and not run init again has no such shim.
+  it("names the package's slice-refresh.sh where the worktree has no shim for it", () => {
+    conflicting();
+    rmSync(join(c.wt(40), "scripts", "slice-refresh.sh"));
+    git(c.wt(40), "commit", "-qam", "chore: an older set of shims");
+
+    const r = shResult(c.wt(40), "./scripts/slice-done.sh");
+
+    expect(r.code).toBe(1);
+    expect(r.out).toContain(` ${join(AZELF, "scripts", "slice-refresh.sh")} `);
+    expect(r.out).not.toContain("./scripts/slice-refresh.sh");
+  });
+
   it("is refused, with the files, the way out and the flag, and marks nothing", () => {
     conflicting();
     writeFileSync(join(c.wt(40), ".slice-live"), "4242\n");
@@ -506,8 +519,10 @@ describe("slice-done.sh and a rebase that conflicts", () => {
       "error: a rebase of ticket/40 onto main conflicts in:\n         total.txt\n",
     );
     expect(r.out).not.toContain("clean.txt");
-    expect(r.out).toContain("git rebase main ");
-    expect(r.out).toContain("./scripts/slice-gates.sh");
+    // In the order they are run in.
+    expect(r.out).toMatch(
+      /git rebase main [\s\S]*\.\/scripts\/slice-refresh\.sh [^\n]*commit what it changed\n[\s\S]*\.\/scripts\/slice-gates\.sh/,
+    );
     expect(r.out).toContain("./scripts/slice-done.sh --leave-conflict");
     expect(existsSync(marker())).toBe(false);
     expect(readFileSync(join(c.wt(40), ".slice-live"), "utf8")).toBe("4242\n");

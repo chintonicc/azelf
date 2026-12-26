@@ -168,6 +168,7 @@ saying so.
 | `scripts/slice-config.sh` | shim — the shell's view of your config |
 | `scripts/slice-gates.sh` | shim — the landing gates on a worktree, as the land runs them |
 | `scripts/slice-on-base.sh` | shim — one command at the slice's base, without its changes (`azelf on-base`) |
+| `scripts/slice-refresh.sh` | shim — install and regenerate what a rebase by hand brought (`azelf refresh`) |
 | `scripts/slice-push-main.sh` | shim — push a hand merge of the base branch, under the land lock |
 | `scripts/azelf` | the launcher — `./scripts/azelf run --plan` and every other verb |
 | `.claude/commands/azelf.md` | the `/azelf` command |
@@ -265,6 +266,7 @@ Installs into the repo you are standing in.
 | `--no-lock` | with `--gates`: do not wait for the gate lock (what `azelf gates` passes) |
 | `--keep-going` | with `--gates`: go on after a red gate and report every one; a land always stops at the first |
 | `--on-base [id] -- <cmd…>` | run one command at the slice's merge base, in a throwaway checkout; without an id, the worktree you are in (what `azelf on-base` passes) |
+| `--refresh [id]` | after a rebase by hand: install and run the `refresh` steps for what the base brought; without an id, the worktree you are in (what `azelf refresh` passes) |
 | `--at-commit` | with `--gates`: only the [`atCommit`](#gates) gates of the slice you are in, on the tree as it is, as a warning that always exits 0 (what `session-commit.sh` runs) |
 | `--sync-edges [-y]` | record the blockers ticket bodies claim, then exit — the one write that is not a close |
 | `--ignore-body-blockers` | dispatch although a body names an open blocker the tracker has no edge for |
@@ -537,6 +539,25 @@ go to `.slice-baseline` in the slice's worktree, overwritten each run. A land th
 then moves the base says so in `.slice-landed.md`. It runs a command and not the
 gates: on the base the gates would read an empty diff and pass for nothing.
 
+### `azelf refresh [<ticket>]`
+
+For after a rebase of a slice by hand. It does what the land does after its own rebase:
+the install step (with `installTimeoutMinutes`) when the base brought a manifest or
+lockfile, and each [`refresh`](#refreshing-after-a-rebase) step whose `when` matches what
+it brought. A worktree has it as `./scripts/slice-refresh.sh`, and `slice-done.sh` names
+it when it sends a session to rebase.
+
+It commits nothing. A step can change tracked files, and those it lists as not committed
+yet. With nothing due it says so in one line:
+
+```
+✓ #42: nothing to install or refresh — it is on main at 7a1b2c3d4e5f
+```
+
+It exits 1 when a step fails, or while a rebase is still in progress. In a worktree with
+no record of its base (see [Refreshing after a rebase](#refreshing-after-a-rebase)) it
+runs the install and every step.
+
 ### `azelf push-main`
 
 Pushes the base branch from the main checkout, under the
@@ -582,6 +603,7 @@ Generated into `scripts/`, these are what a session inside a worktree uses:
 ./scripts/slice-gates.sh                                   # the landing gates on this worktree, as the land will run them
 ./scripts/slice-gates.sh --keep-going                      # the same, past the first red gate: once before --stuck
 ./scripts/slice-on-base.sh -- <command>                    # the command at the slice's base, without its changes; result in .slice-baseline
+./scripts/slice-refresh.sh                                 # after your own rebase: install and regenerate what the base brought
 ./scripts/format.sh                                        # the write half, by hand
 ./scripts/format.sh --check path/to/file                   # the same, writing nothing
 ./scripts/db-lock.sh claim                                 # before touching exclusiveLockPaths
@@ -1632,7 +1654,8 @@ The session is told to rebase at once on a conflict, since it knows its own chan
 better than the resolver at the land does. Only committed work is checked, and a
 git older than 2.38 adds neither. The note can arrive after the session has looked, so
 `slice-done.sh` asks git the same question, against the newer of the local base and
-`origin/<base>`: on a conflict it marks nothing, lists the files and says to rebase.
+`origin/<base>`: on a conflict it marks nothing, lists the files and says to rebase, then
+to run [`slice-refresh.sh`](#azelf-refresh-ticket) before the gates.
 `slice-done.sh --leave-conflict` marks the slice done anyway, for a session that
 cannot resolve it. A git that cannot answer refuses nothing. And when that open slice comes to land, with review on, its spec review
 is shown the landed slice's commit subjects and its diff in the shared files, under
@@ -2025,13 +2048,21 @@ After the rebase, each step whose `when` (the overlap report's patterns) matches
 file the base's new commits changed runs in the worktree, in order. Tracked changes
 the steps leave are committed on the branch as one commit, `chore: refresh after the
 rebase — <names>`, so a regenerated file lands and the gates judge it; an install
-leaves nothing to commit. A step that fails parks the slice with the step's name and
-is owed on the retry within the run:
+leaves nothing to commit. A step that fails parks the slice with the step's name, and
+the retry runs the steps again:
 
 ```
   #105: the rebase brought scripts/inventory.json — refreshing: inventory …
      ✓ refreshed: committed scripts/inventory.json (inventory)
 ```
+
+What the base brought is counted from a record, not from the land's own rebase. Each
+worktree has one, `azelf-base` in its git dir: the base commit it was last installed and
+refreshed against. The prep writes it, and it moves once everything due has run. So a
+slice its session rebased is installed and refreshed at the land too, unless the session
+ran [`azelf refresh`](#azelf-refresh-ticket) itself. A worktree prepped by an azelf
+older than the record has none: there the land counts from where the branch sat before
+the land's rebase.
 
 On consumer-b two things wanted this: a generated inventory file merged by hand at a
 conflict with its count wrong by one, and a venv shared through the install step that
@@ -2537,7 +2568,7 @@ it created and keeps the branch.
 **"… was still running after 10 minutes (installTimeoutMinutes)".**
 The install hung, on a stalled registry connection for one, and was stopped with the
 processes it started. At a prep it is tried once more by itself; the second time the
-prep fails like any other. After a rebase the slice is parked: `azelf retry <ticket>`
+prep fails like any other. After the land's rebase the slice is parked: `azelf retry <ticket>`
 installs again. If your install honestly takes that long, raise `installTimeoutMinutes`.
 
 **You want to fix a slice yourself while the dispatcher runs.**

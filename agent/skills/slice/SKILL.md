@@ -121,6 +121,19 @@ and writes the base's SHA, the command and the result to `.slice-baseline`. Do n
 build a worktree of your own for this. When it says the base branch is ahead,
 rebase first if the baseline should be the one the land will see.
 
+After every rebase you do yourself, and before the gates, run:
+
+```sh
+./scripts/slice-refresh.sh
+```
+
+It installs again when the base brought a new manifest or lockfile, and runs the
+project's `refresh` steps for what else it brought, as the land does after its own
+rebase. Without it your gates judge old dependencies and old generated files. It
+commits nothing: when it lists files as not committed yet, commit the ones its steps
+changed. With nothing to do it says so in one line. If the shim is not in this
+worktree, run it from where you found `slice-gates.sh` above.
+
 ## 6. Finish
 
 Before you finish, look for `.slice-landed.md` in this worktree. It is there when
@@ -129,8 +142,9 @@ and the command that shows what landed. If that work set up something yours shou
 join, extend or respect (a shared guard, a registry, an invariant stated in a
 comment), do it now: the review at land is shown the same diff and checks for it.
 If a land's entry has a section **Rebasing now conflicts**, rebase onto the base branch
-before anything else, resolve, commit, and run the gates again: whatever you build on
-top of the conflict meets it again at the land. An entry that says the rebase goes
+before anything else, resolve, commit, run `./scripts/slice-refresh.sh`, commit what it
+changed, and run the gates again: whatever you build on top of the conflict meets it
+again at the land. An entry that says the rebase goes
 through cleanly needs no rebase from you; the land does it.
 
 How a slice finishes depends on the instruction this session was started with.
@@ -181,8 +195,8 @@ Both refusals are correct — fix the cause, do not work around them.
 It also refuses while a rebase onto the base branch conflicts, and lists the files.
 It asks git at that moment, so this can happen when `.slice-landed.md` said nothing,
 and an old conflict in that note does not matter once you have rebased. Do what it
-says: rebase onto the branch it names, resolve, commit, run the gates, and run it
-again. Only if you cannot resolve the conflict, leave it to the resolver at the land:
+says: rebase onto the branch it names, resolve, commit, run `./scripts/slice-refresh.sh`,
+commit what it changed, run the gates, and run it again. Only if you cannot resolve the conflict, leave it to the resolver at the land:
 
 ```sh
 ./scripts/slice-done.sh --leave-conflict

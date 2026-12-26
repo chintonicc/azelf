@@ -471,6 +471,25 @@ if [[ ${#SLICE_INSTALL[@]} -gt 0 ]]; then
 else
   echo "  no install step ($SLICE_INSTALL_WHY)"
 fi
+# The base commit this worktree is installed against, for `catchUp` in
+# slice-run.ts: it installs and refreshes for what the base brought since. Kept
+# in the worktree's own git dir, which git removes with the worktree. Asked of
+# both bases at once, which answers with the newer one: a worktree is cut from
+# origin's when the local base is behind it.
+#
+# An existing record stays. A prep runs no refresh step, so over a slice its
+# session has rebased, a new one would say that a step ran which did not.
+base_record="$(git -C "$worktree_path" rev-parse --git-path azelf-base)"
+if [[ "$base_record" != /* ]]; then base_record="$worktree_path/$base_record"; fi
+if [[ ! -f "$base_record" ]]; then
+  record_bases=("$SLICE_BASE_BRANCH")
+  if git show-ref --verify --quiet "refs/remotes/origin/$SLICE_BASE_BRANCH"; then
+    record_bases+=("origin/$SLICE_BASE_BRANCH")
+  fi
+  if installed_on=$(git -C "$worktree_path" merge-base HEAD "${record_bases[@]}" 2>/dev/null); then
+    printf '%s\n' "$installed_on" >"$base_record"
+  fi
+fi
 
 # ─── Ticket brief ────────────────────────────────────────────────────────
 # Fetched out here, before any wrapCommand is entered, and the reason is in the

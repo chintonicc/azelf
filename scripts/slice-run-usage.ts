@@ -38,6 +38,8 @@ export const USAGE = `usage: azelf run [flags] [ticket…]
   azelf run --on-base [12] -- <cmd…>   run <cmd> at slice 12's merge base, in
                              an installed throwaway checkout; the result goes to
                              .slice-baseline (azelf on-base)
+  azelf run --refresh [12]   after a rebase by hand: install and run the refresh
+                             steps for what the base brought (azelf refresh)
   azelf run --retry 12       retry parked slice 12 in the running dispatcher
   azelf run --relaunch 12    send slice 12 back to a session, with the red
                              gate's output or the review's finding (azelf
@@ -86,6 +88,7 @@ const FLAGS = new Set([
   "--no-ci",
   "--gates",
   "--on-base",
+  "--refresh",
   "--no-lock",
   "--keep-going",
   "--at-commit",

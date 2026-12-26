@@ -855,6 +855,22 @@ describe("the agent-facing files", () => {
     expect(skill).toContain("./scripts/slice-on-base.sh -- ");
   });
 
+  // A session that rebases runs the land's install and refresh itself.
+  it("writes a shim for slice-refresh.sh, and the skill puts it between the rebase and the gates", () => {
+    expect(
+      SHIMS.some((s) => s.name === "slice-refresh.sh" && s.how === "exec"),
+    ).toBe(true);
+    agentFiles(dir);
+    const skill = readFileSync(
+      join(dir, ".claude", "skills", "slice", "SKILL.md"),
+      "utf8",
+    );
+    expect(skill).toContain("After every rebase you do yourself");
+    expect(skill.match(/run `\.\/scripts\/slice-refresh\.sh`/g)).toHaveLength(
+      2,
+    );
+  });
+
   it("changes nothing on a second run", () => {
     agentFiles(dir);
     expect(agentFiles(dir).filter((r) => r.changed)).toEqual([]);

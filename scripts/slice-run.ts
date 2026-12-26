@@ -3693,6 +3693,16 @@ ${tail || "(no output)"}`,
   }
 }
 
+/**
+ * How a session calls one of azelf's scripts from its worktree: through the
+ * shim, or by the package's path where `azelf init` has not run since the
+ * script was added.
+ */
+const sessionScript = (wt: string, name: string): string =>
+  existsSync(join(wt, "scripts", name))
+    ? `./scripts/${name}`
+    : join(ownRoot, "scripts", name);
+
 /** Left in an open slice's worktree when a sibling lands on its files. */
 const LANDED_NOTE = ".slice-landed.md";
 
@@ -3744,7 +3754,10 @@ function noteLanded(landed: Ticket, files: string[]): void {
         .map((f) => `- ${f}`)
         .join(
           "\n",
-        )}\n\nRebase onto ${baseBranch} in this worktree now, before anything else: resolve, commit, and run the gates again. Whatever you build on top of the conflict meets it again at the land. (Checked at ${at}, committed work only.)\n`;
+        )}\n\nRebase onto ${baseBranch} in this worktree now, before anything else: resolve, and commit. Then run \`${sessionScript(
+        wt,
+        "slice-refresh.sh",
+      )}\`, which installs and regenerates what the base brought, commit what it changed, and run the gates again. Whatever you build on top of the conflict meets it again at the land. (Checked at ${at}, committed work only.)\n`;
     } else if (conflicts) {
       rebase = `\nA rebase onto ${baseBranch} goes through cleanly (checked at ${at}, committed work only).\n`;
     }
@@ -6210,61 +6223,149 @@ const INSTALL_SCRIPT = fileURLToPath(
   new URL("./slice-install-run.ts", import.meta.url),
 );
 
-/** Slices whose install after a rebase failed, and the manifests that moved. */
-const reinstallOwed = new Map<TicketId, string[]>();
+/**
+ * In a worktree's own git dir: the base commit the worktree was last installed
+ * and refreshed against. Git shows no file there, and removes it with the
+ * worktree, so it needs no exclude pattern. slice-session.sh writes the first
+ * one, under the same name.
+ */
+const BASE_RECORD = "azelf-base";
 
 /**
- * Install again when the rebase brought the base's dependency changes. The
- * worktree was installed when it was prepped, against the base as it was then;
- * a base that has since bumped a dependency leaves it running the gates
- * against the old one, and the typecheck parks the slice for an error that is
- * not in it (consumer-a, 2026-10-08: two slices, after a bump of this
- * package). Only what the BASE moved counts: the slice's own manifest changes
- * were installed by its session.
- *
- * `true`, or the reason to park when the install itself failed or ran out of
- * time (`installTimeoutMinutes`; not tried twice here, a retry of the slice
- * does that). The slice is then owed an install: its retry finds the branch
- * already rebased, and would otherwise run the gates against the stale one.
+ * The commit in a worktree's record, or null when there is none, or none that
+ * git still has: a base that was rewritten can leave a record of a commit
+ * nothing keeps.
  */
-function reinstallAfterRebase(
-  id: TicketId,
-  before: string | null,
-): true | string {
-  const after = mergeBase(id);
-  let names = reinstallOwed.get(id);
-  if (before && after && before !== after) {
-    const manifests = run(["git", "diff", "--name-only", before, after], {
-      allowFail: true,
-    })
-      .out.split("\n")
-      .map((l) => l.trim())
-      .filter((f) => f && INSTALL_MANIFESTS.has(f.split("/").pop() ?? ""))
-      .map((f) => f.split("/").pop() ?? f);
-    if (manifests.length > 0) {
-      names = [...new Set([...(names ?? []), ...manifests])];
-    }
+function recordedBase(id: TicketId): string | null {
+  const wt = worktreeFor(id);
+  let sha: string;
+  try {
+    sha = readFileSync(gitPath(wt, BASE_RECORD), "utf8").trim();
+  } catch {
+    return null;
   }
-  if (!names) return true;
+  const known =
+    /^[0-9a-f]{40,64}$/.test(sha) &&
+    run(["git", "cat-file", "-e", `${sha}^{commit}`], {
+      cwd: wt,
+      allowFail: true,
+    }).ok;
+  return known ? sha : null;
+}
+
+function recordBase(id: TicketId, sha: string): void {
+  try {
+    writeFileSync(gitPath(worktreeFor(id), BASE_RECORD), `${sha}\n`);
+  } catch (e) {
+    console.log(
+      `  could not record what ${ref(
+        id,
+      )}'s worktree is installed against: ${errorLine(e)}`,
+    );
+  }
+}
+
+/**
+ * The base commit a slice sits on, whichever of the local base and origin's it
+ * was cut from or rebased onto: a prep cuts from origin's when the local one is
+ * behind, and `slice-done.sh` names that one for a rebase. `mergeBase` knows the
+ * local base only, and would answer with an older commit there.
+ */
+function sitsOn(id: TicketId): string | null {
+  const origin = `refs/remotes/origin/${baseBranch}`;
+  const { ok, out } = run(
+    ["git", "merge-base", branchFor(id), baseBranch, origin],
+    { allowFail: true },
+  );
+  // No origin, or nothing fetched from it.
+  return ok && out.trim() ? out.trim() : mergeBase(id);
+}
+
+/** Who runs `catchUp`: it decides who commits, and how a failure ends. */
+type CatchUpBy = "land" | "session";
+
+/**
+ * Install and refresh a worktree for what the base brought since `since`: the
+ * install step when a manifest or lockfile came in, then each `refresh` step
+ * whose `when` matches. The land runs it between the rebase and the gates, and
+ * `azelf refresh` in a session after a rebase of its own.
+ *
+ * Without it the worktree has the dependencies of the base it was prepped on,
+ * and the typecheck parks the slice for an error that is not in it (consumer-a,
+ * 2026-10-08: two slices, after a bump of this package). Only what the BASE
+ * moved counts: the slice's own manifest changes were installed by its session.
+ *
+ * `since` is the worktree's record and not the merge base before the land's
+ * rebase. A session that rebased its own slice has moved that one already, so
+ * the land saw no move and ran the gates in a stale worktree. Null runs every
+ * step: only `azelf refresh` passes it, where there is no record to say what is
+ * stale.
+ *
+ * The record moves once everything has run, so a step that failed is due again
+ * at the next try, in another run too, with those that ran before it.
+ */
+function catchUp(
+  id: TicketId,
+  since: string | null,
+  by: CatchUpBy,
+): { ran: string[] } | { failed: string } {
+  const now = sitsOn(id);
+  if (!now || now === since) return { ran: [] };
+  // A worktree prepped before there was a record, whose first step may fail.
+  if (since && !recordedBase(id)) recordBase(id, since);
+  const brought = since
+    ? run(["git", "diff", "--name-only", since, now], { allowFail: true })
+        .out.split("\n")
+        .map((l) => l.trim())
+        .filter(Boolean)
+    : null;
+  const ran: string[] = [];
+
+  const installed = reinstall(id, brought, by);
+  if ("failed" in installed) return installed;
+  ran.push(...installed.ran);
+  const refreshed = refresh(id, brought, by);
+  if ("failed" in refreshed) return refreshed;
+  ran.push(...refreshed.ran);
+
+  recordBase(id, now);
+  return { ran };
+}
+
+/** How the message of a failed step ends: what the reader runs next. */
+const thenAgain = (id: TicketId, by: CatchUpBy): string =>
+  by === "land"
+    ? `azelf retry ${id}`
+    : `run ${sessionScript(worktreeFor(id), "slice-refresh.sh")} again`;
+
+/** Why a step runs when there is no record to say what the base brought. */
+const NO_RECORD = "nothing says what this worktree was last installed against";
+
+/** `catchUp`'s install step. Not tried twice here: a retry of the slice does that. */
+function reinstall(
+  id: TicketId,
+  brought: string[] | null,
+  by: CatchUpBy,
+): { ran: string[] } | { failed: string } {
+  const names = [
+    ...new Set((brought ?? []).map((f) => f.split("/").pop() ?? f)),
+  ].filter((f) => INSTALL_MANIFESTS.has(f));
+  if (brought && names.length === 0) return { ran: [] };
+  const why = brought
+    ? `the rebase brought a new ${names.join(", ")}`
+    : NO_RECORD;
   // The config, else the lockfile in the worktree as the rebase left it. Frozen
   // where the manager has a frozen form: the lockfile on the base is what was
   // reviewed, and an install that rewrote it would dirty the worktree the gates
   // are about to judge. `[]` is "nothing to install", and nothing is owed.
   const install = installFor(config.install, worktreeFor(id), "reinstall");
   if (install.argv.length === 0) {
-    console.log(
-      `  ${ref(id)}: the rebase brought a new ${names.join(
-        ", ",
-      )} — no install step (${install.why})`,
-    );
-    reinstallOwed.delete(id);
-    return true;
+    console.log(`  ${ref(id)}: ${why} — no install step (${install.why})`);
+    return { ran: [] };
   }
   const name = installName(install.argv);
   console.log(
-    `  ${ref(id)}: the rebase brought a new ${names.join(
-      ", ",
-    )} — reinstalling in its worktree (${name}) …`,
+    `  ${ref(id)}: ${why} — reinstalling in its worktree (${name}) …`,
   );
   const { ok, out, status } = run(
     [
@@ -6277,91 +6378,78 @@ function reinstallAfterRebase(
     ],
     { cwd: ownRoot, allowFail: true },
   );
-  if (ok) {
-    reinstallOwed.delete(id);
-    return true;
-  }
-  reinstallOwed.set(id, names);
+  if (ok) return { ran: [name] };
   for (const line of out.split("\n").slice(-8)) {
     console.log(`     ${line}`);
   }
-  return status === INSTALL_TIMED_OUT
-    ? `${name} was stopped after the rebase: still running after ${minutesText(
-        installTimeoutMinutes,
-      )} (installTimeoutMinutes) — run ${name} in the worktree, and azelf retry ${id}`
-    : `${name} failed after the rebase (the lockfile may not match package.json) — run ${name} in the worktree, commit the lockfile if it changed, and azelf retry ${id}`;
+  return {
+    failed:
+      status === INSTALL_TIMED_OUT
+        ? `${name} was stopped after the rebase: still running after ${minutesText(
+            installTimeoutMinutes,
+          )} (installTimeoutMinutes) — run ${name} in the worktree, and ${thenAgain(
+            id,
+            by,
+          )}`
+        : `${name} failed after the rebase (the lockfile may not match package.json) — run ${name} in the worktree, commit the lockfile if it changed, and ${thenAgain(
+            id,
+            by,
+          )}`,
+  };
 }
 
-/** Slices with `refresh` steps owed from a step that failed, by step index. */
-const refreshOwed = new Map<TicketId, number[]>();
-
 /**
- * Run the config's `refresh` steps whose `when` the base's new commits
- * matched, in the worktree, and commit what they changed. After the
- * reinstall and before the gates, like the reinstall: the gates judge the
- * tree as the base would have it.
- *
- * `true`, or the reason to park. A step that failed is owed, with every step
- * after it, until it has run: the retry finds the branch already rebased
- * and would otherwise see no base move and run nothing — the same hole the
- * reinstall has, and the same patch. In this process only; a run that was
- * restarted does not know.
+ * `catchUp`'s `refresh` steps. The land commits what they changed, because the
+ * gates judge the tree next. A session commits it itself: it may have work of
+ * its own in the tree, which must not go into that commit.
  */
-function refreshAfterRebase(
+function refresh(
   id: TicketId,
-  before: string | null,
-): true | string {
-  const steps = config.refresh ?? [];
-  if (steps.length === 0) return true;
-  const after = mergeBase(id);
-  const due = [...(refreshOwed.get(id) ?? [])];
-  const why = new Map<number, string>();
-  for (const i of due) why.set(i, "owed from a refresh that failed earlier");
-  if (before && after && before !== after) {
-    const brought = run(["git", "diff", "--name-only", before, after], {
-      allowFail: true,
-    })
-      .out.split("\n")
-      .map((l) => l.trim())
-      .filter(Boolean);
-    steps.forEach((s, i) => {
-      const matched = brought.filter(ignores(s.when));
-      if (matched.length && !due.includes(i)) {
-        due.push(i);
-        why.set(i, `the rebase brought ${matched.join(", ")}`);
-      }
-    });
-  }
-  if (due.length === 0) return true;
-  due.sort((a, b) => a - b);
+  brought: string[] | null,
+  by: CatchUpBy,
+): { ran: string[] } | { failed: string } {
+  const due = (config.refresh ?? []).flatMap((s) => {
+    const matched = brought?.filter(ignores(s.when));
+    if (matched?.length === 0) return [];
+    return [
+      {
+        run: s.run,
+        name: s.name ?? s.run.join(" "),
+        why: matched ? `the rebase brought ${matched.join(", ")}` : NO_RECORD,
+      },
+    ];
+  });
+  if (due.length === 0) return { ran: [] };
   const wt = worktreeFor(id);
-  const nameOf = (i: number) => {
-    const s = steps[i] as NonNullable<typeof config.refresh>[number];
-    return s.name ?? s.run.join(" ");
-  };
-  for (const [k, i] of due.entries()) {
-    const s = steps[i] as NonNullable<typeof config.refresh>[number];
-    console.log(`  ${ref(id)}: ${why.get(i)} — refreshing: ${nameOf(i)} …`);
+  for (const s of due) {
+    console.log(`  ${ref(id)}: ${s.why} — refreshing: ${s.name} …`);
     const { ok, out } = run(s.run, { cwd: wt, allowFail: true });
     if (!ok) {
-      refreshOwed.set(id, due.slice(k));
       for (const line of out.split("\n").slice(-8)) {
         console.log(`     ${line}`);
       }
-      return `refresh step \`${nameOf(
-        i,
-      )}\` failed after the rebase — run it in the worktree, commit what it changes, and azelf retry ${id}`;
+      return {
+        failed: `refresh step \`${
+          s.name
+        }\` failed after the rebase — run it in the worktree, commit what it changes, and ${thenAgain(
+          id,
+          by,
+        )}`,
+      };
     }
   }
-  refreshOwed.delete(id);
+  const ran = due.map((s) => s.name);
+  if (by === "session") return { ran };
   const changed = pathsFrom(wt, ["status", "--porcelain"]);
   if (changed.length === 0) {
     console.log(`     ✓ refreshed — nothing to commit`);
-    return true;
+    return { ran };
   }
-  const names = due.map(nameOf).join(", ");
+  const names = ran.join(", ");
   const add = gitWrite(["add", "-A"], wt);
-  if (!add.ok) return `git add failed after the refresh: ${add.out.trim()}`;
+  if (!add.ok) {
+    return { failed: `git add failed after the refresh: ${add.out.trim()}` };
+  }
   // --no-verify, as a renumbering: the gates run on this commit next.
   const commit = gitWrite(
     [
@@ -6373,7 +6461,9 @@ function refreshAfterRebase(
     wt,
   );
   if (!commit.ok) {
-    return `git commit failed after the refresh: ${commit.out.trim()}`;
+    return {
+      failed: `git commit failed after the refresh: ${commit.out.trim()}`,
+    };
   }
   console.log(
     `     ✓ refreshed: committed ${pathsFrom(wt, [
@@ -6383,7 +6473,7 @@ function refreshAfterRebase(
       "HEAD",
     ]).join(", ")} (${names})`,
   );
-  return true;
+  return { ran };
 }
 
 /** Times one `tryLand` rebases again when the base moved before it could land. */
@@ -6692,6 +6782,8 @@ function tryLand(t: Ticket, opts: { force?: boolean } = {}): boolean {
     // twenty minutes a stop, and a base that outruns the resolver twice will a
     // third time.
     const baseBefore = mergeBase(t.id);
+    // Not `baseBefore`: a session that rebased the slice has moved that one.
+    const installedOn = recordedBase(t.id) ?? sitsOn(t.id);
     rmSync(gateReportPath(t.id), { force: true });
     let resolved = false;
     for (let passes = 0; ; passes += 1) {
@@ -6737,10 +6829,12 @@ function tryLand(t: Ticket, opts: { force?: boolean } = {}): boolean {
       }
       resolved = true;
     }
-    const reinstalled = reinstallAfterRebase(t.id, baseBefore);
-    if (reinstalled !== true) return park(t, "gates", reinstalled);
-    const refreshed = refreshAfterRebase(t.id, baseBefore);
-    if (refreshed !== true) return park(t, "gates", refreshed);
+    // Without a base to compare with there is nothing to say what is stale,
+    // and the land does not run every step on a guess.
+    const caughtUp = installedOn ? catchUp(t.id, installedOn, "land") : null;
+    if (caughtUp && "failed" in caughtUp) {
+      return park(t, "gates", caughtUp.failed);
+    }
     // A branch the base already contains did not fail a gate: it landed
     // already, or the base was moved past it by hand. Parked as a land, with
     // the question, where it used to read "the gates are red" — which on
@@ -8069,6 +8163,56 @@ function sliceHere(mode = "--gates"): TicketId {
 }
 
 /**
+ * `--refresh`: what the land does after its rebase, for a session after a rebase
+ * of its own (see `catchUp`). Without it the session runs its gates against the
+ * dependencies and generated files of the old base. It commits nothing.
+ */
+function refreshHere(id: TicketId): number {
+  if (!hasWorktree(id)) {
+    console.error(`  ✗ ${ref(id)}: no worktree at ${worktreeFor(id)}`);
+    return 1;
+  }
+  const wt = worktreeFor(id);
+  // The branch is still where it was before the rebase, and the tree is not.
+  const busy = handWork(wt);
+  if (busy) {
+    console.error(
+      `  ✗ ${ref(id)}: a ${busy} is in progress in ${wt} — finish it first`,
+    );
+    return 1;
+  }
+  const at = sitsOn(id);
+  if (!at) {
+    console.error(
+      `  ✗ ${ref(id)}: ${branchFor(id)} and ${baseBranch} have no merge base`,
+    );
+    return 1;
+  }
+  const done = catchUp(id, recordedBase(id), "session");
+  if ("failed" in done) {
+    console.error(`  ✗ ${ref(id)}: ${done.failed}`);
+    return 1;
+  }
+  const on = `${baseBranch} at ${at.slice(0, 12)}`;
+  if (done.ran.length === 0) {
+    console.log(`✓ ${ref(id)}: nothing to install or refresh — it is on ${on}`);
+    return 0;
+  }
+  console.log(`✓ ${ref(id)} is up to date with ${on}: ${done.ran.join(", ")}`);
+  const uncommitted = [
+    ...pathsFrom(wt, ["diff", "--name-only", "HEAD"]),
+    ...pathsFrom(wt, ["ls-files", "--others", "--exclude-standard"]),
+  ];
+  if (uncommitted.length) {
+    console.log(`  not committed yet: ${uncommitted.join(", ")}`);
+    console.log(
+      "  commit what the steps changed before you run the gates: they need a clean tree",
+    );
+  }
+  return 0;
+}
+
+/**
  * `--gates --at-commit`: what `session-commit.sh` runs after a commit in a
  * slice worktree whose config has an `atCommit` gate. Those gates only, on the
  * tree as it is, the session's changes in progress included (`dirtyOk`), and
@@ -8172,6 +8316,23 @@ if (flag("--gates")) {
     } else allOk = false;
   }
   process.exit(allOk ? 0 : 1);
+}
+
+// `--refresh [n]`: the install and `refresh` steps the land runs after its
+// rebase, for a slice that was rebased by its session. No tracker, no gates.
+if (flag("--refresh")) {
+  if (explicit.length > 1) {
+    console.error("usage: azelf refresh [<ticket>]");
+    process.exit(64);
+  }
+  // Asked before the branch is: a rebase in progress has none checked out, and
+  // "this is a detached HEAD" would not say what to do.
+  const busy = explicit.length ? null : handWork(process.cwd());
+  if (busy) {
+    console.error(`  ✗ a ${busy} is in progress here — finish it first`);
+    process.exit(1);
+  }
+  process.exit(refreshHere(explicit[0] ?? sliceHere("--refresh")));
 }
 
 // `--on-base [n] -- <cmd…>`: one command at the slice's merge base, in a

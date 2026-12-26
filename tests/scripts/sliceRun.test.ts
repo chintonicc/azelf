@@ -668,6 +668,227 @@ describe("a rebase that brings new dependencies", () => {
 });
 
 /**
+ * The same two steps when the session rebased its own slice, which is what
+ * `slice-done.sh` tells it to do over a conflict. The merge base has moved
+ * before the land then, and only the worktree's own record says that nothing
+ * was installed or refreshed since. The log is outside the worktree, so it
+ * shows how often each step ran, by whom, and before which gate run.
+ */
+describe("a rebase the session did itself", () => {
+  const slice = (opts: { record?: boolean; install?: string } = {}) => {
+    const fx = makeConsumer({
+      worktrees: [40],
+      remote: true,
+      agent: ["true"],
+    });
+    c = fx;
+    const log = join(fx.root, "steps.log");
+    const config = join(fx.main, "slice.config.ts");
+    writeFileSync(
+      config,
+      readFileSync(config, "utf8").replace(
+        "gates: []",
+        `gates: [exitCode(["bash", "-c", "echo gate >> ${log}"])],
+  install: ["bash", "-c", ${JSON.stringify(
+    opts.install ?? `echo install >> ${log}`,
+  )}],
+  refresh: [{ when: ["gen/in.txt"], run: ["bash", "-c", "echo refresh >> ${log}; cat gen/in.txt gen/in.txt > gen/out.txt"], name: "regen" }]`,
+      ),
+    );
+    mkdirSync(join(fx.main, "gen"));
+    writeFileSync(join(fx.main, "gen", "in.txt"), "1\n");
+    writeFileSync(join(fx.main, "gen", "out.txt"), "1\n1\n");
+    git(fx.main, "add", "-A");
+    git(fx.main, "commit", "-qm", "chore: a gate and a generated file");
+    git(fx.main, "push", "-q", "origin", "main");
+    git(fx.wt(40), "rebase", "-q", "main");
+    if (opts.record !== false) {
+      const p = azelfCli(fx, "provision", "40");
+      expect(p.code, p.out).toBe(0);
+    }
+    rmSync(log, { force: true });
+    commitIn(fx.wt(40), "a.txt", "a\n", "feat: a");
+    return {
+      fx,
+      steps: () => (existsSync(log) ? readFileSync(log, "utf8") : ""),
+    };
+  };
+  const manifest = (fx: Consumer, version: string) =>
+    commitIn(
+      fx.main,
+      "package.json",
+      JSON.stringify({ name: "fx", version }),
+      `chore: ${version}`,
+    );
+  const input = (fx: Consumer, text: string) =>
+    commitIn(fx.main, "gen/in.txt", `${text}\n`, `chore: in ${text}`);
+  const rebase = (fx: Consumer) => git(fx.wt(40), "rebase", "-q", "main");
+  const refresh = (fx: Consumer) =>
+    shResult(fx.wt(40), "./scripts/slice-refresh.sh");
+  const land = (fx: Consumer) => {
+    const done = shResult(fx.wt(40), "./scripts/slice-done.sh");
+    expect(done.code, done.out).toBe(0);
+    return runDispatcher(fx, ["--auto", "--once", "-y", "--no-review", "40"]);
+  };
+
+  it("gets the reinstall at the land when the base brought a manifest", () => {
+    const { fx, steps } = slice();
+    manifest(fx, "2.0.0");
+    rebase(fx);
+
+    const r = land(fx);
+
+    expect(r.code, r.out).toBe(0);
+    expect(r.out).toContain("the rebase brought a new package.json");
+    expect(steps()).toBe("install\ngate\n");
+    expect(git(fx.main, "log", "-1", "--format=%s")).toBe("feat: a");
+  });
+
+  it("gets the refresh at the land when the base brought a file a step matches", () => {
+    const { fx, steps } = slice();
+    input(fx, "2");
+    rebase(fx);
+
+    const r = land(fx);
+
+    expect(r.code, r.out).toBe(0);
+    expect(steps()).toBe("refresh\ngate\n");
+    expect(readFileSync(join(fx.main, "gen/out.txt"), "utf8")).toBe("2\n2\n");
+  });
+
+  it("does nothing at the land without a record, as before there was one", () => {
+    const { fx, steps } = slice({ record: false });
+    manifest(fx, "2.0.0");
+    input(fx, "2");
+    rebase(fx);
+
+    const r = land(fx);
+
+    expect(r.code, r.out).toBe(0);
+    expect(steps()).toBe("gate\n");
+  });
+
+  it("runs both steps in the session with slice-refresh.sh, and the land does not again", () => {
+    const { fx, steps } = slice();
+    manifest(fx, "2.0.0");
+    input(fx, "2");
+    rebase(fx);
+
+    const r = refresh(fx);
+
+    expect(r.code, r.out).toBe(0);
+    expect(steps()).toBe("install\nrefresh\n");
+    expect(r.out).toContain("the rebase brought a new package.json");
+    expect(r.out).toContain("the rebase brought gen/in.txt");
+    // The session commits what the refresh changed; nothing here does.
+    expect(r.out).toContain("not committed yet: gen/out.txt");
+    expect(git(fx.wt(40), "status", "--porcelain")).toBe("M gen/out.txt");
+    git(fx.wt(40), "commit", "-qam", "chore: regen");
+
+    // The record moved: a second run has nothing to do, in one line.
+    const again = refresh(fx);
+    expect(again.code, again.out).toBe(0);
+    expect(again.out.trim()).toMatch(
+      /^✓ #40: nothing to install or refresh — .*$/,
+    );
+    expect(steps()).toBe("install\nrefresh\n");
+
+    const l = land(fx);
+    expect(l.code, l.out).toBe(0);
+    expect(steps()).toBe("install\nrefresh\ngate\n");
+    expect(git(fx.main, "log", "-1", "--format=%s")).toBe("chore: regen");
+  });
+
+  it("is still handled at the land when the base moves again afterwards", () => {
+    const { fx, steps } = slice();
+    manifest(fx, "2.0.0");
+    rebase(fx);
+    expect(refresh(fx).code).toBe(0);
+    // Only the input this time: the manifest is installed already.
+    input(fx, "3");
+
+    const r = land(fx);
+
+    expect(r.code, r.out).toBe(0);
+    expect(steps()).toBe("install\nrefresh\ngate\n");
+    expect(readFileSync(join(fx.main, "gen/out.txt"), "utf8")).toBe("3\n3\n");
+  });
+
+  it("keeps the record where it was when a step fails", () => {
+    const { fx } = slice({
+      install: "test ! -e fail || { echo NOPE; exit 1; }",
+    });
+    manifest(fx, "2.0.0");
+    commitIn(fx.main, "fail", "x\n", "chore: break the install");
+    rebase(fx);
+
+    for (let i = 0; i < 2; i++) {
+      const r = refresh(fx);
+      expect(r.code, r.out).toBe(1);
+      expect(r.out).toContain("NOPE");
+      expect(r.out).toContain("./scripts/slice-refresh.sh again");
+      expect(r.out).not.toContain("azelf retry");
+    }
+    const l = land(fx);
+    expect(l.out).toContain("azelf retry 40");
+    expect(git(fx.main, "log", "-1", "--format=%s")).toBe(
+      "chore: break the install",
+    );
+  });
+
+  // A prep installs and runs no refresh step, so it must not say one ran.
+  it("keeps an older record when the worktree is prepped again", () => {
+    const { fx, steps } = slice();
+    input(fx, "2");
+    rebase(fx);
+    expect(azelfCli(fx, "provision", "40").code).toBe(0);
+
+    const r = land(fx);
+
+    expect(r.code, r.out).toBe(0);
+    expect(steps()).toBe("install\nrefresh\ngate\n");
+  });
+
+  // The rebase slice-done.sh names is onto origin's base when that is newer.
+  it("counts a rebase onto origin's base while the local one is behind", () => {
+    const { fx, steps } = slice();
+    const local = git(fx.main, "rev-parse", "HEAD");
+    manifest(fx, "2.0.0");
+    git(fx.main, "push", "-q", "origin", "main");
+    git(fx.main, "reset", "-q", "--hard", local);
+    git(fx.wt(40), "rebase", "-q", "origin/main");
+
+    const r = refresh(fx);
+
+    expect(r.code, r.out).toBe(0);
+    expect(steps()).toBe("install\n");
+    expect(refresh(fx).out).toContain("nothing to install or refresh");
+  });
+
+  it("runs every step without a record, because nothing says what is stale", () => {
+    const { fx, steps } = slice({ record: false });
+
+    const r = refresh(fx);
+
+    expect(r.code, r.out).toBe(0);
+    expect(steps()).toBe("install\nrefresh\n");
+    expect(refresh(fx).out).toContain("nothing to install or refresh");
+  });
+
+  it("leaves a rebase in progress alone", () => {
+    const { fx, steps } = slice();
+    commitIn(fx.main, "a.txt", "theirs\n", "chore: theirs");
+    shResult(fx.wt(40), "git rebase main");
+
+    const r = azelfCli(fx, "refresh", "40");
+
+    expect(r.code, r.out).toBe(1);
+    expect(r.out).toContain("a rebase is in progress");
+    expect(steps()).toBe("");
+  });
+});
+
+/**
  * A land that pushed and was cut off before it finished leaves a record (see
  * slice-land.sh). A failing close stands in for the cut here: it leaves the
  * record, the ticket open, and the worktree and branch gone.
@@ -1964,6 +2185,9 @@ describe("a slice that lands onto a sibling's files", () => {
     const note = readFileSync(join(fx.wt(41), ".slice-landed.md"), "utf8");
     expect(note).toContain(
       "### Rebasing now conflicts\n\nA rebase of this branch onto main conflicts in:\n- shared.txt\n",
+    );
+    expect(note).toContain(
+      "Then run `./scripts/slice-refresh.sh`, which installs and regenerates what the base brought, commit what it changed, and run the gates again.",
     );
     expect(note).toContain("Rebase onto main in this worktree now");
     expect(note).toContain(
