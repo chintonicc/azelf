@@ -236,6 +236,71 @@ describe("db-lock.sh", () => {
     expect(again.out).toContain("it skipped db-lock.sh claim");
   });
 
+  /** The base branch never lands, and always exists, so STALE never says it. */
+  it("a lock held by the base branch says that no land releases it, and for how long", () => {
+    const claimed = lock(c.main, "claim");
+    expect(claimed.ok).toBe(true);
+    expect(claimed.out).toContain("no land releases it here");
+    expect(claimed.out).not.toContain("slice-land.sh releases it");
+    expect(lock(c.main, "status").out).toContain(
+      "Held for less than a minute.",
+    );
+
+    const since = (ms: number) => {
+      const at = new Date(Date.now() - ms)
+        .toISOString()
+        .replace(/\.\d+Z$/, "Z");
+      writeFileSync(
+        join(c.lockDir, "owner"),
+        owner().replace(/^claimed_at=.*$/m, `claimed_at=${at}`),
+      );
+      return at;
+    };
+    const HOUR = 3_600_000;
+    since(5 * HOUR + 7 * 60_000 + 5_000);
+    expect(lock(c.main, "status").out).toContain("Held for 5h 7m.");
+
+    const at = since(14 * 24 * HOUR + 3 * HOUR + 60_000);
+    const refused = lock(c.wt(40), "claim");
+    expect(refused.ok).toBe(false);
+    expect(refused.out).toContain(
+      `${c.main} (main, holds the DB lock since ${at})`,
+    );
+    for (const out of [lock(c.main, "status").out, refused.out]) {
+      expect(out).toContain("Held for 14d 3h.");
+      expect(out).toContain("no land will release this lock");
+      expect(out).toContain("release it from the main checkout");
+      expect(out).toContain("./scripts/db-lock.sh release\n");
+    }
+    expect(lock(c.main, "status --porcelain").out).toBe(
+      `held\tmain\t${at}\t${c.main}\n`,
+    );
+
+    expect(lock(c.main, "release").ok).toBe(true);
+    expect(lock(c.wt(40), "claim").ok).toBe(true);
+  });
+
+  it("says nothing of the kind for a lock a slice holds", () => {
+    expect(lock(c.wt(40), "claim").out).toContain("slice-land.sh releases it");
+    expect(lock(c.main, "status").out).not.toContain("no land will");
+    expect(lock(c.wt(44), "claim").out).not.toContain("no land will");
+  });
+
+  it("release --commit releases only the claim with that mark", () => {
+    expect(lock(c.main, "claim --commit a").ok).toBe(true);
+    expect(lock(c.main, "status").out).toContain(
+      "by a commit on main that releases it when it is over",
+    );
+    const other = lock(c.main, "release --commit b");
+    expect(other.ok).toBe(true);
+    expect(other.out).toContain("DB lock still held by main since ");
+    expect(existsSync(c.lockDir)).toBe(true);
+    expect(lock(c.main, "release --commit a").out).toContain(
+      "✓ DB lock released by main",
+    );
+    expect(existsSync(c.lockDir)).toBe(false);
+  });
+
   it("is a no-op for every subcommand when no exclusive paths are configured", () => {
     rmSync(c.root, { recursive: true, force: true });
     c = makeConsumer({ lockPaths: [], worktrees: [40] });

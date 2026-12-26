@@ -117,7 +117,9 @@ db_lock_log() {
   printf '%s\n' "$_common/azelf-db.log"
 }
 
-# Reads the owner file into DB_LOCK_OWNER_BRANCH / _TICKET / _PID / _AT / _WT.
+# Reads the owner file into DB_LOCK_OWNER_BRANCH / _TICKET / _PID / _AT / _WT,
+# and _COMMIT: the mark of the session-commit.sh run that took the claim for
+# itself on the base branch, empty for every other claim (see db-lock.sh).
 # Returns 0 when the lock is held, 1 when it is free, 2 when the lock dir
 # exists but says nothing readable about who owns it — which every caller
 # treats as HELD, because a claim that cannot be verified is not one to take
@@ -128,6 +130,7 @@ db_lock_read_owner() {
   DB_LOCK_OWNER_PID=""
   DB_LOCK_OWNER_AT=""
   DB_LOCK_OWNER_WT=""
+  DB_LOCK_OWNER_COMMIT=""
   local _dir _owner _line
   _dir=$(db_lock_dir) || return 2
   if [[ ! -d "$_dir" ]]; then
@@ -144,6 +147,7 @@ db_lock_read_owner() {
       pid) DB_LOCK_OWNER_PID="${_line#*=}" ;;
       claimed_at) DB_LOCK_OWNER_AT="${_line#*=}" ;;
       worktree) DB_LOCK_OWNER_WT="${_line#*=}" ;;
+      commit) DB_LOCK_OWNER_COMMIT="${_line#*=}" ;;
     esac
   done <"$_owner"
   if [[ -z "$DB_LOCK_OWNER_BRANCH" ]]; then

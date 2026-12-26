@@ -38,6 +38,25 @@
 #     --force: a force on this lock is the one door that lets two sessions
 #     mutate production on purpose, and a slice agent must never hold it.
 #
+# ON THE BASE BRANCH nothing lands, so no land ends a claim there:
+#
+#   - One that session-commit.sh took for its own commit ends with that commit.
+#     The change is on the base branch then, which is what the lock waits for.
+#     It ends the same way when the commit is aborted or fails.
+#   - One taken by hand, with `claim`, stays until `release` is run in the same
+#     checkout. A commit does not end it: whoever took it may have more to
+#     apply. The commit says that the lock is still held.
+#
+# A commit on the base branch once took the lock and nothing gave it back. On
+# consumer-a one was held for 14 days and stopped a slice (2026-12-17).
+# `claim --commit <mark>` and `release --commit <mark>` are how session-commit.sh
+# tells the two apart: the mark is in the owner file, and only the run that
+# wrote it releases by it. A `claim` by hand while such a commit is running
+# drops the mark, so the commit does not take the lock from under it.
+#
+# The recorded pid says nothing about whether a claim is alive: it is usually a
+# shell that lived for one command.
+#
 # NO WAITING, NO POLLING. A refused claim exits 1 and says who holds the lock;
 # what to do next is the caller's decision. Inside a slice worktree a refusal
 # also writes `.slice-lock-wait`, which is how the dispatcher knows this slice
@@ -114,12 +133,48 @@ in_main_checkout() {
 # Written whole into a temp file and moved into place, so a reader never sees
 # half an owner. `pid` is the process that ran this script's parent — the
 # agent's shell, or session-commit.sh — since this script itself is gone a
-# moment later.
+# moment later. The fifth argument is a commit's mark, if there is one.
 write_owner() {
-  local _branch="$1" _ticket="$2" _pid="$3" _wt="$4" _tmp="$lock_dir/owner.tmp.$$"
-  printf 'branch=%s\nticket=%s\npid=%s\nclaimed_at=%s\nworktree=%s\n' \
-    "$_branch" "$_ticket" "$_pid" "$(now)" "$_wt" >"$_tmp"
+  local _branch="$1" _ticket="$2" _pid="$3" _wt="$4" _commit="${5:-}" _tmp="$lock_dir/owner.tmp.$$"
+  printf 'branch=%s\nticket=%s\npid=%s\nclaimed_at=%s\nworktree=%s\n%s' \
+    "$_branch" "$_ticket" "$_pid" "$(now)" "$_wt" "${_commit:+commit=$_commit
+}" >"$_tmp"
   mv -f "$_tmp" "$lock_dir/owner"
+}
+
+# "14d 3h", "3h 5m", "12m": how long ago an owner's claimed_at was. Fails when
+# it cannot be read. BSD's date first: GNU's refuses -j.
+held_for() {
+  local _from _s
+  _from=$(date -u -j -f %Y-%m-%dT%H:%M:%SZ "$1" +%s 2>/dev/null ||
+    date -u -d "$1" +%s 2>/dev/null) || return 1
+  _s=$(($(date +%s) - _from))
+  if [[ $_s -lt 60 ]]; then
+    echo "less than a minute"
+  elif [[ $_s -lt 3600 ]]; then
+    echo "$((_s / 60))m"
+  elif [[ $_s -lt 86400 ]]; then
+    echo "$((_s / 3600))h $((_s % 3600 / 60))m"
+  else
+    echo "$((_s / 86400))d $((_s % 86400 / 3600))h"
+  fi
+}
+
+# For a lock the base branch holds, after db_lock_read_owner: what ends it. Not
+# in db_lock_holder's text, which the dispatcher prints again when it changes,
+# and an age changes every minute.
+base_owner_lines() {
+  [[ "$DB_LOCK_OWNER_BRANCH" == "$SLICE_BASE_BRANCH" ]] || return 0
+  local _age
+  _age=$(held_for "$DB_LOCK_OWNER_AT") || _age="an unknown time"
+  if [[ -n "$DB_LOCK_OWNER_COMMIT" ]]; then
+    echo "Held for $_age, by a commit on $SLICE_BASE_BRANCH that releases it when it is over."
+    echo "No land will release it. If that commit was killed, release it from the main checkout:"
+  else
+    echo "Held for $_age. $SLICE_BASE_BRANCH is the base branch, so no land will release this lock."
+    echo "Once its change is committed, release it from the main checkout:"
+  fi
+  echo "    ./scripts/db-lock.sh release"
 }
 
 refuse_claim() {
@@ -132,6 +187,7 @@ refuse_claim() {
   fi
   echo "error: DB lock refused for $this_branch — held by:" >&2
   printf '%s\n' "$_holder" | indent >&2
+  base_owner_lines | indent >&2
   echo "       Do not touch $lock_paths, and do not poll for this to clear. Commit what" >&2
   echo "       you have outside those paths, say who holds the lock, and end your turn." >&2
   echo "       Do not wait for it in the session: the dispatcher ends this session once" >&2
@@ -143,10 +199,38 @@ refuse_claim() {
   exit 1
 }
 
+# What ends a claim made by hand from here.
+until_when() {
+  if [[ "$this_branch" == "$SLICE_BASE_BRANCH" ]]; then
+    echo "no land releases it here: run ./scripts/db-lock.sh release once your change is committed"
+  else
+    echo "hold it until this branch lands; slice-land.sh releases it"
+  fi
+}
+
 cmd_claim() {
+  local _commit=""
+  if [[ "${1:-}" == "--commit" && -n "${2:-}" ]]; then
+    _commit="$2"
+    shift 2
+  fi
   [[ $# -eq 0 ]] || usage
   local _rc=0
   db_lock_read_owner || _rc=$?
+
+  # By hand, while a commit in this checkout holds the lock for itself: the
+  # claim is now this caller's, and that commit must not release it. When the
+  # write fails, the commit has just released it, and it is claimed below.
+  if [[ $_rc -eq 0 && "$DB_LOCK_OWNER_BRANCH" == "$this_branch" &&
+    -n "$DB_LOCK_OWNER_COMMIT" && -z "$_commit" ]]; then
+    if write_owner "$this_branch" "$this_ticket" "$PPID" "$this_wt" 2>/dev/null; then
+      log "claim	$this_branch	ticket=$this_ticket	worktree=$this_wt	by=$(who)"
+      echo "✓ DB lock claimed by $this_branch, from a commit that held it — $(until_when)"
+      return 0
+    fi
+    _rc=0
+    db_lock_read_owner || _rc=$?
+  fi
 
   # The owner, re-claiming: always yes. session-commit.sh runs this on every
   # commit that touches an exclusive path, and the owner's second commit must
@@ -174,10 +258,14 @@ cmd_claim() {
 
   # Free, and the scan is clean. mkdir is the claim.
   if mkdir "$lock_dir" 2>/dev/null; then
-    write_owner "$this_branch" "$this_ticket" "$PPID" "$this_wt"
+    write_owner "$this_branch" "$this_ticket" "$PPID" "$this_wt" "$_commit"
     log "claim	$this_branch	ticket=$this_ticket	worktree=$this_wt	by=$(who)"
     rm -f "$wait_marker"
-    echo "✓ DB lock claimed by $this_branch — hold it until this branch lands; slice-land.sh releases it"
+    if [[ -n "$_commit" ]]; then
+      echo "✓ DB lock claimed by $this_branch for this commit"
+    else
+      echo "✓ DB lock claimed by $this_branch — $(until_when)"
+    fi
     return 0
   fi
 
@@ -194,10 +282,11 @@ cmd_claim() {
 }
 
 cmd_release() {
-  local _landed=""
+  local _landed="" _commit=""
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --landed) _landed="${2:-}"; [[ -n "$_landed" ]] || usage; shift 2 ;;
+      --commit) _commit="${2:-}"; [[ -n "$_commit" ]] || usage; shift 2 ;;
       *) usage ;;
     esac
   done
@@ -215,6 +304,20 @@ cmd_release() {
       exit 1
       ;;
   esac
+
+  # session-commit.sh, giving back the claim it took for one commit, and only
+  # that one. Any other claim of this branch was there before the commit, or
+  # was made by hand during it.
+  if [[ -n "$_commit" ]]; then
+    if [[ "$DB_LOCK_OWNER_COMMIT" == "$_commit" ]]; then
+      rm -rf "$lock_dir"
+      log "release	$DB_LOCK_OWNER_BRANCH	by-commit	by=$(who)"
+      echo "✓ DB lock released by $DB_LOCK_OWNER_BRANCH — it was held for this commit only"
+    elif [[ "$DB_LOCK_OWNER_BRANCH" == "$this_branch" ]]; then
+      echo "⚠️  DB lock still held by $this_branch since $DB_LOCK_OWNER_AT — this commit did not take it. When you are done: ./scripts/db-lock.sh release"
+    fi
+    return 0
+  fi
 
   if [[ -n "$_landed" ]]; then
     if ! in_main_checkout; then
@@ -282,6 +385,7 @@ cmd_status() {
       if db_lock_owner_stale; then
         _db_lock_owner_lines | tail -n +2
       fi
+      base_owner_lines | sed 's/^/    /'
       ;;
   esac
   if [[ -f "$lock_log" ]]; then

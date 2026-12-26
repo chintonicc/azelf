@@ -553,6 +553,7 @@ Generated into `scripts/`, these are what a session inside a worktree uses:
 ./scripts/format.sh --check path/to/file                   # the same, writing nothing
 ./scripts/db-lock.sh claim                                 # before touching exclusiveLockPaths
 ./scripts/db-lock.sh status                                # who holds them, since when
+./scripts/db-lock.sh release                               # give back a claim made by hand on the base branch
 ```
 
 `format.sh` with named paths fails on one that does not exist and that git does not
@@ -1406,6 +1407,14 @@ is parked by the dispatcher until the lock frees. The only override is the opera
 `db-lock.sh transfer <ticket> --reason "…"` from the main checkout, and it is logged
 in `.git/azelf-db.log`. A worktree found dirty under those paths with no claim is
 named as having skipped the protocol.
+
+**On the base branch no land ends a claim.** A commit there that touches these paths
+takes the lock for itself and gives it back when it is over: once the commit exists,
+and also when it is aborted or fails. A claim you took by hand in the main checkout,
+with `db-lock.sh claim`, stays until you run `db-lock.sh release` there. Commits do not
+end it, because you may have more to apply; each one that touches these paths says the
+lock is still held, and since when. While the base branch holds the lock,
+`db-lock.sh status` and a refused claim say for how long, and that no land will release it.
 
 **A slice refused at `claim` is started again when the lock frees.** It commits what
 needs no lock and ends its turn. An agent in a REPL cannot end its own process, so its

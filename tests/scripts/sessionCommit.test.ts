@@ -15,6 +15,7 @@ import {
   makeConsumer,
   sh,
   shResult,
+  startScript,
 } from "./fixture";
 
 /**
@@ -94,6 +95,167 @@ describe("session-commit.sh under an exclusive path", () => {
     expect(r.out).toContain("already held by this worktree (ticket/40)");
     expect(r.out).toContain("without the claim");
     expect(r.out).toContain("✓ committed:");
+  });
+});
+
+/**
+ * On the base branch nothing lands, so nothing would release a claim that a
+ * commit there takes. On consumer-a one was held for 14 days that way.
+ */
+describe("session-commit.sh and the DB lock on the base branch", () => {
+  let c: Consumer;
+  const migration = (cwd: string, name = "001_x.sql") => {
+    writeFileSync(join(cwd, LOCK_PATH, name), "-- sql\n");
+    return `${LOCK_PATH}/${name}`;
+  };
+  const lock = (cwd: string, args: string) =>
+    shResult(cwd, `./scripts/db-lock.sh ${args}`);
+  const hook = (text: string) =>
+    writeFileSync(
+      join(c.main, ".git", "hooks", "pre-commit"),
+      `#!/bin/sh\n${text}\n`,
+      { mode: 0o755 },
+    );
+  const subject = () => git(c.main, "log", "-1", "--format=%s");
+  /** The claim was taken, given back, and is in the log as both. */
+  const expectGivenBack = (out: string) => {
+    expect(out).toContain("✓ DB lock claimed by main for this commit");
+    expect(out).toContain("✓ DB lock released by main");
+    expect(existsSync(c.lockDir)).toBe(false);
+    const log = readFileSync(c.lockLog, "utf8");
+    expect(log).toMatch(/\tclaim\tmain\t/);
+    expect(log).toMatch(/\trelease\tmain\tby-commit\t/);
+  };
+
+  beforeEach(() => {
+    c = makeConsumer({ lockPaths: [LOCK_PATH], worktrees: [40], remote: true });
+    mkdirSync(join(c.main, ".git", "hooks"), { recursive: true });
+  });
+  afterEach(() => rmSync(c.root, { recursive: true, force: true }));
+
+  it("leaves the lock free after the commit, and a slice can claim it", () => {
+    const r = commit(c.main, "feat: migration", migration(c.main));
+    expect(r.ok, r.out).toBe(true);
+    expect(subject()).toBe("feat: migration");
+    expectGivenBack(r.out);
+    expect(r.out).not.toContain("still held");
+    expect(lock(c.wt(40), "claim").ok).toBe(true);
+  });
+
+  it("holds the lock while the commit is made", () => {
+    hook("cp .git/azelf-db.lock/owner .git/owner-seen");
+    const r = commit(c.main, "feat: migration", migration(c.main));
+    expect(r.ok, r.out).toBe(true);
+    expect(readFileSync(join(c.main, ".git", "owner-seen"), "utf8")).toContain(
+      "branch=main\n",
+    );
+  });
+
+  it("keeps a claim that was there before, and says so", () => {
+    expect(lock(c.main, "claim").ok).toBe(true);
+    const before = readFileSync(join(c.lockDir, "owner"), "utf8");
+    const r = commit(c.main, "feat: migration", migration(c.main));
+    expect(r.ok, r.out).toBe(true);
+    const since = before.match(/^claimed_at=(.*)$/m)?.[1];
+    const line = r.out.split("\n").find((l) => l.includes("still held"));
+    expect(line).toContain(`DB lock still held by main since ${since}`);
+    expect(line).toContain("./scripts/db-lock.sh release");
+    expect(readFileSync(join(c.lockDir, "owner"), "utf8")).toBe(before);
+    expect(lock(c.main, "release").ok).toBe(true);
+  });
+
+  it("does not release a claim made by hand while the commit runs", () => {
+    hook("./scripts/db-lock.sh claim > .git/claim-out 2>&1");
+    const r = commit(c.main, "feat: migration", migration(c.main));
+    expect(r.ok, r.out).toBe(true);
+    expect(readFileSync(join(c.main, ".git", "claim-out"), "utf8")).toContain(
+      "✓ DB lock claimed by main, from a commit that held it",
+    );
+    expect(r.out).toContain("DB lock still held by main since ");
+    expect(existsSync(c.lockDir)).toBe(true);
+  });
+
+  it("gives its claim back when the commit fails", () => {
+    hook("exit 1");
+    const r = commit(c.main, "feat: migration", migration(c.main));
+    expect(r.ok).toBe(false);
+    expect(subject()).toBe("init");
+    expectGivenBack(r.out);
+  });
+
+  it("keeps an earlier claim when the commit fails", () => {
+    expect(lock(c.main, "claim").ok).toBe(true);
+    hook("exit 1");
+    expect(commit(c.main, "feat: x", migration(c.main)).ok).toBe(false);
+    expect(existsSync(c.lockDir)).toBe(true);
+  });
+
+  it("gives its claim back when the push fails", () => {
+    sh(
+      c.root,
+      `git clone -q remote other && cd other && git -c user.email=t@t -c user.name=t commit -q --allow-empty -m "feat: theirs" && git push -q origin main`,
+    );
+    const r = shResult(
+      c.main,
+      `./scripts/session-commit.sh -y --push -m "feat: migration" ${migration(
+        c.main,
+      )}`,
+    );
+    expect(r.ok).toBe(false);
+    expect(r.out).toContain("origin/main has commits you don't have");
+    expect(subject()).toBe("feat: migration");
+    expectGivenBack(r.out);
+  });
+
+  it("gives its claim back when the question is answered with no", () => {
+    // `script` for a terminal: without one the script refuses before it asks.
+    const cmd = `./scripts/session-commit.sh -m x ${migration(c.main)}`;
+    const r = shResult(
+      c.main,
+      process.platform === "darwin"
+        ? `(sleep 1; echo n; sleep 1) | script -q /dev/null ${cmd}`
+        : `(sleep 1; echo n; sleep 1) | script -qec ${JSON.stringify(
+            cmd,
+          )} /dev/null`,
+    );
+    expect(r.ok).toBe(false);
+    expect(r.out).toContain("Aborted — nothing committed");
+    expect(subject()).toBe("init");
+    expectGivenBack(r.out);
+  });
+
+  it("gives its claim back when it is ended by a signal", async () => {
+    hook("touch .git/hook-runs; sleep 2; exit 1");
+    const path = migration(c.main);
+    const s = startScript(
+      c.main,
+      `./scripts/session-commit.sh -y -m x ${path} & pid=$!
+      while [ ! -e .git/hook-runs ]; do sleep 0.1; done
+      kill -TERM $pid; wait $pid`,
+    );
+    expect(await s.exited).not.toBe(0);
+    expectGivenBack(s.output());
+  });
+
+  it("is refused while a slice holds the lock, and leaves that claim alone", () => {
+    expect(lock(c.wt(40), "claim").ok).toBe(true);
+    const r = commit(c.main, "feat: migration", migration(c.main));
+    expect(r.ok).toBe(false);
+    expect(r.out).toContain("(ticket/40, holds the DB lock since ");
+    expect(r.out).not.toContain("released");
+    expect(readFileSync(join(c.lockDir, "owner"), "utf8")).toContain(
+      "branch=ticket/40\n",
+    );
+  });
+
+  it("holds a slice's claim after its commit", () => {
+    const r = commit(c.wt(40), "feat: migration", migration(c.wt(40)));
+    expect(r.ok, r.out).toBe(true);
+    expect(r.out).toContain("hold it until this branch lands");
+    expect(r.out).not.toContain("released");
+    expect(lock(c.main, "status --porcelain").out).toMatch(
+      /^held\tticket\/40\t/,
+    );
   });
 });
 

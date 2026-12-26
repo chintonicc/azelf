@@ -278,7 +278,20 @@ while ! mkdir "$lock_dir" 2>/dev/null; do
   sleep 1
   waited=$((waited + 1))
 done
-trap 'rmdir "$lock_dir" 2>/dev/null || true' EXIT
+
+# The DB lock's claim, when this run took it for its own commit on the base
+# branch: the mark it was taken with, empty otherwise. See the DB-lock block
+# below. Given back once the commit exists, and by the trap on every other way
+# out, before this mutex goes.
+db_claim=""
+release_db_claim() {
+  [[ -n "$db_claim" ]] || return 0
+  local mark="$db_claim"
+  db_claim=""
+  "$SLICE_AZELF_DIR/scripts/db-lock.sh" release --commit "$mark" 2>&1 | sed 's/^/  /' ||
+    echo "⚠️  could not release the DB lock — see ./scripts/db-lock.sh status" >&2
+}
+trap 'release_db_claim; rmdir "$lock_dir" 2>/dev/null || true' EXIT
 
 # ─── Push ───────────────────────────────────────────────────────────────
 # Fetch, and send only what fast-forwards. Under the lock, for both callers:
@@ -391,6 +404,11 @@ echo "────────────────────────�
 # claim as its backstop; for the owner it prints as a warning, because the
 # claim is the authority and a warning is what gets a skipped protocol seen.
 #
+# In a slice the claim is then held until the branch lands. On the base branch
+# nothing lands, so there the claim is made with a mark (`--commit`), and this
+# run releases what it took itself as soon as it is over. A claim that was there
+# before is not touched, only named.
+#
 # Under this script's own commit mutex, so two commits never reach this point
 # at once. NOTE: source by a path relative to repo root, not `dirname "$0"` —
 # we already `cd`'d to repo root above, so re-deriving from $0 here would
@@ -405,9 +423,14 @@ echo "────────────────────────�
 if [[ ${#SLICE_EXCLUSIVE_LOCK_PATHS[@]} -gt 0 ]]; then
   source "scripts/db-lock-check.sh"
   if git diff --cached --name-only -- "${paths[@]}" | grep -qE "$(db_lock_re)"; then
-    if claim_out=$("$SLICE_AZELF_DIR/scripts/db-lock.sh" claim 2>&1); then
+    # Set before the claim, so the trap knows of it from the moment it is held.
+    if [[ "$(git rev-parse --abbrev-ref HEAD)" == "$SLICE_BASE_BRANCH" ]]; then
+      db_claim="$$.$(date +%s).$RANDOM"
+    fi
+    if claim_out=$("$SLICE_AZELF_DIR/scripts/db-lock.sh" claim ${db_claim:+--commit "$db_claim"} 2>&1); then
       printf '%s\n' "$claim_out" | sed 's/^/  /'
     else
+      db_claim=""
       echo "error: this commit touches ${SLICE_EXCLUSIVE_LOCK_PATHS[*]}, and the DB lock is not yours:" >&2
       printf '%s\n' "$claim_out" | sed 's/^/       /' >&2
       echo "       Nothing was committed. Only one worktree may touch those paths at a time." >&2
@@ -461,6 +484,9 @@ fi
 if $do_amend; then
   echo "✓ amended: ${amend_from%% *} → $(git log -1 --format='%h %s')"
 fi
+# Before the push: the lock waits for the change to be on the base branch, and
+# it is, whatever the push does.
+release_db_claim
 
 # ─── Optional push ──────────────────────────────────────────────────────
 if $do_push; then
