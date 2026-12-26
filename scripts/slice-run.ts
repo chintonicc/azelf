@@ -8555,17 +8555,22 @@ try {
     let ready = runnable(tickets, holder !== "");
     // A land takes as long as its gates and its review do, so the labels read
     // at the top of this round are old by now. Read again for what is about to
-    // start, and only then.
+    // start, and only then. One that turns out paused gives its slot to a ticket
+    // whose label is just as old, so this goes on until every ticket in the
+    // free slots has been read since the land.
     if (landTried && free > 0) {
-      const next = ready.slice(0, free).filter((t) => !hasWorktree(t.id));
-      for (const t of next) {
+      const readSinceLand = new Set<TicketId>();
+      const nextUnread = () =>
+        ready
+          .slice(0, free)
+          .find((t) => !readSinceLand.has(t.id) && !hasWorktree(t.id));
+      for (let t = nextUnread(); t !== undefined; t = nextUnread()) {
+        readSinceLand.add(t.id);
         try {
           readAgain(t);
         } catch {
           // Its last state stands, as in refreshOpenState.
         }
-      }
-      if (next.length) {
         notePaused(tickets);
         ready = runnable(tickets, holder !== "");
       }

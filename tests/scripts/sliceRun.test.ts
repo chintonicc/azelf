@@ -7564,6 +7564,34 @@ describe("a ticket that loses its ready label during the run", () => {
     expect(d.output()).not.toContain("prepping #41");
   });
 
+  it("reads on after a land until the slot goes to a ticket that kept its label", async () => {
+    c = makeConsumer({
+      worktrees: [40],
+      remote: true,
+      agent: ["true"],
+      launch: true,
+      startingGraceMs: 500,
+      gate: ["bash", "-c", "until [ -e ../gate-go ]; do sleep 0.1; done"],
+    });
+    commitIn(c.wt(40), "a.txt", "a\n", "feat: a");
+    for (const id of ["40", "41", "42", "43"]) c.setTicket(id, {});
+    sh(c.wt(40), "./scripts/slice-done.sh");
+    d = startDispatcher(c, args("--max", "1", "40", "41", "42", "43"));
+    await d.until("1 marked done — landing one");
+    c.setTicket("41", { ready: false });
+    c.setTicket("42", { ready: false });
+    writeFileSync(join(c.root, "gate-go"), "");
+
+    await d.until("prepping #43");
+    const landed = /\[round (\d+)\] 1 marked done/.exec(d.output())?.[1];
+    expect(d.output()).toContain(`[round ${landed}] starting #43\n`);
+    expect(times(PAUSED)).toBe(1);
+    expect(times("#42 is paused")).toBe(1);
+    expect(d.output()).not.toContain("prepping #41");
+    expect(d.output()).not.toContain("prepping #42");
+    expect(d.output()).not.toContain("failed to prep");
+  });
+
   it("relaunches a slice that has a worktree, label or not", async () => {
     c = makeConsumer({ worktrees: [40], remote: true, agent: ["true"] });
     c.setTicket("40", {});

@@ -44,6 +44,13 @@ writes `ready-for-human`), such a ticket stays in the plan as `[waiting on a hum
 and holds its dependents. A run where only those are left stops and prints the
 command to pick it up after someone closes them.
 
+**Taking the ready label off pauses a ticket that has not started.** The run says so
+once, counts it as `N paused`, and gives its slot to the next ticket; putting the label
+back puts it in the run again. A slice that already has a worktree goes on without the
+label. A run with only paused tickets left, and tickets that wait on them, ends, exits 1
+and prints the command to start them. That command names the tickets, so it starts them
+without the label too: someone held them back, so ask before you run it.
+
 They always come from **the repo you are standing in** — `gh` resolves the owner and
 name from the git remote of the working directory, so there is nothing to configure
 and no way for one repo's tickets to leak into another's run. The ticket body is then
