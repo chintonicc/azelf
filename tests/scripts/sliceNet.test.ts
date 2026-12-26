@@ -41,6 +41,30 @@ const SAMPLES: [string, boolean][] = [
     "LibreSSL SSL_connect: SSL_ERROR_SYSCALL in connection to github.com:443",
     true,
   ],
+  [
+    'Get "https://api.github.com/repos/a/b/issues/12": http2: client conn could not be established',
+    true,
+  ],
+  [
+    'Post "https://api.github.com/graphql": http2: client connection lost',
+    true,
+  ],
+  [
+    'Post "https://api.github.com/graphql": http: server closed idle connection',
+    true,
+  ],
+  [
+    "write tcp 10.0.0.1:1->140.82.121.6:443: use of closed network connection",
+    true,
+  ],
+  ["write tcp 10.0.0.1:1->140.82.121.6:443: write: broken pipe", true],
+  ["dial tcp 140.82.121.4:443: connect: no route to host", true],
+  ["dial tcp 140.82.121.4:443: connect: host is down", true],
+  ["ssh: connect to host github.com port 22: Network is down", true],
+  [
+    "error connecting to api.github.com\ncheck your internet connection or https://githubstatus.com",
+    true,
+  ],
   ["HTTP 502: Bad Gateway (https://api.github.com/graphql)", true],
   ["HTTP 503: Service Unavailable", true],
   ["HTTP 504: Gateway Timeout", true],
@@ -60,6 +84,12 @@ const SAMPLES: [string, boolean][] = [
   ],
   ["! [rejected]        main -> main (non-fast-forward)", false],
   ["! [remote rejected] HEAD -> x (permission denied)", false],
+  [
+    'http2: server sent GOAWAY and closed the connection; LastStreamID=7, ErrCode=ENHANCE_YOUR_CALM, debug=""',
+    false,
+  ],
+  ["stream error: stream ID 7; REFUSED_STREAM; received from peer", false],
+  ["the network is down for maintenance, and so is the host", false],
   ["not today", false],
   ["the rest thereof, and geoffrey", false],
   ["", false],

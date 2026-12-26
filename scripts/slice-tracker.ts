@@ -7,8 +7,9 @@
  *   tracker.body(id)           # the ticket text — the spec a slice is built to
  *   tracker.close(id, comment) # the step that unblocks the next wave (see below)
  *
- * and three optional ones: `children(id)` and `parentClaims()` for hierarchy,
- * `addBlocker(id, blockerId)` for `--sync-edges`.
+ * and five optional ones: `children(id)` and `parentClaims()` for hierarchy,
+ * `addBlocker(id, blockerId)` for `--sync-edges`, `thread(id)` for a ticket with
+ * its comments, `idAfter(before, id)` for a project in several repos.
  *
  * `slice.config.ts` names one under `tracker`; `github()` below is the adapter
  * that ships. Nothing here reads the config, on purpose — the config imports
@@ -907,7 +908,15 @@ export function github(opts: GithubOptions = {}): Tracker {
     return own;
   };
 
-  // `owner/repo#n` is a ticket in another repo, as `blockers` names it:
+  /**
+   * The id of ticket `n` in `repo` (lower case; none is this repo). `blockers`
+   * and `idAfter` both ask here, because they have to agree: a ticket named two
+   * ways would be two tickets to the plan.
+   */
+  const idIn = (repo: string | undefined, n: TicketId): TicketId =>
+    !repo || repo === ownRepo() ? n : `${repo}#${n}`;
+
+  // `owner/repo#n` is a ticket in another repo, as `idIn` writes it:
   // its repo and its number, or nothing for this repo's own id.
   const inOtherRepo = (id: TicketId): [string, string] | undefined => {
     const m = id.match(/^([^/#\s]+\/[^/#\s]+)#([0-9]+)$/);
@@ -920,8 +929,7 @@ export function github(opts: GithubOptions = {}): Tracker {
     refTemplate: "#{n}",
 
     idAfter(before, id) {
-      const repo = repoNamed(before);
-      return !repo || repo === ownRepo() ? id : `${repo}#${id}`;
+      return idIn(repoNamed(before), id);
     },
 
     listReady(label) {
@@ -1045,10 +1053,7 @@ export function github(opts: GithubOptions = {}): Tracker {
           .join("/")
           .toLowerCase();
         return {
-          id:
-            !repo || repo === ownRepo()
-              ? String(b.number)
-              : `${repo}#${b.number}`,
+          id: idIn(repo, String(b.number)),
           state: stateOf(b.state),
         };
       });

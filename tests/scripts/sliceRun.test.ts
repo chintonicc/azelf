@@ -6105,6 +6105,34 @@ VERDICT: BLOCK is not this section's to say
     expect(existsSync(marker(fx, FINDING))).toBe(false);
   });
 
+  it.each([
+    ["what the red gates said", "gates-40.md"],
+    ["the review's finding", "ticket-40.md"],
+  ])(
+    "where git does not ignore .slice-reviews/: says that %s stays behind, and where it is",
+    (what, file) => {
+      const fx = done();
+      reviewed(fx, "the second finding\nVERDICT: BLOCK");
+      const source = join(fx.main, ".slice-reviews", file);
+      if (file.startsWith("gates"))
+        writeFileSync(source, "# Red gates — #40\n");
+      const exclude = join(fx.main, ".git", "info", "exclude");
+      writeFileSync(
+        exclude,
+        readFileSync(exclude, "utf8").replace(".slice-reviews/\n", ""),
+      );
+
+      const r = azelfRelaunch(fx, "40");
+
+      expect(r.code).toBe(0);
+      expect(r.out).toContain(
+        `#40 goes back to a session, but without ${what}: git does not ignore .slice-reviews/ in its worktree (run azelf init in the main checkout). It is in ${source}.`,
+      );
+      expect(r.out).not.toContain("gave no BLOCK");
+      expect(existsSync(marker(fx, FINDING))).toBe(false);
+    },
+  );
+
   it("a review that could not run is no finding", () => {
     const fx = done();
     reviewed(fx, "(spec review did not return — treating as BLOCK)");
@@ -7790,11 +7818,12 @@ describe("azelf on-base — a command on the slice's base", () => {
    * #40 adds mine.txt; the base has base.txt. The install touches
    * installed-here, and provisionCopy brings .env.local from the main checkout.
    */
-  const slice = () => {
+  const slice = (install = "touch installed-here", limit = "") => {
     const fx = makeConsumer({
       worktrees: [40],
-      configExtra:
-        'provisionCopy: [".env.local"],\n  install: ["bash", "-c", "touch installed-here"],',
+      configExtra: `provisionCopy: [".env.local"],\n  install: ${JSON.stringify(
+        ["bash", "-c", install],
+      )}, ${limit}`,
     });
     c = fx;
     writeFileSync(join(fx.main, ".env.local"), "LOCAL\n");
@@ -7850,6 +7879,23 @@ describe("azelf on-base — a command on the slice's base", () => {
     expect(r.out).toContain("✗ on the base");
     expect(baseline(fx)).toContain("exit: 3\n");
     expect(baseline(fx)).toContain("RED");
+    gone(fx);
+  });
+
+  it("stops an install that hangs at the limit, says so, and does not run the command", () => {
+    const fx = slice("sleep 600 & wait", "installTimeoutMinutes: 0.02,");
+
+    const r = shResult(
+      fx.wt(40),
+      "./scripts/slice-on-base.sh -- touch ../command-ran",
+    );
+
+    expect(r.code, r.out).toBe(1);
+    expect(r.out).toContain(
+      "✗ the install was stopped there (bash -c sleep 600 & wait): still running after 0.02 minutes (installTimeoutMinutes)",
+    );
+    expect(existsSync(join(fx.root, "command-ran"))).toBe(false);
+    expect(existsSync(join(fx.wt(40), ".slice-baseline"))).toBe(false);
     gone(fx);
   });
 

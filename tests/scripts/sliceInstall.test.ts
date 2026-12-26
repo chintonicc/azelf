@@ -180,17 +180,40 @@ describe("the time limit on the install", () => {
     shResult(fx.main, "./scripts/slice-session.sh 40 --prep-only");
 
   it("stops a hung install with its child, says so, and goes on when the retry works", () => {
-    // The limit is also what the second install has to finish in, on a busy
-    // machine, so this one is not as short as it could be.
+    // Ten minutes, so a busy machine cannot run the second install into the
+    // limit. The first one is not waited out: its timer, and only that one,
+    // fires once the install hangs on its child.
     c = consumer(
       `${LOG()}; [ $(wc -l < '${dir}/starts') -gt 1 ] && exit 0; ${HANG()}`,
-      "installTimeoutMinutes: 0.2,",
+      "installTimeoutMinutes: 10,",
+    );
+    const preload = join(dir, "first-limit.ts");
+    writeFileSync(
+      preload,
+      `import { existsSync, readFileSync } from "node:fs";
+const child = ${JSON.stringify(join(dir, "child"))};
+const real = globalThis.setTimeout;
+let first = process.argv[1]?.endsWith("slice-install-run.ts");
+globalThis.setTimeout = ((fn, ms, ...args) => {
+  if (!first || ms !== 600_000) return real(fn, ms, ...args);
+  first = false;
+  const poll = setInterval(() => {
+    if (!existsSync(child) || !readFileSync(child, "utf8").trim()) return;
+    clearInterval(poll);
+    fn();
+  }, 20);
+  return poll;
+}) as typeof setTimeout;
+`,
     );
 
-    const r = prep(c);
+    const r = shResult(
+      c.main,
+      `BUN_OPTIONS='--preload=${preload}' ./scripts/slice-session.sh 40 --prep-only`,
+    );
 
     expect(r.out).toMatch(
-      /warning: 'bash -c .*' was still running after 0\.2 minutes \(installTimeoutMinutes\) — stopped it and its child processes, trying once more …/,
+      /warning: 'bash -c .*' was still running after 10 minutes \(installTimeoutMinutes\) — stopped it and its child processes, trying once more …/,
     );
     expect(r.out).toContain("✓ dependencies installed (bash -c ");
     expect(r.ok).toBe(true);
@@ -227,6 +250,23 @@ describe("the time limit on the install", () => {
     expect(r.out).toContain("no such package");
     expect(r.out).toContain("failed in the new worktree.");
     expect(r.out).not.toContain("still running");
+  });
+
+  it("says so in one line when the install cannot be started at all", () => {
+    // A directory that is a file: `spawn` throws that, where a missing command
+    // is an event.
+    const file = join(dir, "a-file");
+    writeFileSync(file, "");
+
+    const r = shResult(
+      AZELF,
+      `bun scripts/slice-install-run.ts '${file}' 10 2 true`,
+    );
+
+    expect(r.code).toBe(127);
+    expect(r.out).toMatch(
+      /^error: 'true' could not be started: ENOTDIR: .*\n$/,
+    );
   });
 
   it("sets no limit with 0", () => {

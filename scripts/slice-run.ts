@@ -3568,13 +3568,15 @@ function throwawayCheckout(
   if (deps === "install") {
     const install = installFor(config.install, dir, "prep");
     if (install.argv.length === 0) return null;
-    console.log(`  installing: ${installName(install.argv)} (${install.why})`);
-    const r = run(install.argv, { cwd: dir, inherit: true, allowFail: true });
-    return r.ok
-      ? null
-      : `the install failed there (${installName(install.argv)}, exit ${
-          r.status ?? "on a signal"
-        })`;
+    const name = installName(install.argv);
+    console.log(`  installing: ${name} (${install.why})`);
+    const r = installOnce(dir, install.argv, { inherit: true });
+    if (r.ok) return null;
+    return r.status === INSTALL_TIMED_OUT
+      ? `the install was stopped there (${name}): still running after ${minutesText(
+          installTimeoutMinutes,
+        )} (installTimeoutMinutes)`
+      : `the install failed there (${name}, exit ${r.status ?? "on a signal"})`;
   }
   if (existsSync(join(deps.link, "node_modules"))) {
     symlinkSync(join(deps.link, "node_modules"), join(dir, "node_modules"));
@@ -5818,6 +5820,10 @@ function lastBlock(id: TicketId): string | null {
     : null;
 }
 
+/**
+ * How a gate report starts. slice-session.sh matches this text, written by hand
+ * there, to tell the report from a review's finding: change both together.
+ */
 const RED_GATES_HEADING = "# Red gates";
 /**
  * What the red gates of this slice's last land said, in the main checkout,
@@ -5879,8 +5885,15 @@ function relaunchRefusal(id: TicketId): string | null {
  * Returns what it did, for the line the caller prints.
  */
 function markForRelaunch(id: TicketId): {
+  /** Where the new session finds it, in its worktree. */
   finding: string | null;
-  /** The finding is what the gates said, not a review's. */
+  /**
+   * The same in the main checkout, or null when there was nothing to pass on.
+   * With this and no `finding`, git does not ignore the worktree's
+   * `.slice-reviews/`, and a file there would make the slice dirty.
+   */
+  source: string | null;
+  /** It is what the gates said, not a review's finding. */
   gates: boolean;
   ended: number | null;
   stuck: boolean;
@@ -5916,6 +5929,11 @@ function markForRelaunch(id: TicketId): {
   const stuck = ended !== null && !endAgentUnder(ended);
   return {
     finding: existsSync(finding) ? finding : null,
+    source: block
+      ? gates
+        ? gateReportPath(id)
+        : join(REVIEW_DIR, `ticket-${id}.md`)
+      : null,
     gates,
     ended,
     stuck,
@@ -6332,6 +6350,27 @@ function catchUp(
   return { ran };
 }
 
+/**
+ * One install in `dir`, under `installTimeoutMinutes`; `INSTALL_TIMED_OUT` when
+ * that ended it. Not tried twice, as the prep does: what asked can be run again.
+ */
+const installOnce = (
+  dir: string,
+  argv: string[],
+  opts: { inherit?: boolean } = {},
+) =>
+  run(
+    [
+      process.execPath,
+      INSTALL_SCRIPT,
+      dir,
+      String(installTimeoutMinutes),
+      "1",
+      ...argv,
+    ],
+    { ...opts, cwd: ownRoot, allowFail: true },
+  );
+
 /** How the message of a failed step ends: what the reader runs next. */
 const thenAgain = (id: TicketId, by: CatchUpBy): string =>
   by === "land"
@@ -6341,7 +6380,7 @@ const thenAgain = (id: TicketId, by: CatchUpBy): string =>
 /** Why a step runs when there is no record to say what the base brought. */
 const NO_RECORD = "nothing says what this worktree was last installed against";
 
-/** `catchUp`'s install step. Not tried twice here: a retry of the slice does that. */
+/** `catchUp`'s install step. */
 function reinstall(
   id: TicketId,
   brought: string[] | null,
@@ -6367,17 +6406,7 @@ function reinstall(
   console.log(
     `  ${ref(id)}: ${why} — reinstalling in its worktree (${name}) …`,
   );
-  const { ok, out, status } = run(
-    [
-      process.execPath,
-      INSTALL_SCRIPT,
-      worktreeFor(id),
-      String(installTimeoutMinutes),
-      "1",
-      ...install.argv,
-    ],
-    { cwd: ownRoot, allowFail: true },
-  );
+  const { ok, out, status } = installOnce(worktreeFor(id), install.argv);
   if (ok) return { ran: [name] };
   for (const line of out.split("\n").slice(-8)) {
     console.log(`     ${line}`);
@@ -7867,13 +7896,14 @@ if (flag("--relaunch")) {
   }
   const r = markForRelaunch(id);
   writeFileSync(join(worktreeFor(id), RETRY_MARKER), `${Date.now()}\n`);
+  const said = r.gates ? "what the red gates said" : "the review's finding";
   console.log(
     `  ✓ ${ref(id)} goes back to a session${
       r.finding
-        ? `, with ${
-            r.gates ? "what the red gates said" : "the review's finding"
-          } in ${r.finding}`
-        : " — its last review gave no BLOCK to pass on"
+        ? `, with ${said} in ${r.finding}`
+        : r.source
+          ? `, but without ${said}: git does not ignore ${LAST_BLOCK_DIR}/ in its worktree (run azelf init in the main checkout). It is in ${r.source}`
+          : " — its last review gave no BLOCK to pass on"
     }.${endedSaid(r)}`,
   );
   const holder = liveClaim(id);

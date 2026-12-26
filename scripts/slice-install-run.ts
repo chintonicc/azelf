@@ -38,6 +38,7 @@
 
 import { type ChildProcess, spawn } from "node:child_process";
 import { INSTALL_TIMED_OUT, installName, minutesText } from "./slice-install";
+import { spawnFailure } from "./slice-par";
 
 /** How long a stopped install gets to end on its own, before SIGKILL. */
 const KILL_AFTER_MS = 5_000;
@@ -90,13 +91,26 @@ async function stop(sig: NodeJS.Signals): Promise<void> {
 function attempt(): Promise<number | null> {
   return new Promise((resolve) => {
     let timedOut = false;
-    const c = spawn(bin, args, {
-      cwd: dir,
-      // `cwd` moves the process and leaves PWD naming the caller's directory.
-      env: { ...process.env, PWD: dir },
-      stdio: "inherit",
-      detached: grouped,
-    });
+    const notStarted = (e: unknown) => {
+      console.error(
+        `error: '${name}' could not be started: ${spawnFailure(e)}`,
+      );
+      resolve(127);
+    };
+    let c: ChildProcess;
+    try {
+      c = spawn(bin, args, {
+        cwd: dir,
+        // `cwd` moves the process and leaves PWD naming the caller's directory.
+        env: { ...process.env, PWD: dir },
+        stdio: "inherit",
+        detached: grouped,
+      });
+    } catch (e) {
+      // Some failures are thrown and not an event: a `dir` that is a file.
+      notStarted(e);
+      return;
+    }
     child = c;
     const timer = grouped
       ? setTimeout(
@@ -109,8 +123,7 @@ function attempt(): Promise<number | null> {
       : undefined;
     c.on("error", (e) => {
       clearTimeout(timer);
-      console.error(`error: '${name}' could not be started: ${e.message}`);
-      resolve(127);
+      notStarted(e);
     });
     c.on("exit", (code) => {
       clearTimeout(timer);

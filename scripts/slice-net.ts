@@ -11,6 +11,11 @@
  * Read from the error text, because that is all `gh` and `git` give. A sign-in
  * problem, a 404 and a rate limit are not on it: trying them again at once
  * changes nothing, and a rate limit is made worse.
+ *
+ * `gh` is Go, and its HTTP client names a connection it could not make or lost
+ * in words of its own; the ones here were checked against the binary (gh 2.94.0).
+ * Left out, because GitHub can mean them: `http2: server sent GOAWAY` and
+ * `stream error`, which carry a code that may say "too many requests".
  */
 
 const NETWORK_ERRORS: RegExp[] = [
@@ -27,6 +32,14 @@ const NETWORK_ERRORS: RegExp[] = [
   /failed to connect to/i,
   /network is unreachable/i,
   /can't assign requested address/i,
+  // Go's and ssh's `connect`: "connect: no route to host", "connect to host …".
+  /\bconnect\b.*: (?:no route to host|host is down|network is down)/i,
+  /http2: client conn(?:ection)? (?:could not be established|lost|not usable|is closed)/i,
+  /http: server closed idle connection/i,
+  /use of closed network connection/i,
+  /write: broken pipe/i,
+  // What `gh` prints in place of every DNS error, "no such host" included.
+  /^error connecting to \S+\s+check your internet connection/im,
   /HTTP 50[234]/i,
   /the remote end hung up/i,
   /RPC failed/i,

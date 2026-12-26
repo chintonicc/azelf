@@ -521,11 +521,6 @@ describe("atCommit", () => {
   });
 });
 
-/**
- * `when`: a gate that judges one part of the tree runs only for a diff that
- * touches it. A native build is minutes; a slice that changed a locale file
- * should not wait for it, and should not be told it passed.
- */
 describe("runGates with onGateEnd", () => {
   const ends = (
     gates: Gate[],
@@ -681,6 +676,11 @@ describe("gateLine", () => {
   });
 });
 
+/**
+ * `when`: a gate that judges one part of the tree runs only for a diff that
+ * touches it. A native build is minutes; a slice that changed a locale file
+ * should not wait for it, and should not be told it passed.
+ */
 describe("runGates with when", () => {
   const clean = { ok: true, out: "" };
   const native = exitCode(["native"], { when: ["ios/**", "scripts/*.swift"] });
