@@ -2356,6 +2356,7 @@ index.ts                the public surface a slice.config.ts imports
 scripts/
   slice-run.ts          the dispatcher — waves, launching, landing, escalation
   slice-config.ts       the loader: finds and validates slice.config.ts
+  slice-config-types.ts what slice.config.ts may say: types only, no run-time code
   slice-gates.ts        the gate contract and its three shapes
   slice-lock.ts         the land and gate locks: taken whole, taken over from the dead, the land's keyed by the remote
   slice-hold.ts         holds: git's worktree lock on a worktree in use by hand

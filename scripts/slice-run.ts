@@ -3284,7 +3284,8 @@ function throwawayCheckout(
 /**
  * Run the test files this slice adds or changes against the base branch as it
  * was before the slice, for the spec review to read. See `testOnBase` in
- * slice-config.ts for why, and for why the answer is evidence and not a gate.
+ * slice-config-types.ts for why, and for why the answer is evidence and not a
+ * gate.
  *
  * Null when the feature is off or the slice touches no test file: nothing is
  * said. Otherwise `line` is the run log's, and `section` the prompt's, absent
@@ -8206,9 +8207,9 @@ function stopOnError(why: string): void {
 
 /**
  * `caffeinate -is -w <this pid>` while the run lasts, on macOS, unless
- * `keepAwake: false` (slice-config.ts says why). `-w` ends it with this
- * process, however this process ends. Not for `--once`, which is over in a
- * round. A Mac without the binary runs as it did, without the line.
+ * `keepAwake: false` (slice-config-types.ts says why). `-w` ends it
+ * with this process, however this process ends. Not for `--once`, which is
+ * over in a round. A Mac without the binary runs as it did, without the line.
  */
 function keepMacAwake(): void {
   if (config.keepAwake === false || once || process.platform !== "darwin") {

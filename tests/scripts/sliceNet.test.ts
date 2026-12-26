@@ -72,10 +72,14 @@ describe("isNetworkError", () => {
 
   it("the command the shell asks gives the same answers", () => {
     for (const [text, want] of SAMPLES) {
-      const r = spawnSync("bun", [join(AZELF, "scripts", "slice-net.ts")], {
-        input: text,
-        encoding: "utf8",
-      });
+      const r = spawnSync(
+        "bun",
+        [join(AZELF, "scripts", "slice-net-check.ts")],
+        {
+          input: text,
+          encoding: "utf8",
+        },
+      );
       expect([text, r.status]).toEqual([text, want ? 0 : 1]);
     }
   });

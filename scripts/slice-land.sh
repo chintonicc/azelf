@@ -239,7 +239,7 @@ fi
 # can stop the clock, as the dispatcher's are.
 net_out=""
 is_network_error() {
-  printf '%s' "$1" | bun "$SLICE_AZELF_DIR/scripts/slice-net.ts"
+  printf '%s' "$1" | bun "$SLICE_AZELF_DIR/scripts/slice-net-check.ts"
 }
 net_retry() {
   local status=0 delay
