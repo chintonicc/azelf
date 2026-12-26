@@ -75,6 +75,15 @@
 
 set -euo pipefail
 
+# The name to print in usage and in the commands suggested below. A script that
+# runs this one (session-commit.sh, slice-land.sh) passes on the name its own
+# shim exported, and a refused commit then suggested `session-commit.sh
+# transfer`. Only a name that is this script's is taken.
+case "${AZELF_INVOKED_AS:-}" in
+  db-lock.sh | */db-lock.sh) ;;
+  *) unset AZELF_INVOKED_AS ;;
+esac
+
 usage() {
   local me="${AZELF_INVOKED_AS:-$0}"
   echo "usage: $me claim" >&2

@@ -8,6 +8,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { shimText } from "../../scripts/slice-init";
 import {
   AZELF,
   type Consumer,
@@ -74,6 +75,21 @@ describe("session-commit.sh under an exclusive path", () => {
     expect(existsSync(join(c.wt(40), ".slice-lock-wait"))).toBe(true);
     // The file itself is left alone: it is the agent's work, not the tool's.
     expect(existsSync(join(c.wt(40), p))).toBe(true);
+  });
+
+  it("names db-lock.sh in the transfer command when run through init's shim", () => {
+    expect(shResult(c.wt(44), "./scripts/db-lock.sh claim").ok).toBe(true);
+    // The fixture's shims do not export AZELF_INVOKED_AS; the one init writes
+    // does, and db-lock.sh inherits it from this script.
+    writeFileSync(
+      join(c.wt(40), "scripts", "session-commit.sh"),
+      shimText({ name: "session-commit.sh", how: "exec", fallback: AZELF }),
+      { mode: 0o755 },
+    );
+    const r = commit(c.wt(40), "feat: migration", migration(40));
+    expect(r.ok).toBe(false);
+    expect(r.out).toContain("./scripts/db-lock.sh transfer 40 --reason");
+    expect(r.out).not.toContain("session-commit.sh transfer");
   });
 
   it("does not touch the lock for a commit outside those paths", () => {
@@ -316,6 +332,61 @@ describe("session-commit.sh with removals, renames and no terminal", () => {
     expect(r.out).toContain("Pass -y to confirm");
     expect(r.out).toContain("Nothing was staged.");
     expect(git(wt, "diff", "--cached", "--name-only")).toBe("");
+  });
+});
+
+/**
+ * Staged entries the commit does not name. The main checkout's index is shared
+ * by every session there; a linked worktree has one of its own, so there the
+ * entries are the slice's, and naming another session sent one looking for it
+ * (consumer-b, 2026-12-10).
+ */
+describe("session-commit.sh and staged entries it was not given", () => {
+  let c: Consumer;
+  beforeEach(() => {
+    c = makeConsumer({ worktrees: [40] });
+  });
+  afterEach(() => rmSync(c.root, { recursive: true, force: true }));
+
+  /** Commits a.txt next to a staged deletion and a staged file. */
+  const commitBeside = (cwd: string) => {
+    writeFileSync(join(cwd, "old.txt"), "old\n");
+    git(cwd, "add", "old.txt");
+    git(cwd, "commit", "-qm", "files");
+    git(cwd, "rm", "-q", "old.txt");
+    writeFileSync(join(cwd, "stray.txt"), "stray\n");
+    git(cwd, "add", "stray.txt");
+    writeFileSync(join(cwd, "a.txt"), "a\n");
+    return commit(cwd, "feat: a", "a.txt");
+  };
+  const expectOnlyNamed = (cwd: string) => {
+    expect(git(cwd, "log", "-1", "--format=%s")).toBe("feat: a");
+    expect(git(cwd, "show", "--name-status", "--format=", "HEAD")).toBe(
+      "A\ta.txt",
+    );
+    expect(git(cwd, "diff", "--cached", "--name-status")).toBe(
+      "D\told.txt\nA\tstray.txt",
+    );
+  };
+
+  it("in a linked worktree says they are staged here, and blames nobody", () => {
+    const r = commitBeside(c.wt(40));
+    expect(r.ok, r.out).toBe(true);
+    expect(r.out).toContain(
+      "staged in this worktree and not part of this commit:\n    old.txt\n    stray.txt\n",
+    );
+    expect(r.out).not.toContain("another session");
+    expectOnlyNamed(c.wt(40));
+  });
+
+  it("in the main checkout says they are likely another session's", () => {
+    const r = commitBeside(c.main);
+    expect(r.ok, r.out).toBe(true);
+    expect(r.out).toContain(
+      "⚠️  index also has staged entries you didn't name (likely another session's):\n    old.txt\n    stray.txt\n   Not committing them — this commit is pathspec-limited to your paths.\n",
+    );
+    expect(r.out).not.toContain("staged in this worktree");
+    expectOnlyNamed(c.main);
   });
 });
 

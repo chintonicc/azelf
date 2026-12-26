@@ -369,17 +369,26 @@ if [[ ${#add_paths[@]} -gt 0 ]]; then
   git add -- "${add_paths[@]}"
 fi
 
-# The index is shared across sessions and can hold a stray staged entry left
-# by another one (memory: project-shared-tree-commit-race, the "MM" tell). A
-# bare `git commit` would sweep that in — so warn if it's there, and commit
-# with an explicit pathspec below so it can't ride along either way. Let git
-# resolve both pathspecs itself (not string-match args against filenames) so
+# The index can hold staged entries this commit does not name. In the main
+# checkout it is shared across sessions, and one is likely left by another
+# (memory: project-shared-tree-commit-race, the "MM" tell). A linked worktree
+# has an index of its own, so there they are this session's, and the message
+# blames nobody: a slice on consumer-b once stopped to look for the other
+# session (2026-12-10).
+#
+# A bare `git commit` would sweep them in — so name them, and commit with an
+# explicit pathspec below so they can't ride along either way. Let git resolve
+# both pathspecs itself (not string-match args against filenames) so
 # a directory/glob arg like `components/foo/` is handled correctly.
 foreign=$(comm -23 \
   <(git diff --cached --name-only | sort) \
   <(git diff --cached --name-only -- "${paths[@]}" | sort))
 if [[ -n "$foreign" ]]; then
-  echo "⚠️  index also has staged entries you didn't name (likely another session's):" >&2
+  if [[ "$(git rev-parse --path-format=absolute --git-dir)" == "$git_common_dir" ]]; then
+    echo "⚠️  index also has staged entries you didn't name (likely another session's):" >&2
+  else
+    echo "note: staged in this worktree and not part of this commit:" >&2
+  fi
   echo "$foreign" | sed 's/^/    /' >&2
   echo "   Not committing them — this commit is pathspec-limited to your paths." >&2
 fi
