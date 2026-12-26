@@ -249,12 +249,22 @@ $do_amend && amend_from=$(git log -1 --format='%h %s')
 git_common_dir=$(git rev-parse --path-format=absolute --git-common-dir)
 lock_dir="$git_common_dir/session-commit.lock"
 
+# An mtime that cannot be read is not an age: the holder let go between the
+# failed `mkdir` and the `stat`, and by now a third session may have the lock.
+# It was once read as 0, which made the lock as old as the epoch and removed
+# whichever lock was there (consumer-a, 2026-12-18). Go round again instead, and
+# let `mkdir` decide.
+#
+# GNU's `-c` before BSD's `-f`: BSD stat refuses `-c` and prints nothing, while
+# GNU stat takes `-f %m` for "the file system of these files" and prints a
+# report on stdout before it fails.
 waited=0
 while ! mkdir "$lock_dir" 2>/dev/null; do
-  lock_age=0
-  if [[ -d "$lock_dir" ]]; then
-    lock_mtime=$(stat -f %m "$lock_dir" 2>/dev/null || stat -c %Y "$lock_dir" 2>/dev/null || echo 0)
+  held="its age cannot be read"
+  lock_mtime=$(stat -c %Y "$lock_dir" 2>/dev/null || stat -f %m "$lock_dir" 2>/dev/null || true)
+  if [[ "$lock_mtime" =~ ^[0-9]+$ ]]; then
     lock_age=$(( $(date +%s) - lock_mtime ))
+    held="lock held ~${lock_age}s"
     if [[ $lock_age -gt $LOCK_STALE_SECONDS ]]; then
       echo "⚠️  stale lock (${lock_age}s old) — a session likely crashed mid-commit. Taking over." >&2
       rmdir "$lock_dir" 2>/dev/null || true
@@ -262,7 +272,7 @@ while ! mkdir "$lock_dir" 2>/dev/null; do
     fi
   fi
   if [[ $waited -ge $LOCK_WAIT_SECONDS ]]; then
-    echo "error: another session is committing right now (lock held ~${lock_age}s). Try again shortly." >&2
+    echo "error: another session is committing right now ($held). Try again shortly." >&2
     exit 1
   fi
   sleep 1

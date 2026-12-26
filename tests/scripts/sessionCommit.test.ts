@@ -3,6 +3,7 @@ import {
   mkdirSync,
   readFileSync,
   rmSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
@@ -154,6 +155,109 @@ describe("session-commit.sh with removals, renames and no terminal", () => {
     expect(r.out).toContain("Nothing was staged.");
     expect(git(wt, "diff", "--cached", "--name-only")).toBe("");
   });
+});
+
+/**
+ * The commit lock's age. Every run here has its own `stat` and `sleep` first on
+ * PATH: `stat` to be the one that fails, or the other platform's, and `sleep`
+ * so that waiting out LOCK_WAIT_SECONDS takes no 30 seconds.
+ */
+describe("session-commit.sh and the age of the commit lock", () => {
+  let c: Consumer;
+  let wt: string;
+  let lock: string;
+  let bin: string;
+  const fake = (name: string, body: string) =>
+    writeFileSync(join(bin, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+  /** Under /bin/bash, which is 3.2 on macOS: the script has to run there. */
+  const run = () =>
+    shResult(
+      wt,
+      `PATH=${JSON.stringify(
+        bin,
+      )}:"$PATH" /bin/bash ./scripts/session-commit.sh -y -m "feat: a" a.txt`,
+    );
+  const age = (seconds: number) => {
+    const at = Date.now() / 1000 - seconds;
+    utimesSync(lock, at, at);
+  };
+  /** GNU's and BSD's `stat`, as far as the script can tell them apart. */
+  const STATS = {
+    GNU: (mtime: number) =>
+      `if [ "$1" = -c ]; then echo ${mtime}; exit 0; fi
+echo '  File: "lock"'; echo '    ID: 0 Namelen: 255 Type: ext2/ext3'
+echo "stat: cannot read file system information for '%m'" >&2; exit 1`,
+    BSD: (mtime: number) =>
+      `if [ "$1" = -f ]; then echo ${mtime}; exit 0; fi
+echo "stat: illegal option -- c" >&2; exit 1`,
+  };
+
+  beforeEach(() => {
+    c = makeConsumer({ worktrees: [40] });
+    wt = c.wt(40);
+    lock = join(c.main, ".git", "session-commit.lock");
+    bin = join(c.root, "bin");
+    mkdirSync(bin, { recursive: true });
+    mkdirSync(lock);
+    writeFileSync(join(wt, "a.txt"), "a\n");
+    fake("sleep", "exit 0");
+  });
+  afterEach(() => rmSync(c.root, { recursive: true, force: true }));
+
+  it("removes nothing when the age cannot be read, and gives up in the end", () => {
+    fake("stat", "exit 1");
+    fake("sleep", `echo x >> ${JSON.stringify(join(c.root, "slept"))}`);
+    const r = run();
+    expect(r.ok).toBe(false);
+    expect(r.out).not.toContain("stale lock");
+    expect(r.out).toContain(
+      "another session is committing right now (its age cannot be read)",
+    );
+    expect(existsSync(lock)).toBe(true);
+    expect(readFileSync(join(c.root, "slept"), "utf8")).toBe("x\n".repeat(30));
+  });
+
+  it("commits once a lock it could not read is released", () => {
+    fake("stat", "exit 1");
+    fake("sleep", `rmdir ${JSON.stringify(lock)}`);
+    const r = run();
+    expect(r.ok, r.out).toBe(true);
+    expect(r.out).not.toContain("stale lock");
+    expect(r.out).toContain("✓ committed:");
+    expect(existsSync(lock)).toBe(false);
+  });
+
+  it("takes over a lock older than the limit, with this machine's stat", () => {
+    age(600);
+    const r = run();
+    expect(r.ok, r.out).toBe(true);
+    expect(r.out).toMatch(/stale lock \(60\ds old\) — .* Taking over\./);
+    expect(r.out).toContain("✓ committed:");
+    expect(existsSync(lock)).toBe(false);
+  });
+
+  it("leaves a lock younger than the limit, with this machine's stat", () => {
+    age(60);
+    const r = run();
+    expect(r.ok).toBe(false);
+    expect(r.out).toMatch(/committing right now \(lock held ~6\ds\)/);
+    expect(existsSync(lock)).toBe(true);
+  });
+
+  for (const [name, stat] of Object.entries(STATS)) {
+    it(`reads the age from ${name} stat`, () => {
+      fake("stat", stat(Math.floor(Date.now() / 1000) - 60));
+      const young = run();
+      expect(young.ok).toBe(false);
+      expect(young.out).toMatch(/lock held ~6\ds/);
+      expect(existsSync(lock)).toBe(true);
+
+      fake("stat", stat(Math.floor(Date.now() / 1000) - 600));
+      const old = run();
+      expect(old.ok, old.out).toBe(true);
+      expect(old.out).toContain("stale lock (60");
+    });
+  }
 });
 
 /**
