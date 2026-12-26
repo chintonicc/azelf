@@ -139,11 +139,20 @@ How a slice finishes depends on the instruction this session was started with.
 and the dispatcher is waiting for the marker:
 
 ```sh
-./scripts/slice-done.sh
+./scripts/slice-done.sh -F - <<'EOF'
+<your report: what you built, what you checked, what a person still has to do>
+EOF
 ```
 
 Then exit. The dispatcher re-runs the gates, lands the branch and closes the ticket,
 which unblocks whatever was waiting on it.
+
+Pass the report even where your instruction names the bare command. The land puts it
+into the comment that closes the ticket, and nothing else you say here is kept: the tab
+closes. If the ticket asks for something back (numbers from a measurement, a check on a
+device), it goes in there. `-m "<text>"` and `-F <file>` work too, with a file outside
+the worktree. A run that is refused keeps nothing, so pass the report again with the
+next one.
 
 **It did not, or there was no start instruction.** Stop with the tree committed and
 the gates green, and say so where the dispatcher can see it:

@@ -158,7 +158,7 @@ saying so.
 | --- | --- |
 | `slice.config.ts` | your config, stack-detected, meant to be edited |
 | `scripts/slice-session.sh` | shim — prep and open one slice |
-| `scripts/slice-done.sh` | shim — a slice is marked ready to land: the act that lands |
+| `scripts/slice-done.sh` | shim — a slice is marked ready to land, with its report for the ticket: the act that lands |
 | `scripts/slice-finished.sh` | shim — a session says its turn is over, with its report; lands nothing |
 | `scripts/slice-land.sh` | shim — rebase, gate and fast-forward one branch |
 | `scripts/session-commit.sh` | shim — commit with explicit paths |
@@ -574,10 +574,11 @@ Generated into `scripts/`, these are what a session inside a worktree uses:
 ./scripts/session-commit.sh --amend -y path/to/docs.md      # into the last commit, message kept (slice worktree, not yet handed in or pushed)
 ./scripts/session-commit.sh --amend -y -m "message"        # only the last commit's message
 ./scripts/slice-done.sh                                    # mark ready to land — the act that lands and pushes (you, or the session under --auto)
+./scripts/slice-done.sh -m "<report>"                      # the same, with a report for the ticket's close comment (-F <file>, -F - reads stdin)
 ./scripts/slice-done.sh --leave-conflict                   # the same, although the rebase conflicts: the resolver gets it
 ./scripts/slice-finished.sh -m "<report>"                  # the session's turn is over (no --auto): the dispatcher shows the report; lands nothing
 ./scripts/slice-finished.sh --stuck -m "<what is in the way>"  # the same, for red gates or a held lock
-./scripts/slice-done.sh --hand-over "<what to do>"         # not done: hold it for a person, with the reason
+./scripts/slice-done.sh --hand-over "<what to do or decide>"  # not done: hold it for a person, with the reason
 ./scripts/slice-gates.sh                                   # the landing gates on this worktree, as the land will run them
 ./scripts/slice-gates.sh --keep-going                      # the same, past the first red gate: once before --stuck
 ./scripts/slice-on-base.sh -- <command>                    # the command at the slice's base, without its changes; result in .slice-baseline
@@ -1169,6 +1170,30 @@ tracker: github({ repos: { backend: "acme/api", frontend: "acme/app" } })
   by Backend #281"), a `## Parent`, and the tickets in `.slice-refs.md`.
 
 A tracker of your own does the same with the optional `idAfter(before, id)`.
+
+#### A landed ticket carries the session's report
+
+Under `--auto` nobody reads a session's tab, and it closes at the land. So a session
+marks itself done with its report, and `slice-land.sh` puts that into the comment that
+closes the ticket, under `## Report`, after the lines that say what landed:
+
+```sh
+./scripts/slice-done.sh -F - <<'EOF'
+Built the export. Checked it with 10,000 rows: 1.2 s, was 9 s.
+Still to do by a person: open the file on a phone.
+EOF
+```
+
+`-m "<text>"` and `-F <file>` work too. The report is optional, and what is used
+without one of these flags is, in this order:
+
+- the report in `.slice-finished`, so releasing a slice that finished with
+  `slice-finished.sh` keeps what it said. A `--stuck` report is not used;
+- the report of an earlier `slice-done.sh` in the same worktree.
+
+A report that would take the comment over GitHub's limit of 65,536 characters is cut,
+and a line above it says so. A report never fails a land: one that cannot be read is
+left out, with a warning.
 
 #### A landed ticket carries its leftover checks
 
@@ -2135,12 +2160,13 @@ not start, and to ask about a rebase with no session behind it.
 
 **A slice can hold itself.** A session stuck on something only a person can do (a
 sign-in that needs a browser, a confirmation prompt nobody answers in its tab, a
-device, a secret, a decision the ticket reserves for a person) runs `./scripts/slice-done.sh --hand-over "<what to do>"`. That is
-`azelf hold` by `its session`, with its reason, and `.slice-interrupted` with it. On
-consumer-a two slices stopped on a person and sat idle in their tabs, and the run
-waited on their live sessions and said nothing. Had either tab been closed on a clean
-tree with commits, `--auto` would have landed half a ticket. Now the run says it, and
-once more if the slice is still held `quietAfterMinutes` later:
+device, a secret, a decision the ticket reserves for a person) runs
+`./scripts/slice-done.sh --hand-over "<what to do or decide>"`. That is `azelf hold` by
+`its session`, with its reason, and `.slice-interrupted` with it. On consumer-a two
+slices stopped on a person and sat idle in their tabs, and the run waited on their live
+sessions and said nothing. Had either tab been closed on a clean tree with commits,
+`--auto` would have landed half a ticket. Now the run says it, and once more if the
+slice is still held `quietAfterMinutes` later:
 
 ```
   #102 is held by its session since 20:24 (sign in to the database's MCP server, then apply migrations/0042_add_owner.sql) — not landing or relaunching it until azelf release 102, then tell its session to go on, or finish it by hand and run ./scripts/slice-done.sh in its worktree — a session that has ended is started again
@@ -2150,8 +2176,9 @@ After the release, a session still open in its tab is waited for, and one that h
 ended is started again: the commits it left are not read as a finished ticket. A
 person who finished the work by hand runs `slice-done.sh` in the worktree, and that
 lands it. The hand-over needs neither a clean tree nor commits, and refuses an empty
-reason and a worktree that is already held. `slice-done.sh` refuses any other
-argument, where it used to ignore them and mark the slice done.
+reason, a report or `--leave-conflict` beside it, and a worktree that is already held.
+`slice-done.sh` refuses any argument it does not know, where it used to ignore them and
+mark the slice done.
 
 One gap is left: the seconds between a commit and the rebase you run after it. The
 commit moves the branch, which retries a parked land, and a land that starts in that

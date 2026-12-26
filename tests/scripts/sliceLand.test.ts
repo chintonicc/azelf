@@ -286,6 +286,194 @@ describe("slice-done.sh --hand-over", () => {
 });
 
 /**
+ * Under --auto nobody reads the session's tab, and it closes at the land. What
+ * the session says at the end goes into the comment that closes the ticket.
+ */
+describe("the report a slice is marked done with", () => {
+  let c: Consumer;
+  const DONE = "./scripts/slice-done.sh";
+  const marker = () => join(c.wt(40), ".slice-ready-to-land");
+  const commitA = (text = "a\n") => {
+    const wt = c.wt(40);
+    writeFileSync(join(wt, "a.txt"), text);
+    git(wt, "add", "a.txt");
+    git(wt, "commit", "-qm", "feat: a");
+  };
+  /** Lands 40 and returns what the ticket was closed with. */
+  const landed = () => {
+    const land = shResult(c.main, "./scripts/slice-land.sh 40");
+    expect(land.ok, land.out).toBe(true);
+    return { out: land.out, comment: readFileSync(c.closeFile, "utf8") };
+  };
+  /** The comment of a land without a report, which every other one starts with. */
+  const plain = () => {
+    const short = git(c.main, "rev-parse", "HEAD").slice(0, 7);
+    return `40\nLanded on main via slice-land.sh.\n\ndeclared done at ${short}, landed on main as ${short} (1 commit(s))`;
+  };
+  beforeEach(() => {
+    c = makeConsumer({ worktrees: [40], remote: true });
+    commitA();
+  });
+  afterEach(() => endConsumer(c));
+
+  it.each([
+    ["-m", () => `${DONE} -m '# Built\n\n- a.txt'`],
+    [
+      "-F <file>",
+      () => {
+        writeFileSync(join(c.root, "report.md"), "# Built\n\n- a.txt\n");
+        return `${DONE} -F ${join(c.root, "report.md")}`;
+      },
+    ],
+    ["-F -", () => `${DONE} -F - <<'EOF'\n# Built\n\n- a.txt\nEOF\n`],
+  ])("passed with %s is at the end of the close comment", (_flag, command) => {
+    writeFileSync(join(c.wt(40), ".slice-live"), "4242\n");
+
+    const done = sh(c.wt(40), command());
+
+    expect(done).toContain("its report goes into the comment that closes");
+    // The two lines read by position stay where they are.
+    expect(readFileSync(marker(), "utf8")).toBe(
+      `4242\n${git(c.wt(40), "rev-parse", "HEAD")}\n\n# Built\n\n- a.txt\n`,
+    );
+    const { out, comment } = landed();
+    expect(out).toContain("↳ carried the session's report into the ticket");
+    expect(comment).toBe(`${plain()}\n\n## Report\n\n# Built\n\n- a.txt\n`);
+  });
+
+  it("is optional, and without one the comment is as it was", () => {
+    const done = sh(c.wt(40), DONE);
+
+    expect(done).not.toContain("report");
+    const { out, comment } = landed();
+    expect(out).not.toContain("report");
+    expect(comment).toBe(`${plain()}\n`);
+  });
+
+  it("is what slice-finished.sh wrote, when a person releases the slice", () => {
+    sh(c.wt(40), "./scripts/slice-finished.sh -m 'Built a.txt.'");
+
+    sh(c.wt(40), DONE);
+
+    expect(existsSync(join(c.wt(40), ".slice-finished"))).toBe(false);
+    expect(landed().comment).toBe(`${plain()}\n\n## Report\n\nBuilt a.txt.\n`);
+  });
+
+  it("is the one passed, when slice-finished.sh wrote one too", () => {
+    sh(c.wt(40), "./scripts/slice-finished.sh -m 'the old one'");
+
+    sh(c.wt(40), `${DONE} -m 'the new one'`);
+
+    const { comment } = landed();
+    expect(comment).toContain("## Report\n\nthe new one\n");
+    expect(comment).not.toContain("the old one");
+  });
+
+  it("is not a --stuck one", () => {
+    sh(c.wt(40), "./scripts/slice-finished.sh --stuck -m 'gates red'");
+
+    sh(c.wt(40), DONE);
+
+    expect(existsSync(join(c.wt(40), ".slice-finished"))).toBe(false);
+    expect(landed().comment).toBe(`${plain()}\n`);
+  });
+
+  it("is kept when the slice is marked done again without one", () => {
+    sh(c.wt(40), `${DONE} -m 'Built a.txt.'`);
+    commitA("a, fixed\n");
+
+    sh(c.wt(40), DONE);
+
+    expect(landed().comment).toContain("## Report\n\nBuilt a.txt.\n");
+  });
+
+  it("is cut when it is over GitHub's limit, and the comment says so", () => {
+    // Two units each, so a cut by units could keep half of one.
+    writeFileSync(join(c.root, "report.md"), `x${"😀".repeat(40_000)}`);
+    sh(c.wt(40), `${DONE} -F ${join(c.root, "report.md")}`);
+
+    const { comment } = landed();
+
+    expect(comment.startsWith(`${plain()}\n\n## Report\n\n`)).toBe(true);
+    const cut =
+      /_Cut to its first (\d+) of 80001 characters: GitHub takes no more than 65536 in a comment\._\n\n(x(?:😀)+)\n$/u.exec(
+        comment,
+      );
+    expect(cut?.[2]).toHaveLength(Number(cut?.[1]));
+    expect(comment.length).toBeLessThan(65_536);
+    expect(comment.length).toBeGreaterThan(64_000);
+  });
+
+  it("does not stop the land when it cannot be read", () => {
+    sh(c.wt(40), `${DONE} -m 'Built a.txt.'`);
+    const bin = join(c.root, "bin");
+    mkdirSync(bin);
+    const real = sh(c.root, "command -v bun").trim();
+    writeFileSync(
+      join(bin, "bun"),
+      `#!/usr/bin/env bash\nif [[ "$1" == */slice-report.ts ]]; then exit 1; fi\nexec "${real}" "$@"\n`,
+      { mode: 0o755 },
+    );
+
+    const land = shResult(
+      c.main,
+      `PATH="${bin}:$PATH" ./scripts/slice-land.sh 40`,
+    );
+
+    expect(land.ok, land.out).toBe(true);
+    expect(land.out).toContain(
+      "warning: couldn't read the session's report — #40 closes without it.",
+    );
+    expect(readFileSync(c.closeFile, "utf8")).toBe(`${plain()}\n`);
+  });
+
+  it("goes with --leave-conflict", () => {
+    writeFileSync(join(c.main, "a.txt"), "theirs\n");
+    git(c.main, "add", "a.txt");
+    git(c.main, "commit", "-qm", "feat: theirs");
+
+    sh(c.wt(40), `${DONE} --leave-conflict -m 'Built a.txt.'`);
+
+    expect(readFileSync(marker(), "utf8")).toMatch(/\n\nBuilt a\.txt\.\n$/);
+  });
+
+  it.each([
+    ["--hand-over 'sign in' -m 'Built a.txt.'", "--hand-over takes no report"],
+    ["-F - --hand-over 'sign in'", "--hand-over takes no report"],
+    [
+      "--hand-over 'sign in' --leave-conflict",
+      "--hand-over and --leave-conflict exclude each other",
+    ],
+    [
+      "--hand-over --leave-conflict",
+      "--hand-over and --leave-conflict exclude each other",
+    ],
+    ["-m a -F b", "-m and -F are two reports"],
+    ["-m '  '", "the report is empty"],
+    ["-F - </dev/null", "the report is empty"],
+    ["-m", "usage: "],
+  ])("refuses %s with 64, and marks and holds nothing", (args, why) => {
+    const r = shResult(c.wt(40), `${DONE} ${args}`);
+
+    expect(r.code, r.out).toBe(64);
+    expect(r.out).toContain(why);
+    expect(existsSync(marker())).toBe(false);
+    expect(existsSync(join(c.wt(40), ".slice-interrupted"))).toBe(false);
+    expect(git(c.main, "worktree", "list", "--porcelain")).not.toContain(
+      "locked",
+    );
+  });
+
+  it("refuses a file that is not there, and marks nothing", () => {
+    const r = shResult(c.wt(40), `${DONE} -F nope.md`);
+
+    expect(r.code).toBe(1);
+    expect(r.out).toContain("no such file: nope.md");
+    expect(existsSync(marker())).toBe(false);
+  });
+});
+
+/**
  * A slice whose rebase conflicts is its own session's to resolve. The
  * dispatcher's note about it often arrives after the session has looked, so
  * the script asks git, and never the note.
@@ -717,7 +905,7 @@ describe("finishing a land that was interrupted after the push", () => {
   const closes = () =>
     existsSync(c.closeFile) ? readFileSync(c.closeFile, "utf8") : "";
   /** Lands 40 with its close failing; returns the landed head. */
-  const interrupted = (leave?: string) => {
+  const interrupted = (leave?: string, report?: string) => {
     const wt = c.wt(40);
     writeFileSync(join(wt, "a.txt"), "a\n");
     writeFileSync(join(wt, "b.txt"), "b\n");
@@ -725,6 +913,7 @@ describe("finishing a land that was interrupted after the push", () => {
     git(wt, "commit", "-qm", "feat: a and b");
     // Something untracked makes the plain removal refuse, so the worktree
     // stays for the test to cut into.
+    if (report) sh(wt, `./scripts/slice-done.sh -m '${report}'`);
     if (leave) writeFileSync(join(wt, leave), "x\n");
     c.closeFails(true);
     const land = shResult(c.main, "./scripts/slice-land.sh 40");
@@ -780,6 +969,17 @@ describe("finishing a land that was interrupted after the push", () => {
     expect(land).not.toContain("no local branch");
     expect(land).toContain("✓ closed #40");
     expect(existsSync(record())).toBe(false);
+  });
+
+  it("posts the session's report, although its worktree is gone", () => {
+    interrupted(undefined, "Built a and b.");
+    expect(existsSync(c.wt(40))).toBe(false);
+
+    sh(c.main, "./scripts/slice-land.sh 40");
+
+    expect(closes()).toMatch(
+      /landed on main as [0-9a-f]+ \(1 commit\(s\)\)\n\n## Report\n\nBuilt a and b\.\n$/,
+    );
   });
 
   it("closes the ticket but leaves a worktree with a modified file", () => {

@@ -3,8 +3,13 @@
 # Mark THIS slice finished, from inside its own worktree.
 #
 #   ./scripts/slice-done.sh
-#   ./scripts/slice-done.sh --leave-conflict
-#   ./scripts/slice-done.sh --hand-over "<what a person has to do>"
+#   ./scripts/slice-done.sh -m "<report>"
+#   ./scripts/slice-done.sh -F report.md
+#   ./scripts/slice-done.sh -F - <<'EOF'            # the report from stdin
+#   …
+#   EOF
+#   ./scripts/slice-done.sh --leave-conflict        # with or without a report
+#   ./scripts/slice-done.sh --hand-over "<what a person has to do or decide>"
 #
 # WHY THIS EXISTS
 # ---------------
@@ -37,38 +42,101 @@
 
 set -euo pipefail
 
+usage() {
+  local me="${AZELF_INVOKED_AS:-$0}"
+  {
+    echo "usage: $me [-m <report> | -F <file>] [--leave-conflict]"
+    echo "       $me --hand-over \"<what a person has to do or decide>\""
+    echo "       -F - reads the report from stdin. The land puts it into the comment that"
+    echo "       closes the ticket, with --leave-conflict too. --hand-over goes with neither"
+    echo "       a report nor --leave-conflict: its reason is the whole message."
+  } >&2
+  exit 64
+}
+
 # --hand-over is the other way a slice stops: not done, but stuck on something
-# only a person can do (see below). Anything else is refused before a marker
-# is written. This script used to ignore its arguments, so a mistyped flag
+# only a person can do or decide (see below). Anything else is refused before a
+# marker is written. This script used to ignore its arguments, so a mistyped flag
 # marked the slice done, and under --auto that lands it.
 handing_over=false
 why=""
 # --leave-conflict marks the slice done although its rebase conflicts (see
 # "Refuse while the rebase conflicts" below).
 leave_conflict=false
+# -m and -F are slice-finished.sh's. The report is optional here, so what was
+# passed is kept apart from what it says: an empty one is refused, none is not.
+report=""
+report_file=""
+report_text_given=false
+report_file_given=false
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --hand-over)
       handing_over=true
-      why="${2:-}"
-      if [[ $# -ge 2 ]]; then shift; fi
       shift
+      # One of this script's own flags is not a reason.
+      case "${1:-}" in
+        --leave-conflict|-m|--message|-F|--file) ;;
+        *)
+          why="${1:-}"
+          if [[ $# -ge 1 ]]; then shift; fi
+          ;;
+      esac
       ;;
     --leave-conflict)
       leave_conflict=true
       shift
       ;;
+    -m|--message)
+      [[ $# -ge 2 ]] || usage
+      report="$2"
+      report_text_given=true
+      shift 2
+      ;;
+    -F|--file)
+      [[ $# -ge 2 ]] || usage
+      report_file="$2"
+      report_file_given=true
+      shift 2
+      ;;
     *)
       echo "unknown argument: $1" >&2
-      echo "usage: ${AZELF_INVOKED_AS:-$0} [--leave-conflict | --hand-over \"<what a person has to do>\"]" >&2
-      exit 64
+      usage
       ;;
   esac
 done
+if $handing_over && $leave_conflict; then
+  echo "error: --hand-over and --leave-conflict exclude each other — one says a person is needed, the other that the slice is done." >&2
+  usage
+fi
+if $handing_over && { $report_text_given || $report_file_given; }; then
+  echo "error: --hand-over takes no report — put what the person has to know into its reason." >&2
+  usage
+fi
+if $report_text_given && $report_file_given; then
+  echo "error: -m and -F are two reports — pass one." >&2
+  usage
+fi
 # The reason is the whole message to the person, so an empty one holds nothing.
 if $handing_over && [[ -z "${why//[[:space:]]/}" ]]; then
-  echo "error: --hand-over needs what a person has to do, and where your work is." >&2
+  echo "error: --hand-over needs what a person has to do or decide, and where your work is." >&2
   echo "       it is all they are told: ./scripts/slice-done.sh --hand-over \"sign in to …, then …\"" >&2
+  exit 64
+fi
+if $report_file_given; then
+  if [[ "$report_file" == "-" ]]; then
+    report="$(cat)"
+  elif [[ -f "$report_file" ]]; then
+    report="$(cat "$report_file")"
+  else
+    echo "error: no such file: $report_file" >&2
+    exit 1
+  fi
+fi
+# A match, not a `${report//…}`: macOS's bash 3.2 takes over a minute for that
+# on 50,000 characters.
+if { $report_text_given || $report_file_given; } && ! [[ "$report" =~ [^[:space:]] ]]; then
+  echo "error: the report is empty. Say what you built, what you checked and what a person still has to do, or pass none." >&2
   exit 64
 fi
 
@@ -93,12 +161,12 @@ fi
 
 # ─── Handing the slice to a person ─────────────────────────────────────────
 #
-# For what no session can do for itself: a sign-in that needs a browser, a
-# confirmation prompt nobody will answer in its tab, a device, a secret. On
-# consumer-a one slice hung on a prompt from its database's MCP server, and
-# one came up signed out of that server. Both ended their turns, as the skill
-# says, and sat idle in their REPLs. The dispatcher waited on a live session
-# and said nothing, and a person found each one by reading its tab.
+# For what no session can do for itself, and for a decision the ticket reserves
+# for a person. The slice skill has the list ("If only a person can get you
+# further"). On consumer-a one slice hung on a prompt from its database's MCP
+# server, and one came up signed out of that server. Both ended their turns, as
+# the skill says, and sat idle in their REPLs. The dispatcher waited on a live
+# session and said nothing, and a person found each one by reading its tab.
 #
 # The hold is `azelf hold`'s, taken by the slice on itself, so the run says
 # once who and why, and lands, relaunches and removes nothing until `azelf
@@ -257,6 +325,24 @@ elif [[ -f "$done_marker" ]]; then
   session_pid="$(head -n 1 "$done_marker" | tr -d '[:space:]')"
 fi
 
+# The report, for the comment that closes the ticket. Under --auto nobody reads
+# the tab, and it closes at the land, so this is the only copy that lasts.
+#
+# Without -m or -F it is what the session wrote with slice-finished.sh, when a
+# person releases that slice. A --stuck one is not used: it says what was in the
+# way, not what lands. With neither, a second run keeps the first one's report,
+# as it keeps the pid above.
+finished_marker="$worktree_root/.slice-finished"
+if ! $report_text_given && ! $report_file_given; then
+  if [[ -f "$finished_marker" ]]; then
+    if [[ "$(sed -n 2p "$finished_marker" | tr -d '[:space:]')" == "finished" ]]; then
+      report="$(tail -n +4 "$finished_marker")"
+    fi
+  elif [[ -f "$done_marker" ]]; then
+    report="$(tail -n +4 "$done_marker")"
+  fi
+fi
+
 # Line 2 is the commit this slice was declared done AT. Landing routinely
 # rewrites it: the dispatcher rebases a branch that is behind base before it
 # lands, which in any multi-slice wave is every slice after the first, so the
@@ -265,13 +351,20 @@ fi
 # from exactly that on 2026-09-23. This is the one moment the pre-rebase head
 # is still known, and slice-land.sh carries it into the ticket next to the SHA
 # it actually landed as, so there is something true to compare against.
-printf '%s\n%s\n' "$session_pid" "$(git rev-parse HEAD)" >"$done_marker"
+#
+# Lines 1 and 2 are read by position, here, in slice-land.sh and in
+# slice-run.ts. The report comes after them and a blank line.
+{
+  printf '%s\n%s\n' "$session_pid" "$(git rev-parse HEAD)"
+  if [[ -n "$report" ]]; then printf '\n%s\n' "$report"; fi
+} >"$done_marker"
 rm -f "$live_marker"
 # The turn-is-over marker (slice-finished.sh) is superseded: this slice is to
 # land now, not waiting for a person.
-rm -f "$worktree_root/.slice-finished"
+rm -f "$finished_marker"
 
 echo "✓ $(slice_ref "$ticket") marked done ($to_land commit(s) to land)$counted"
+if [[ -n "$report" ]]; then echo "  its report goes into the comment that closes the ticket"; fi
 echo
 echo "  slice-run.ts will re-run the gates, land it, and close the ticket."
 echo "  not running slice-run.ts? land it by hand from the main worktree:"

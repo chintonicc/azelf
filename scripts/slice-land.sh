@@ -221,11 +221,14 @@ trap 'bun "$SLICE_AZELF_DIR/scripts/slice-lock.ts" release "$land_lock" --pid $$
 session_pid=""
 session_declared_done=true
 marker_declared=""
+report=""
 if [[ -f "$worktree_path/.slice-ready-to-land" ]]; then
   session_pid="$(head -n 1 "$worktree_path/.slice-ready-to-land" | tr -d '[:space:]')"
   # Line 2, when slice-done.sh wrote one: the head the agent declared done at,
   # BEFORE any rebase moved it. See the note there for why that matters.
   marker_declared="$(sed -n 2p "$worktree_path/.slice-ready-to-land" | tr -d '[:space:]')"
+  # After a blank line, the session's report, when it left one.
+  report="$(tail -n +4 "$worktree_path/.slice-ready-to-land")"
 elif [[ -f "$worktree_path/.slice-live" ]]; then
   session_pid="$(head -n 1 "$worktree_path/.slice-live" | tr -d '[:space:]')"
   session_declared_done=false
@@ -310,6 +313,16 @@ if $finishing; then
   base_before="$(git rev-parse "$landed_head~$landed_count" 2>/dev/null || true)"
 else
   declared_head="$marker_declared"
+
+  # The report as the close comment will hold it, under its heading and cut to
+  # what GitHub takes beside the rest. Before the push, because between the push
+  # and the land record below there should be nothing to wait for. If it cannot
+  # be done, the slice lands and its ticket closes without the report.
+  if [[ -n "$report" ]] &&
+     ! report="$(printf '%s\n' "$report" | bun "$SLICE_AZELF_DIR/scripts/slice-report.ts" "$close_comment")"; then
+    echo "warning: couldn't read the session's report — $ticket_ref closes without it." >&2
+    report=""
+  fi
 
   # ─── The base is origin's first ─────────────────────────────────────────
   #
@@ -411,7 +424,9 @@ else
   fi
   close_comment="$close_comment
 
-$landed_line"
+$landed_line${report:+
+
+$report}"
   echo "✓ $landed_line"
 
   # The record, now that the work is public. See "A land that already pushed"
@@ -502,6 +517,9 @@ elif close_err=$(slice_tracker_close "$ticket" "$close_comment" 2>&1); then
   closed=true
   if [[ -n "$land_notes" ]]; then
     echo "  ↳ carried $land_notes_total unticked check(s) into the ticket"
+  fi
+  if [[ -n "$report" ]]; then
+    echo "  ↳ carried the session's report into the ticket"
   fi
 else
   echo "warning: couldn't close $ticket_ref — close it by hand or its dependents stay blocked:" >&2
