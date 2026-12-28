@@ -7872,6 +7872,10 @@ const heldLine = (holder: Owner | null, ids: TicketId[]): string => {
   )}): ${holder.label}`;
 };
 
+/** `azelf run --auto 40 41 (pid 45696, since 14:55), with #40 #41` */
+const describeRun = (r: Run): string =>
+  `${r.owner.label} (${pidSince(r.owner)}), with ${r.ids.map(ref).join(" ")}`;
+
 /**
  * The run a command to a running dispatcher means: the one that has every ticket
  * of `ids`, or without ids the only one there is. When that does not name one,
@@ -7901,13 +7905,10 @@ function runMeant(ids: TicketId[], command: (r: Run) => string | null): Run {
   );
   for (const r of nobodys.length > 0 ? runs : meant) {
     const its = command(r);
-    const which = `${r.owner.label} (${pidSince(r.owner)}), with ${r.ids
-      .map(ref)
-      .join(" ")}`;
     console.error(
       its === null
-        ? `\n    ${which}`
-        : `\n    ${launcherCommand()} ${its}\n      ${which}`,
+        ? `\n    ${describeRun(r)}`
+        : `\n    ${launcherCommand()} ${its}\n      ${describeRun(r)}`,
     );
   }
   process.exit(1);
@@ -7919,8 +7920,8 @@ function refuseUnread(r: Run, request: string): void {
   console.error(
     `  ✗ the running dispatcher (${pidSince(
       r.owner,
-    )}) was started with an azelf that does not know \`${request}\`, and would never read it. Stop it (Ctrl-C in its tab, or kill ${
-      r.owner.pid
+    )}) was started with an azelf that does not know \`${request}\`, and would never read it. Stop it (${launcherCommand()} stop ${
+      r.ids[0]
     }) and start it again: its sessions keep running, and the new run takes them over.`,
   );
   process.exit(1);
@@ -8698,6 +8699,36 @@ if (flag("--first")) {
       .join(
         ", ",
       )} first from now on. Its output says what moves, and why a ticket cannot start yet`,
+  );
+  process.exit(0);
+}
+
+// `--stop [n]`: what `azelf stop` runs. SIGINT to the dispatcher itself, whose
+// pid its claims hold, and not to an `azelf run` around it. No request, so
+// nothing is asked of the run's azelf: every one knows the signal, and what it
+// does with it is `stoppedBy`'s. That includes a signal that comes during a
+// land: it is seen when the round next waits, after the free slots are given
+// out, so the round can still open a session. The command says so.
+if (flag("--stop")) {
+  const named = namedArgs();
+  const id = named[0];
+  if (named.length > 1 || (id !== undefined && !isTicketId(id))) {
+    console.error("--stop takes one ticket id or none: azelf stop [<ticket>]");
+    process.exit(64);
+  }
+  const meant = runMeant(named, (r) => `stop ${r.ids[0]}`);
+  try {
+    process.kill(meant.owner.pid, "SIGINT");
+  } catch (e) {
+    console.error(`  ✗ could not stop ${describeRun(meant)}: ${errorLine(e)}`);
+    process.exit(1);
+  }
+  console.log(`  ✓ told this run to stop: ${describeRun(meant)}`);
+  console.log(
+    "  It finishes the round it is in first: a gate or a land in progress, and what it starts after that. Its own output then ends with the command that picks it up again",
+  );
+  console.log(
+    "  Its sessions keep running, and nothing lands them until it is picked up",
   );
   process.exit(0);
 }

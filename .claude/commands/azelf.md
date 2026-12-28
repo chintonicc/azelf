@@ -56,8 +56,8 @@ running dispatcher finish and land what has a worktree and start nothing new. It
 exits 1, lists what has not started and prints the command that picks it up; that later start
 is the user's to ask for. `--off` takes it back while the run is still going. With several runs
 in the repo, name a ticket of the one you mean: `./scripts/azelf drain 41`. Taking the label off
-is for one ticket, and killing the run leaves its sessions with nothing to land them. A run that
-is refused as started with an older azelf has to be stopped and started again first.
+is for one ticket, and stopping the run leaves its sessions with nothing to land them. A run that
+is refused as started with an older azelf has to be stopped (`azelf stop`) and started again first.
 
 **To move a ticket up in a run that is going, use `./scripts/azelf first 27 30`.** They go to
 the front of the run in that order, each after its open blockers in the run: next free slot,
@@ -65,6 +65,17 @@ first to land of those that are done, and first in the command that picks the ru
 not stop the run for that, and do not take labels off the others. It ends no session and forces
 nothing: when a ticket cannot start yet, the run's output says why (a blocker, paused, a human,
 another repo, a drain). All of them must be in one run, and it adds none to it.
+
+**To end a run you started in the background, use `./scripts/azelf stop`**, not a pid you wrote
+down and not `pkill`. It finds the dispatcher and sends it the signal of a Ctrl-C. The run
+finishes the round it is in, a gate or a land in progress included, exits 130, and its output ends
+with the command that picks it up. With several runs in the repo, name a ticket of the one you
+mean: `./scripts/azelf stop 41`. It returns before the run has ended: read the run's output to the
+end before you start it again. The difference to `drain`: a drained run stays until its sessions
+are done and lands them, a stopped one leaves them running with nothing to land them until the
+next run. So `drain` is for "nothing new", and `stop` is for a restart or when the dispatcher
+itself has to go. A round that is landing can still start the next ticket before it stops: run
+`drain` first, then `stop`, when it must not.
 
 They always come from **the repo you are standing in** — `gh` resolves the owner and
 name from the git remote of the working directory, so there is nothing to configure
@@ -81,6 +92,7 @@ file rather than making a network call.
 ./scripts/azelf run --auto     # dispatch, then land each slice as it finishes
 ./scripts/azelf drain          # finish what has started, start nothing new, then end
 ./scripts/azelf first 27       # the running dispatcher takes #27 next
+./scripts/azelf stop           # stop the running dispatcher after its round; sessions go on
 ./scripts/azelf run --help     # every flag
 ```
 
@@ -176,7 +188,7 @@ review and resolution is kept in `.slice-reviews/`.
 was drained, or the dispatch was refused). 2: every ticket landed, and the plan-level review has
 findings or gave no result; the run's last line is `plan review: N findings → <path>`.
 Read that report and tell the user what it found. Nothing is filed from it. 64: a
-flag was wrong.
+flag was wrong. 130: it was stopped, with `azelf stop` or Ctrl-C.
 
 **Tickets that need the DB lock run one at a time** when `exclusiveLockLabel` is set:
 the plan marks them with the label and says so, and the dispatcher starts the next only

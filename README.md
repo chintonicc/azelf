@@ -283,6 +283,7 @@ Installs into the repo you are standing in.
 | `--relaunch <id>` | what `azelf relaunch` runs |
 | `--drain [id] [--off]` | what `azelf drain` runs |
 | `--first <id…>` | what `azelf first` runs |
+| `--stop [id]` | what `azelf stop` runs |
 | `-h`, `--help` | print every flag and exit |
 
 `--gates` is how you check a slice by hand — no tracker call, no rebase, no land.
@@ -449,7 +450,8 @@ Ctrl-C, or a `kill`, stops a run the same way. The first signal ends the round a
 prints that ending, then exits 130 (SIGINT) or 143 (SIGTERM); a second one quits at
 once. Either way the run's ticket claims are released. Ctrl-C reaches a gate or
 resolver in progress too, and it stops; a `kill` sent to the dispatcher alone waits for
-it. At a question (`proceed? [y/N]`) Ctrl-C quits at once, as it always did.
+it. At a question (`proceed? [y/N]`) Ctrl-C quits at once, as it always did. For a run
+without a tab there is [`azelf stop`](#azelf-stop-ticket), which finds the pid.
 
 ```
   To pick the run up again:
@@ -500,7 +502,8 @@ lists what has not started, and ends:
 
 With several runs in the repo, name a ticket of the one you mean. Without one the command lists
 them and exits 1. It also refuses a run that was started with an azelf older than this command,
-which would never read the request: stop that run and start it again.
+which would never read the request: stop that run ([`azelf stop`](#azelf-stop-ticket)) and
+start it again.
 
 The request is a file beside the run's claims, `azelf-run-<pid>.drain`, with the run's start
 time in it. The run takes it along when it ends. One that a killed run left behind does
@@ -549,6 +552,38 @@ this command is refused as for `azelf drain`.
 
 Each request is a file of its own beside the run's claims, `azelf-run-<pid>.first-…`. The run
 reads them oldest first and deletes them, so the one asked for last is in front.
+
+### `azelf stop [<ticket>]`
+
+Stops the run that is going, without looking for its pid. A run that a session started in the
+background has no tab for a Ctrl-C. On consumer-b the pid came from a file the session had
+written for itself.
+
+```
+./scripts/azelf stop
+  ✓ told this run to stop: azelf run --auto -y 40 41 (pid 45696, since 14:55), with #40 #41
+  It finishes the round it is in first: a gate or a land in progress, and what it starts after that. Its own output then ends with the command that picks it up again
+  Its sessions keep running, and nothing lands them until it is picked up
+```
+
+It sends SIGINT to the dispatcher itself, not to the `azelf run` around it, and the run does
+with it what it does with any SIGINT: the normal ending, exit 130, its claims released.
+
+- **It does not wait for the run to end.** Until it has, a new run on the same tickets is
+  refused as "already being dispatched by another run". Asking twice does no harm.
+- **A gate or a land in progress is finished first**, where Ctrl-C in the tab ends the gate too.
+  The run sees the signal when its round is over, so the slot that a land frees can still be
+  given to the next ticket. To have nothing start after that land, run `azelf drain` and then
+  `azelf stop`.
+- **Before its first round** a run has started nothing, and it ends at once, without the
+  ending. The next run takes its claims over.
+- **With several runs** in the repo, name a ticket of the one you mean. Without one the command
+  lists them, stops none and exits 1. It exits 1 too when no run is going.
+- **It works for a run of an older azelf**, which `azelf drain` and `azelf first` refuse.
+
+[`azelf drain`](#azelf-drain-ticket---off) is the other way to end a run. A drained run stays
+until its sessions are done, and lands them. A stopped one is gone after the round, and what
+its sessions finish waits for the next run. Neither ends a session.
 
 ### `azelf retry <ticket>`
 
@@ -2760,7 +2795,7 @@ by a fresh clone. Re-run `azelf init` there.
 ## Repository layout
 
 ```
-bin/azelf.ts            the CLI: init, run, drain, first, retry, hold, release, provision, gates, push-main, hook
+bin/azelf.ts            the CLI: init, run, drain, first, stop, retry, hold, release, provision, gates, push-main, hook
 index.ts                the public surface a slice.config.ts imports
 scripts/
   slice-run.ts          the dispatcher — waves, launching, landing, escalation

@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
@@ -32,6 +32,7 @@ import {
   makeConsumer,
   sh,
   startDispatcher,
+  startScript,
 } from "./fixture";
 
 /**
@@ -499,7 +500,7 @@ describe("azelf drain", () => {
       const r = azelf(fx, ...args);
       expect(r.code).toBe(1);
       expect(r.out).toContain(
-        "was started with an azelf that does not know `drain`, and would never read it. Stop it",
+        "was started with an azelf that does not know `drain`, and would never read it. Stop it (./scripts/azelf stop 40) and start it again",
       );
     }
     expect(requests(fx)).toEqual([]);
@@ -911,5 +912,125 @@ describe("azelf first", () => {
     expect(azelf(fx, "first", "40", "--off").code).toBe(2);
     expect(azelf(fx, "first", "x").code).toBe(64);
     expect(azelf(fx, "run", "--first").code).toBe(64);
+  });
+});
+
+describe("azelf stop", () => {
+  const claims = (fx: Consumer) =>
+    readdirSync(gitDir(fx)).filter((n) => n.startsWith("azelf-run-"));
+
+  it("ends a run that a script left in the background, with the normal ending and 130", async () => {
+    const fx = wave();
+    fakeSession(fx, 40);
+    // Started with `&` by a shell without a terminal, as a session does it. The
+    // pid that shell knows is the wrapper's.
+    const d = startScript(
+      fx.main,
+      `export SLICE_REPO_ROOT='${fx.main}'
+bun '${join(AZELF, "bin", "azelf.ts")}' run -y --interval 600 --max 1 40 41 &
+echo "wrapper $!"
+wait $! || echo "exit $?"`,
+    );
+    running.push(d);
+    await d.until("[round 1] 1 running");
+    expect(claims(fx)).toEqual(["azelf-run-40.lock", "azelf-run-41.lock"]);
+    const wrapper = /^wrapper (\d+)$/m.exec(d.output())?.[1];
+
+    const r = azelf(fx, "stop");
+    expect(r.code).toBe(0);
+    const [, pid] =
+      /✓ told this run to stop: azelf run -y --interval 600 --max 1 40 41 \(pid (\d+), since \d\d:\d\d\), with #40 #41\n/.exec(
+        r.out,
+      ) ?? [];
+    expect(pid).toBeDefined();
+    expect(pid).not.toBe(wrapper);
+    expect(r.out).toContain("a gate or a land in progress");
+    expect(r.out).toContain("ends with the command that picks it up again");
+    expect(r.out).toContain(
+      "Its sessions keep running, and nothing lands them",
+    );
+
+    await d.exited;
+    expect(d.output()).toContain("SIGINT — stopping after this round.");
+    expect(d.output()).toContain(
+      "To pick the run up again:\n\n    ./scripts/azelf run -y --interval 600 --max 1 40 41\n",
+    );
+    expect(d.output()).toContain("\nexit 130\n");
+    expect(claims(fx)).toEqual([]);
+    // The session is still there, and there is no run left to stop.
+    expect(existsSync(join(fx.wt(40), ".slice-live"))).toBe(true);
+    const none = azelf(fx, "stop");
+    expect(none.code).toBe(1);
+    expect(none.out).toContain("no azelf run is going in this repo");
+  });
+
+  it("lets a land in progress finish, also when it is asked twice", async () => {
+    const fx = wave({ gate: ["bash", "-c", GATE_WAITS] });
+    await done(fx, 40);
+    const d = run(fx, "--max", "1", "40", "41");
+    await d.until("1 marked done — landing one");
+    // Drained first, so the round opens nothing in the slot the land frees.
+    azelf(fx, "drain");
+    for (const _ of [1, 2]) expect(azelf(fx, "stop").code).toBe(0);
+    openGate(fx);
+
+    expect(await d.exited).toBe(130);
+    expect(git(fx.main, "log", "-1", "--format=%s")).toBe("feat: a.txt");
+    expect(started(d)).toEqual([]);
+    expect(d.output()).toContain("--max 1 41\n");
+    expect(claims(fx)).toEqual([]);
+  });
+
+  it("asks for a ticket when two runs are going, and ends only the one that has it", async () => {
+    const fx = wave({ worktrees: [40, 42] });
+    fakeSession(fx, 40);
+    fakeSession(fx, 42);
+    const a = run(fx, "40", "41", "--max", "1");
+    await a.until("[round 1]");
+    const b = run(fx, "42");
+    await b.until("[round 1]");
+
+    const both = azelf(fx, "stop");
+    expect(both.code).toBe(1);
+    expect(both.out).toContain(
+      "2 runs are going in this repo — name a ticket of the one you mean:",
+    );
+    expect(both.out).toContain("\n    ./scripts/azelf stop 40\n");
+    expect(both.out).toContain("\n    ./scripts/azelf stop 42\n");
+    await moreRounds(a, 2);
+    await moreRounds(b, 2);
+
+    expect(azelf(fx, "stop", "42").out).toContain(`(pid ${b.pid}, since`);
+    expect(await b.exited).toBe(130);
+    await moreRounds(a, 2);
+    expect(a.output()).not.toContain("SIGINT");
+    expect(claims(fx)).toEqual(["azelf-run-40.lock", "azelf-run-41.lock"]);
+  });
+
+  it("stops a run whose claim says nothing about what it reads", async () => {
+    const fx = wave();
+    const old = spawn("sleep", ["60"], { stdio: "ignore" });
+    const ended = new Promise((r) => old.on("exit", (_, sig) => r(sig)));
+    claim(gitDir(fx), "40", { pid: old.pid, label: "azelf run -y 40" });
+
+    const r = azelf(fx, "stop", "40");
+    expect(r.code).toBe(0);
+    expect(r.out).toContain(`azelf run -y 40 (pid ${old.pid}, since`);
+    expect(await ended).toBe("SIGINT");
+  });
+
+  it("refuses a ticket no run has, more than one, and what is no ticket", () => {
+    const fx = wave();
+    // This process: a signal would end the test.
+    claim(gitDir(fx), "40", { label: "azelf run -y 40" });
+    const nobodys = azelf(fx, "stop", "50");
+    expect(nobodys.code).toBe(1);
+    expect(nobodys.out).toContain(
+      "no run that is going has #50. There is this one:\n\n    ./scripts/azelf stop 40\n",
+    );
+    expect(azelf(fx, "stop", "40", "41").code).toBe(2);
+    expect(azelf(fx, "stop", "--off").code).toBe(2);
+    expect(azelf(fx, "stop", "x").code).toBe(64);
+    expect(azelf(fx, "run", "--stop", "40", "41").code).toBe(64);
   });
 });

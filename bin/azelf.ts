@@ -9,14 +9,15 @@
  *   azelf release <id>    give the hold back
  *   azelf drain [<id>] [--off]   the running dispatcher finishes what has started, and starts nothing new
  *   azelf first <id…>     the running dispatcher takes these tickets first
+ *   azelf stop [<id>]     stop the running dispatcher after its round
  *   azelf provision <id>  re-provision a worktree, launching nothing
  *   azelf gates [<id>] [--keep-going]   run the landing gates on a worktree, land nothing
  *   azelf refresh [<id>]  install and refresh a worktree after a rebase by hand
  *   azelf push-main       push the base branch from the main checkout, under the land lock
  *   azelf hook            print the shell block, for pasting by hand
  *
- * `run`, `retry`, `hold`, `release`, `drain`, `first` and `gates` SPAWN the
- * dispatcher rather than importing it. slice-run.ts is a script, not a library:
+ * `run`, `retry`, `hold`, `release`, `drain`, `first`, `stop` and `gates` SPAWN
+ * the dispatcher rather than importing it. slice-run.ts is a script, not a library:
  * it reads `process.argv` and does its work at import time under a top-level
  * await. Importing it here would mean rewriting argv
  * underneath it and inheriting its exit path; a spawn keeps both files honest
@@ -121,6 +122,11 @@ const usage = (asked = false): never => {
       "        the running dispatcher takes these tickets first, in this order, with",
       "        what blocks them in its run before them: they get the next free slot",
       "        and land first of those that are done",
+      "  azelf stop [<ticket>]",
+      "        stop the running dispatcher after the round it is in, a gate or a land",
+      "        in progress included; its sessions keep running, and nothing lands them",
+      "        until it is started again. With several runs in this repo, name a",
+      "        ticket of the one you mean",
       "  azelf provision <ticket>",
       "        copy what a worktree is missing, install, rewrite the ticket brief;",
       "        launches nothing (for a worktree re-added by hand)",
@@ -226,11 +232,11 @@ if (verb === "init") {
   const ids = argv.slice(1);
   if (ids.length === 0 || ids.some((a) => a.startsWith("-"))) usage();
   runChild("bun", [`${packageRoot}/scripts/slice-run.ts`, "--first", ...ids]);
-} else if (verb === "refresh") {
+} else if (verb === "refresh" || verb === "stop") {
   if (argv.length > 2 || argv[1]?.startsWith("-")) usage();
   runChild("bun", [
     `${packageRoot}/scripts/slice-run.ts`,
-    "--refresh",
+    `--${verb}`,
     ...argv.slice(1),
   ]);
 } else if (verb === "provision") {

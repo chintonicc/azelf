@@ -57,6 +57,10 @@ export const USAGE = `usage: azelf run [flags] [ticket…]
   azelf run --first 12 14    the running dispatcher takes these first, in this
                              order, and what blocks them before them: for the
                              next free slot and the next land (azelf first)
+  azelf run --stop [12]      stop the running dispatcher after its round, a gate
+                             or a land in progress included; its sessions keep
+                             running. With several runs, 12 is a ticket of the
+                             one meant (azelf stop)
   azelf run --sync-edges [-y]    write the edges the bodies claim, then stop
   azelf run --ignore-body-blockers   dispatch although a body names a blocker
                              the tracker has no edge for
@@ -100,6 +104,7 @@ const FLAGS = new Set([
   "--refresh",
   "--drain",
   "--first",
+  "--stop",
   "--off",
   "--no-lock",
   "--keep-going",
