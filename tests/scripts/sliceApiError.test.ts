@@ -266,7 +266,6 @@ describe("a session that stopped on an API error, and is left alone or not", () 
     expect(d?.output()).not.toContain("starting #40");
   });
 
-  const now = Date.now();
   const excluded: [string, () => ReturnType<typeof cutOne>][] = [
     [
       "is held",
@@ -317,7 +316,8 @@ describe("a session that stopped on an API error, and is left alone or not", () 
       () =>
         cutOne({
           transcript:
-            cutOff(now - 11 * MIN) + jsonl(line.user(now - 10 * MIN, "go on")),
+            cutOff(Date.now() - 11 * MIN) +
+            jsonl(line.user(Date.now() - 10 * MIN, "go on")),
         }),
     ],
     [
@@ -359,12 +359,17 @@ describe("a session that stopped on an API error, and is left alone or not", () 
       sh(c.main, "./scripts/azelf release 40");
       s.old(join(s.wt, ".slice-interrupted"), min);
     };
-    const answered = {
+    /**
+     * By the clock when the test runs, as the hand-over is. Read when the file
+     * was loaded, the answer was older than the hand-over it came after as soon
+     * as the tests before this one had taken two minutes.
+     */
+    const answered = () => ({
       transcript:
-        jsonl(line.user(now - 12 * MIN, "Take option B, and go on")) +
-        cutOff(now - 10 * MIN),
+        jsonl(line.user(Date.now() - 12 * MIN, "Take option B, and go on")) +
+        cutOff(Date.now() - 10 * MIN),
       consumer: { configExtra: "quietAfterMinutes: 1," },
-    };
+    });
     const leftAlone = async (s: ReturnType<typeof cutOne>) => {
       run(AUTO);
       await d?.until("has been quiet for 10 min");
@@ -380,13 +385,13 @@ describe("a session that stopped on an API error, and is left alone or not", () 
     };
 
     it("is left alone when a person answered it", async () => {
-      const s = cutOne(answered);
+      const s = cutOne(answered());
       handedOver(s, 14);
       await leftAlone(s);
     });
 
     it("is left alone when the answer came before its second hand-over", async () => {
-      const s = cutOne(answered);
+      const s = cutOne(answered());
       handedOver(s, 14);
       sh(s.wt, './scripts/slice-done.sh --hand-over "and now sign in"');
       sh(c.main, "./scripts/azelf release 40");
@@ -394,7 +399,7 @@ describe("a session that stopped on an API error, and is left alone or not", () 
     });
 
     it("is ended when nobody did", async () => {
-      const s = cutOne(answered);
+      const s = cutOne(answered());
       handedOver(s, 11);
       run(AUTO);
       await d?.until(CUT);
