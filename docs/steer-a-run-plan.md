@@ -1,6 +1,6 @@
 # Steering a run that is going: drain, first, stop
 
-**Status:** agreed 2026-12-28 · Phase 1 (5394f76) built 2026-12-28; Phases 2 and 3 open
+**Status:** agreed 2026-12-28 · Phases 1 (5394f76) and 2 (67690f2) built 2026-12-28; Phase 3 open
 **Written:** 2026-12-28
 **Companion:** three consumer-b friction entries of 2026-12-21.
 
@@ -121,12 +121,19 @@ What the other two phases can use: `liveRuns()` and the claim's `reads` field ar
   still gets its session; a drain set during a land holds back the start after it; `--off`; two runs in
   one repo; a claim without the new field is refused; a leftover file of a dead run does nothing.
 
-## Phase 2 — move a ticket up
+## Phase 2 — move a ticket up (67690f2)
 
-- [ ] 2a. `azelf first <ticket…>`, with 1a's way to find the run. All tickets must be in the same run.
-- [ ] 2b. The dispatcher moves them and their open blockers to the front of `tickets`, and says it.
-- [ ] 2c. README and `agent/commands/azelf.md`.
-- [ ] 2d. Tests: it takes the next slot before an earlier ticket; a blocker moves up with it; a slice with a
+What Phase 3 can use: `runMeant()` takes the tickets a command names, none, one or several, and
+`dropRequests()` removes every request of a run when it ends.
+
+The list was not enough in one place. Two tickets with `exclusiveLockLabel` can both have a
+worktree, and the first of them in the list has the group's slot. A move would have given the slot
+to the other one and started it beside a session that still works, so the one in flight keeps it.
+
+- [x] 2a. `azelf first <ticket…>`, with 1a's way to find the run. All tickets must be in the same run.
+- [x] 2b. The dispatcher moves them and their open blockers to the front of `tickets`, and says it.
+- [x] 2c. README and `agent/commands/azelf.md`.
+- [x] 2d. Tests: it takes the next slot before an earlier ticket; a blocker moves up with it; a slice with a
   worktree still goes before it; it lands first when two are done; the resume command keeps the order; a
   paused one is said and not started; a ticket outside the run is refused.
 
