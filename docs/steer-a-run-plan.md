@@ -1,6 +1,6 @@
 # Steering a run that is going: drain, first, stop
 
-**Status:** agreed 2026-12-28 · Phases 1 (5394f76) and 2 (67690f2) built 2026-12-28; Phase 3 open
+**Status:** complete · agreed 2026-12-28 · Phases 1 (5394f76), 2 (67690f2) and 3 (e41a2cc) built 2026-12-28
 **Written:** 2026-12-28
 **Companion:** three consumer-b friction entries of 2026-12-21.
 
@@ -141,12 +141,17 @@ reads the requests before it is printed: a stop over a broken base prints it rig
   worktree still goes before it; it lands first when two are done; the resume command keeps the order; a
   paused one is said and not started; a ticket outside the run is refused.
 
-## Phase 3 — stop
+## Phase 3 — stop (e41a2cc)
 
-- [ ] 3a. `azelf stop [<ticket>]`, with 1a's way to find the run.
-- [ ] 3b. README and `agent/commands/azelf.md`: a session that started a run in the background ends it
+What a signal does to a run did not change, and one part of it is worth knowing. A SIGINT to the
+dispatcher alone is seen when the round next waits, not when the land it came during is over. So the
+round still gives out the slot that land freed, and opens a session just before the run stops. The
+command says so. `azelf drain` before `azelf stop` prevents it: the drain is read right after the land.
+
+- [x] 3a. `azelf stop [<ticket>]`, with 1a's way to find the run.
+- [x] 3b. README and `agent/commands/azelf.md`: a session that started a run in the background ends it
   with this, not with a pid it wrote down.
-- [ ] 3c. Tests: the run ends with its normal ending and exit 130; its claims are gone; with two runs only
+- [x] 3c. Tests: the run ends with its normal ending and exit 130; its claims are gone; with two runs only
   the one that is meant ends.
 
 ## Order and cost
