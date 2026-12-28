@@ -3533,6 +3533,176 @@ describe("a session waiting on a lock that frees", () => {
 });
 
 /**
+ * A slice refused the DB lock has nothing to do until it frees, and its session
+ * stays open. Counted in a slot, it kept the lock's holder from being started
+ * again: the holder waited for the slot, and the slot for the holder's land.
+ */
+describe("a slice that waits on a held DB lock", () => {
+  const ONE_SLOT = ["-y", "--max", "1"];
+  const RUN = [...ONE_SLOT, "--interval", "0.5"];
+  /** An agent at its prompt after its turn. The fixture ends it. */
+  const IDLE = "while :; do sleep 0.2; done";
+  const CLAIM = "./scripts/db-lock.sh claim";
+  /** Something to commit in every round, for as long as `../busy` is there. */
+  const BUSY =
+    "while :; do if [ -e ../busy ]; then date +%s%N >> busy.txt; git add busy.txt; git commit -qm busy; fi; sleep 0.1; done";
+  const make = (
+    agent: string,
+    more: Partial<Parameters<typeof makeConsumer>[0]> = {},
+  ) => {
+    const fx = makeConsumer({
+      lockPaths: ["db"],
+      remote: true,
+      launch: true,
+      startingGraceMs: 1_000,
+      agent: ["bash", "-c", `n=\${PWD##*-}; ${agent}`, "agent"],
+      ...more,
+    });
+    c = fx;
+    return fx;
+  };
+  /** The round lines so far, one per round (`dispatcherEnv`), without the number. */
+  const roundLines = () =>
+    [...(d?.output() ?? "").matchAll(/\[round \d+\] (\d+ running .*)/g)].map(
+      (m) => m[1] as string,
+    );
+  const moreRounds = async (n: number) => {
+    const want = roundLines().length + n;
+    const end = Date.now() + WAIT_LIMIT_MS;
+    while (roundLines().length < want) {
+      if (Date.now() > end)
+        throw new Error(`timed out waiting for ${n} rounds`);
+      await new Promise((r) => setTimeout(r, 100));
+    }
+  };
+
+  it("lets the holder that was sent back start in the only slot, and is started after its land", async () => {
+    // Round 1 lands #40, so #42 gets the slot while #41 is still done. Then
+    // #41 is red on what #40 landed, and needs a session of its own.
+    const fx = make(
+      `if [ $n = 42 ]; then ${CLAIM} || ${IDLE}; echo c > c.txt; git add c.txt; git commit -qm "feat: c"; else echo more > more.txt; git add more.txt; git commit -qm "fix: more"; fi; ./scripts/slice-done.sh`,
+      {
+        worktrees: [40, 41],
+        gate: [
+          "bash",
+          "-c",
+          "if [ -f a.txt ] && [ -f b.txt ] && [ ! -f more.txt ]; then exit 1; fi",
+        ],
+      },
+    );
+    commitIn(fx.wt(40), "b.txt", "b\n", "feat: b");
+    sh(fx.wt(40), "./scripts/slice-done.sh");
+    sh(fx.wt(41), CLAIM);
+    writeFileSync(join(fx.wt(41), "db", "1.sql"), "select 1;\n");
+    git(fx.wt(41), "add", "db/1.sql");
+    commitIn(fx.wt(41), "a.txt", "a\n", "feat: a");
+    sh(fx.wt(41), "./scripts/slice-done.sh");
+
+    d = startDispatcher(fx, [
+      "--auto",
+      "--no-review",
+      ...RUN,
+      "40",
+      "41",
+      "42",
+    ]);
+    await d.until("#41 goes back to a session, once");
+    expect(d.output()).toContain("starting #42");
+    await d.until("starting #41");
+    await d.until("plan complete");
+
+    expect(await d.exited).toBe(0);
+    expect(d.output().match(/starting #\d+/g)).toEqual([
+      "starting #42",
+      "starting #41",
+      "starting #42",
+    ]);
+    expect(git(fx.main, "log", "-4", "--format=%s").split("\n")).toEqual([
+      "feat: c",
+      "fix: more",
+      "feat: a",
+      "feat: b",
+    ]);
+  });
+
+  for (const [mode, flags] of [
+    ["with --auto", ["--auto", "--no-review"]],
+    ["without --auto", []],
+  ] as const) {
+    it(`${mode}, leaves its slot to a ticket that needs no lock, and nothing more starts when the lock frees`, async () => {
+      const fx = make(`[ $n != 40 ] || ${CLAIM}; ${IDLE}`, { worktrees: [44] });
+      sh(fx.wt(44), CLAIM);
+      d = startDispatcher(fx, [...flags, ...RUN, "40", "41", "42"]);
+      await d.until("starting #41");
+      await d.until(
+        "1 running · 1 waiting for the lock · 1 queued · 0 blocked",
+      );
+
+      sh(fx.wt(44), "./scripts/db-lock.sh release");
+      await d.until("DB lock free");
+      // Two sessions in one slot: #41 is not ended for it, and #42 waits.
+      await d.until("2 running · 1 queued · 0 blocked · 3 open");
+      await moreRounds(6);
+      expect(d.output()).not.toContain("starting #42");
+    });
+  }
+
+  it("keeps its slot while it still changes its worktree", async () => {
+    const fx = make(`[ $n != 40 ] || ${CLAIM}; ${BUSY}`, { worktrees: [44] });
+    writeFileSync(join(fx.root, "busy"), "");
+    sh(fx.wt(44), CLAIM);
+    d = startDispatcher(fx, [...ONE_SLOT, "--interval", "1", "40", "41"]);
+    await d.until("waiting for it: #40 — relaunched when it frees");
+    await moreRounds(6);
+    expect(d.output()).not.toContain("starting #41");
+    expect(roundLines().at(-1)).toMatch(/^1 running · 1 queued · /);
+
+    // Quiet now, and only now is the slot free.
+    rmSync(join(fx.root, "busy"));
+    await d.until("starting #41");
+  });
+
+  it("is counted in the round line as waiting for the lock, and as running once it moves or the lock is free", async () => {
+    const fx = make(`${CLAIM}; ${IDLE}`, { worktrees: [44] });
+    sh(fx.wt(44), CLAIM);
+    d = startDispatcher(fx, [...RUN, "40"]);
+    const RUNNING = "1 running · 0 blocked · 1 open — land one to advance";
+    const WAITING =
+      "0 running · 1 waiting for the lock · 0 blocked · 1 open — land one to advance";
+    /** The lines as they changed, once there are as many as wanted. */
+    const lines = async (want: string[]) => {
+      const changes = () =>
+        roundLines().filter((line, i, all) => line !== all[i - 1]);
+      const end = Date.now() + WAIT_LIMIT_MS;
+      while (changes().length < want.length) {
+        if (Date.now() > end) throw new Error(`timed out: ${changes()}`);
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      expect(changes()).toEqual(want);
+    };
+    await lines([RUNNING, WAITING]);
+    writeFileSync(join(fx.wt(40), "more.txt"), "more\n");
+    await lines([RUNNING, WAITING, RUNNING, WAITING]);
+    sh(fx.wt(44), "./scripts/db-lock.sh release");
+    await lines([RUNNING, WAITING, RUNNING, WAITING, RUNNING]);
+  });
+
+  it("the run says at its start that more sessions than slots may be open, where a lock is configured", async () => {
+    const note = (lockPaths: string[]) => {
+      c = makeConsumer({ lockPaths, worktrees: [40] });
+      asleepSession(c, 40, c.main);
+      return runDispatcher(c, ["-y", "--once", "--max", "1", "40"]).out;
+    };
+    const NOTE = /note: 1 slices means 1 \S+ sessions running at once(.*)/;
+    expect(note([]).match(NOTE)?.[1]).toBe(".");
+    await endConsumer(c as Consumer);
+    expect(note(["db"]).match(NOTE)?.[1]).toBe(
+      ", and more open while some wait for the DB lock: those take no slot.",
+    );
+  });
+});
+
+/**
  * Someone fixing a slice by hand while the dispatcher runs. Its land used to
  * start a rebase of its own when the base had moved, fail on theirs, and
  * `git rebase --abort` it, resolution and all.

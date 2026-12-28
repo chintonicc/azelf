@@ -270,7 +270,7 @@ Installs into the repo you are standing in.
 | `--at-commit` | with `--gates`: only the [`atCommit`](#gates) gates of the slice you are in, on the tree as it is, as a warning that always exits 0 (what `session-commit.sh` runs) |
 | `--sync-edges [-y]` | record the blockers ticket bodies claim, then exit — the one write that is not a close |
 | `--ignore-body-blockers` | dispatch although a body names an open blocker the tracker has no edge for |
-| `--max <n>` | cap concurrent slices (default: the widest wave in the plan) |
+| `--max <n>` | cap concurrent slices (default: the widest wave in the plan); one that waits on a held DB lock does not count |
 | `--interval <s>` | seconds between rounds (default 30) |
 | `--no-start` | prep the worktree but do not open a session |
 | `--review` | ask the agent to review the diff before landing (implied by `--auto`) |
@@ -314,7 +314,18 @@ and `N queued` for slices that could start but have no slot, no disk or no lock:
 
 Free slots go to the slices that already have a worktree first (one sent back to a
 session, for example), then to new tickets, both in plan order. A slice that is done
-takes no slot, even while its agent is still open at its prompt.
+takes no slot, even while its agent is still open at its prompt. Nor does one that
+[waits on the DB lock](#the-exclusive-lock) while another holds it, once its
+worktree has not changed for two rounds. `N waiting for the lock` counts those, and
+appears only when it is not zero:
+
+```
+[round 21] 1 running · 1 waiting for the lock · 0 blocked · 2 open — land one to advance
+```
+
+When the lock frees, or when its worktree changes again, such a slice is `running` again
+and takes a slot. More sessions than `--max` can be open then. None is ended for that, and
+nothing new starts until fewer than `--max` count.
 
 `N waiting on a human` appears the same way, for tickets held by a `humanLabel`
 ticket (see [Epics are excluded from the plan](#epics-are-excluded-from-the-plan)).
@@ -335,7 +346,8 @@ nothing lands until you run `./scripts/slice-done.sh` in that worktree:
 
 A commit after the marker makes it stale — the session went on — and the slice is
 running again. `--stuck` is the same marker for "the gates will not go green" or "the
-DB lock is held": the line says `#89 is stuck: <the report's first line>`. A run that
+DB lock is held": the line says `#89 is stuck: <the report's first line>`. One that waits
+on the lock is counted as `N waiting for the lock` for as long as it takes no slot. A run that
 exits with such slices open lists them under `waiting for you` at the end.
 
 `N quiet` appears when a live session has shown no sign of work for
@@ -1629,6 +1641,13 @@ slice is left alone until the release. Without `--auto` a person reads that tab,
 dispatcher only says, once, that the lock it waits on is free. It does the same under
 `--auto` for a session that handed its slice over and was answered since: the answer is
 only in that session, so tell it in its tab to go on.
+
+**While the lock is held, a waiting session takes no slot**, with `--auto` and without,
+once its worktree has not changed for two rounds. Before that it may still be committing
+the part that needs no lock. If it kept its slot, the lock's holder, sent back to a session
+after a failed land, could find every slot taken by slices that wait for that very land.
+Tickets that need no lock can start in the meantime. The round line counts such a slice as
+`N waiting for the lock`, not as running.
 
 The claim makes the collision safe; a label keeps it from being scheduled at all.
 

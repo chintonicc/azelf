@@ -16,7 +16,8 @@ export const USAGE = `usage: azelf run [flags] [ticket…]
                              sub-issues, or a ## Parent section naming it);
                              children labelled later join the run
   azelf run -y               start without asking to proceed (also --yes)
-  azelf run --max 2          cap concurrent sessions
+  azelf run --max 2          cap concurrent sessions; one that waits on a held
+                             DB lock does not count
   azelf run --interval 10    seconds between rounds (default 30)
   azelf run --once           one round, then exit
   azelf run --auto           land without waiting for slice-done.sh

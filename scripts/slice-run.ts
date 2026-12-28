@@ -1529,9 +1529,65 @@ const lockEnabled = config.exclusiveLockPaths.length > 0;
  * lock must not be cut off.
  */
 const LOCK_WAIT_QUIET = 2;
-const lockWaitSeen = new Map<TicketId, { state: string; rounds: number }>();
+type Seen = Map<TicketId, { state: string; rounds: number }>;
+const lockWaitSeen: Seen = new Map();
+/**
+ * The same while the lock is held, for `idleOnLock`. Not one map for both: a
+ * session is ended two quiet rounds after the lock frees, however long it was
+ * quiet before.
+ */
+const lockHeldSeen: Seen = new Map();
 /** Told once per ticket that the lock it waits on is free, and its session stays. */
 const lockWaitTold = new Set<TicketId>();
+
+/**
+ * For how many rounds in a row this slice's HEAD and `git status` have not
+ * changed, this one included. Asked once a round per map.
+ */
+function quietRounds(seen: Seen, n: TicketId): number {
+  const wt = worktreeFor(n);
+  const state = [
+    run(["git", "rev-parse", "HEAD"], { cwd: wt, allowFail: true }).out,
+    run(["git", "status", "--porcelain"], { cwd: wt, allowFail: true }).out,
+  ].join("\n");
+  const before = seen.get(n);
+  const rounds = before?.state === state ? before.rounds + 1 : 0;
+  seen.set(n, { state, rounds });
+  return rounds;
+}
+
+/**
+ * The slices whose session has nothing to do until the DB lock frees: refused
+ * at the claim, the lock still held, and quiet for `LOCK_WAIT_QUIET` rounds.
+ * They take no slot, with --auto and without. Called each round with that
+ * round's reading of the holder; with the lock free there are none.
+ *
+ * A session that waits stays open (`wakeLockWaiters`), and only the lock's
+ * release ends the wait. Counted in a slot, it could wait for ever: the holder,
+ * sent back after a failed land, found the only slot taken by a slice that
+ * waited for that land. Before it is quiet it may still be committing the part
+ * that needs no lock, and one that starts to work again counts again.
+ *
+ * Only the slots ask this. What ends a run, or names the sessions still open at
+ * its end, means every open session and asks `occupied`.
+ */
+function idleOnLock(tickets: Ticket[], holder: string): Set<TicketId> {
+  const waiting =
+    holder === ""
+      ? []
+      : tickets.filter(
+          (t) => t.open && isWaitingOnLock(t.id) && hasSession(t.id),
+        );
+  const ids = new Set(waiting.map((t) => t.id));
+  for (const id of lockHeldSeen.keys()) {
+    if (!ids.has(id)) lockHeldSeen.delete(id);
+  }
+  return new Set(
+    waiting
+      .filter((t) => quietRounds(lockHeldSeen, t.id) >= LOCK_WAIT_QUIET)
+      .map((t) => t.id),
+  );
+}
 
 /**
  * The agent under a session, ended the way `slice-land.sh`'s
@@ -1607,13 +1663,7 @@ function wakeLockWaiters(tickets: Ticket[], holder: string): void {
       continue;
     }
     const wt = worktreeFor(t.id);
-    const state = [
-      run(["git", "rev-parse", "HEAD"], { cwd: wt, allowFail: true }).out,
-      run(["git", "status", "--porcelain"], { cwd: wt, allowFail: true }).out,
-    ].join("\n");
-    const before = lockWaitSeen.get(t.id);
-    const rounds = before?.state === state ? before.rounds + 1 : 0;
-    lockWaitSeen.set(t.id, { state, rounds });
+    const rounds = quietRounds(lockWaitSeen, t.id);
     if (rounds < LOCK_WAIT_QUIET || holdOf(repoRoot, wt)) continue;
     const pid = liveSession(t.id);
     if (pid === null) continue;
@@ -8749,7 +8799,13 @@ const azelfAtStart = installedVersion();
 let azelfChangeNoted = false;
 console.log(`  azelf: ${azelfAtStart}`);
 console.log(
-  `  note: ${maxParallel} slices means ${maxParallel} ${agent.name} sessions running at once.`,
+  `  note: ${maxParallel} slices means ${maxParallel} ${
+    agent.name
+  } sessions running at once${
+    lockEnabled
+      ? ", and more open while some wait for the DB lock: those take no slot"
+      : ""
+  }.`,
 );
 /**
  * A missing agent binary is fatal, and it is fatal HERE — before a single
@@ -9528,7 +9584,11 @@ try {
     restartCutOff(tickets);
 
     const up = tickets.filter((t) => t.open && occupied(t.id));
-    const free = maxParallel - up.length;
+    // Below zero when the lock has just freed: the sessions that waited on it
+    // count again, beside those that started meanwhile. None is ended for that,
+    // and nothing starts until enough of them are over.
+    const onLock = idleOnLock(tickets, holder);
+    const free = maxParallel - up.filter((t) => !onLock.has(t.id)).length;
     let ready = runnable(tickets, holder !== "");
     // A land takes as long as its gates and its review do, so the labels read
     // at the top of this round are old by now. Read again for what is about to
@@ -9676,6 +9736,8 @@ try {
     // working. A ticket waiting on a person is counted there and not as
     // blocked, even when its blocker is open: what it waits for is the person.
     // A paused ticket is counted as that and nothing else, `open` included.
+    // `waiting for the lock` too prints only when it is not zero: the live
+    // sessions that take no slot (`idleOnLock`), whatever else they said.
     const openNow = tickets.filter((t) => t.open && !paused.has(t.id));
     const pausedNow = tickets.filter((t) => t.open && paused.has(t.id));
     const stillOpen = new Set([...openNow, ...pausedNow].map((t) => t.id));
@@ -9692,19 +9754,30 @@ try {
       (t) => holds.has(t.id) && !occupied(t.id) && !parked.has(t.id),
     );
     const held = openNow.filter((t) => holds.has(t.id)).length;
+    const waitingOnLock = openNow.filter(
+      (t) => occupied(t.id) && onLock.has(t.id),
+    );
     // A live session whose turn is over is waiting for a person, not running:
     // its report is in its worktree, and slice-done.sh there lands it.
     const waitingOnYou = openNow.filter(
-      (t) => occupied(t.id) && waitingForYou(t.id) !== null,
+      (t) =>
+        occupied(t.id) && !onLock.has(t.id) && waitingForYou(t.id) !== null,
     );
     // Live, with no sign of work for quietAfterMinutes: said by noteQuiet,
     // and not counted as running, which is what it was for 1.5 hours once.
     const quiet = openNow.filter(
       (t) =>
-        occupied(t.id) && quietSince.has(t.id) && !waitingOnYou.includes(t),
+        occupied(t.id) &&
+        !onLock.has(t.id) &&
+        quietSince.has(t.id) &&
+        !waitingOnYou.includes(t),
     );
     const running = openNow.filter(
-      (t) => occupied(t.id) && !waitingOnYou.includes(t) && !quiet.includes(t),
+      (t) =>
+        occupied(t.id) &&
+        !onLock.has(t.id) &&
+        !waitingOnYou.includes(t) &&
+        !quiet.includes(t),
     );
     const toLand = openNow.filter(
       (t) => !occupied(t.id) && awaitingLand(t, (id) => parked.has(id)),
@@ -9722,6 +9795,7 @@ try {
       openNow.length -
       running.length -
       quiet.length -
+      waitingOnLock.length -
       waitingOnYou.length -
       toLand.length -
       blocked.length -
@@ -9730,18 +9804,27 @@ try {
       openNow.filter((t) => parked.has(t.id) && !occupied(t.id)).length;
     // When nothing here can move and what is blocked waits on another repo,
     // no land here advances it: that repo's own land closes the blocker, and
-    // the round after reads it closed.
+    // the round after reads it closed. A slice that waits for the lock can move:
+    // it goes on when the lock frees.
     const elsewhere = [
       ...new Set(
         blocked.flatMap((t) => t.foreignBlockers.filter((b) => !isTicketId(b))),
       ),
     ];
     const advance =
-      elsewhere.length && !running.length && !toLand.length && queued <= 0
+      elsewhere.length &&
+      !running.length &&
+      !waitingOnLock.length &&
+      !toLand.length &&
+      queued <= 0
         ? `waiting on another repo: ${elsewhere.map(ref).join(", ")}`
         : "land one to advance";
     const roundLine = `${running.length} running · ${
       quiet.length ? `${quiet.length} quiet · ` : ""
+    }${
+      waitingOnLock.length
+        ? `${waitingOnLock.length} waiting for the lock · `
+        : ""
     }${waitingOnYou.length ? `${waitingOnYou.length} waiting for you · ` : ""}${
       toLand.length ? `${toLand.length} to land · ` : ""
     }${queued > 0 ? `${queued} queued · ` : ""}${blocked.length} blocked · ${
