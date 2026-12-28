@@ -1,6 +1,6 @@
 # Steering a run that is going: drain, first, stop
 
-**Status:** agreed 2026-12-28 · nothing built
+**Status:** agreed 2026-12-28 · Phase 1 (5394f76) built 2026-12-28; Phases 2 and 3 open
 **Written:** 2026-12-28
 **Companion:** three consumer-b friction entries of 2026-12-21.
 
@@ -103,17 +103,21 @@ What `kill` does today, without looking for the pid: SIGINT to the dispatcher, n
 prints which run it stopped, that a gate or a land in progress is finished first, and that sessions
 keep running with nothing to land them. It works for older runs too, since they know the signal.
 
-## Phase 1 — find the run, and drain it
+## Phase 1 — find the run, and drain it (5394f76)
 
-- [ ] 1a. `liveRuns()`: the running holders of this repo's claims, with their tickets. The claim gets a
+What the other two phases can use: `liveRuns()` and the claim's `reads` field are in
+`scripts/slice-steer.ts`, `runMeant()` (the one run a command means, or the list) and
+`refuseUnread()` in `slice-run.ts`. A request a later phase adds goes into `READS`.
+
+- [x] 1a. `liveRuns()`: the running holders of this repo's claims, with their tickets. The claim gets a
   field with the requests its run reads. `parseOwner` accepts claims without it.
-- [ ] 1b. `azelf drain [<ticket>] [--off]` in `bin/azelf.ts`, `slice-run-usage.ts` and `slice-run.ts`,
+- [x] 1b. `azelf drain [<ticket>] [--off]` in `bin/azelf.ts`, `slice-run-usage.ts` and `slice-run.ts`,
   answered before any plan is loaded, like `--retry`.
-- [ ] 1c. The dispatcher reads it, starts no ticket without a worktree, says so once, says once when it is
+- [x] 1c. The dispatcher reads it, starts no ticket without a worktree, says so once, says once when it is
   taken back, and marks the round line.
-- [ ] 1d. The ending: the stop, the `not started` list, the resume command, the exit code.
-- [ ] 1e. README and `agent/commands/azelf.md`: throttle with `drain`, not with labels.
-- [ ] 1f. Tests: a running slice lands and a ready one does not start; a slice sent back after red gates
+- [x] 1d. The ending: the stop, the `not started` list, the resume command, the exit code.
+- [x] 1e. README and `agent/commands/azelf.md`: throttle with `drain`, not with labels.
+- [x] 1f. Tests: a running slice lands and a ready one does not start; a slice sent back after red gates
   still gets its session; a drain set during a land holds back the start after it; `--off`; two runs in
   one repo; a claim without the new field is refused; a leftover file of a dead run does nothing.
 
