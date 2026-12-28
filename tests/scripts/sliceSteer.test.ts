@@ -550,7 +550,7 @@ describe("azelf first", () => {
     expect(r.code).toBe(0);
     expect(r.out).toMatch(
       new RegExp(
-        `✓ the running dispatcher \\(pid ${d.pid}, since \\d\\d:\\d\\d\\) takes #42 first from its next round\\.`,
+        `✓ the running dispatcher \\(pid ${d.pid}, since \\d\\d:\\d\\d\\) takes #42 first from now on\\.`,
       ),
     );
     await d.until("] #42 goes first\n");
@@ -650,6 +650,7 @@ describe("azelf first", () => {
 
   it("keeps the order in the resume command, under a drain too", async () => {
     const fx = wave();
+    fx.setTicket("42", { blockedBy: ["41"] });
     const session = fakeSession(fx, 40);
     const d = run(fx, "--max", "1", "40", "41", "42", "43");
     await d.until("[round 1] 1 running");
@@ -657,13 +658,13 @@ describe("azelf first", () => {
     await d.until("— draining\n");
     azelf(fx, "first", "43", "42");
     await d.until(
-      "] #42 goes first, but the run is draining and starts nothing new\n",
+      "] #42 goes first, after #41, which blocks it, but it is not started while the run drains\n  #41 is not started while the run drains\n",
     );
     await done(fx, 40, session);
 
     expect(await d.exited).toBe(1);
     expect(d.output()).toMatch(
-      /── not started \(3\) ─+\n {2}#43 #42 #41\n\n {2}To pick the run up again:\n\n {4}\.\/scripts\/azelf run -y --interval 0\.5 --max 1 43 42 41\n/,
+      /── not started \(3\) ─+\n {2}#43 #41 #42\n\n {2}To pick the run up again:\n\n {4}\.\/scripts\/azelf run -y --interval 0\.5 --max 1 43 41 42\n/,
     );
   });
 
@@ -683,6 +684,72 @@ describe("azelf first", () => {
     expect(d.output()).toContain("#42 goes first");
     expect(d.output()).toContain("--max 1 42 40 41\n");
     expect(requests(fx)).toEqual([]);
+  });
+
+  it("has the order in the command of a stop over a broken base, when it comes during that land", async () => {
+    const fx = wave({
+      gate: ["bash", "-c", GATE_WAITS],
+      configExtra: 'afterLand: ["false"],',
+    });
+    await done(fx, 40);
+    const d = run(fx, "40", "41", "42");
+    await d.until("1 marked done — landing one");
+    expect(azelf(fx, "first", "42").code).toBe(0);
+    openGate(fx);
+
+    expect(await d.exited).toBe(1);
+    // Said before the command, and the command is there once.
+    expect(d.output()).toMatch(
+      /\[round 1\] #42 goes first\n\n {2}stopping: #40 landed, and afterLand failed after it\.[^\n]*\n\n {4}\.\/scripts\/azelf run -y --interval 0\.5 42 41\n/,
+    );
+    expect(count(d, "/scripts/azelf run ")).toBe(1);
+    expect(requests(fx)).toEqual([]);
+  });
+
+  it("gets a slot under --once too, and one that comes too late for it is in the command", async () => {
+    const fx = makeConsumer({
+      remote: true,
+      launch: true,
+      startingGraceMs: 500,
+      agent: AGENT,
+      configExtra: `install: ["bash", "-c", ${JSON.stringify(
+        `echo x >> ../installs; until [ "$(cat ../gate-go 2>/dev/null | wc -l)" -ge "$(wc -l < ../installs)" ]; do sleep 0.1; done`,
+      )}],`,
+    });
+    c = fx;
+    const go = (lines: number) =>
+      writeFileSync(join(fx.root, "gate-go"), "x\n".repeat(lines));
+    const d = run(
+      fx,
+      ...["--once", "--no-review", "--max", "2"],
+      ...["41", "42", "43", "44"],
+    );
+    await d.until("starting #41, #42");
+    await d.until("prepping #41");
+    azelf(fx, "first", "43");
+    go(1);
+    await d.until("[round 1] #43 goes first\n[round 1] starting #43 next\n");
+    await d.until("prepping #43");
+    // Both slots are given out by now.
+    azelf(fx, "first", "44");
+    go(2);
+
+    expect(await d.exited).toBe(0);
+    expect(started(d)).toEqual(["41", "43"]);
+    expect(d.output()).toMatch(
+      /--once: stopping here\.\n[\s\S]*\[round 1\] #44 goes first\n\n {2}To pick the run up again:\n\n {4}\.\/scripts\/azelf run -y --interval 0\.5 --no-review --max 2 44 43 41 42\n/,
+    );
+  });
+
+  it("says that a slice waits for the DB lock", async () => {
+    const fx = wave({ worktrees: [40, 41], lockPaths: ["db"] });
+    sh(fx.wt(40), "./scripts/db-lock.sh claim");
+    sh(fx.wt(41), "! ./scripts/db-lock.sh claim");
+    fakeSession(fx, 40);
+    const d = run(fx, "40", "41");
+    await d.until("[round 1] 1 running");
+    azelf(fx, "first", "41");
+    await d.until("] #41 goes first, but it waits for the DB lock\n");
   });
 
   it("says that a paused ticket is paused, and starts the next one", async () => {
@@ -780,7 +847,9 @@ describe("azelf first", () => {
     openGate(fx);
 
     expect(await d.exited).toBe(0);
-    expect(d.output()).toContain("[round 1] #43 goes first\n");
+    expect(d.output()).toContain(
+      "[round 1] #43 goes first\n[round 1] starting #43 next\n",
+    );
     expect(started(d)).toEqual(["41", "43", "42"]);
   });
 

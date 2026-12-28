@@ -2507,13 +2507,14 @@ function goingOn(tickets: Ticket[]): Ticket[] {
  * The ticket that had the `exclusiveLockLabel` slot when `azelf first` last moved
  * one: see `exclusiveInFlight`.
  */
-let labelSlot: TicketId | undefined;
+let labelHolder: TicketId | undefined;
 
 /**
  * Read what `azelf first` asked for since the last look, and do it. Was there
  * anything? Looked for before a land is chosen, before the slots are given out
- * and before each new worktree, as a drain is, and once more after the loop, so
- * the command that picks the run up again has the order someone asked for.
+ * and before each new worktree, as a drain is, and once more wherever the command
+ * that picks the run up again is printed (`resumeCommand`), so it has the order
+ * someone asked for.
  *
  * On consumer-b one ticket held up 13 in another repo and waited three hours
  * behind five that nothing waited for. The order was fixed when the run started.
@@ -2535,7 +2536,7 @@ function noteFirst(tickets: Ticket[]): boolean {
  * moved too, and why it cannot is said.
  */
 function moveFirst(ids: TicketId[], tickets: Ticket[]): void {
-  labelSlot = exclusiveInFlight(tickets)?.id;
+  labelHolder = exclusiveInFlight(tickets)?.id;
   const front = new Set<Ticket>();
   const explained = new Set<TicketId>(ids);
   for (const id of ids) {
@@ -2549,9 +2550,6 @@ function moveFirst(ids: TicketId[], tickets: Ticket[]): void {
     const blockers = blockersInRun(t, tickets);
     for (const o of [...blockers, t]) front.add(o);
     const but = whyHeldBack(t, tickets).map((why) => `it ${why}`);
-    if (draining && !hasWorktree(t.id)) {
-      but.push("the run is draining and starts nothing new");
-    }
     console.log(
       `\n[round ${round}] ${ref(t.id)} goes first${
         blockers.length
@@ -2593,8 +2591,10 @@ function blockersInRun(t: Ticket, tickets: Ticket[]): Ticket[] {
 }
 
 /**
- * What keeps `t` from starting or landing now, each to follow its name. Without
- * its blockers in the run and a drain, which `moveFirst` says itself.
+ * What keeps `t` from starting or landing now, each to follow its name: the words
+ * for what `mayStart` and the group in `runnable` go by, so a condition added
+ * there belongs here too. Without its blockers in the run, which `moveFirst`
+ * says itself.
  */
 function whyHeldBack(t: Ticket, tickets: Ticket[]): string[] {
   const why: string[] = [];
@@ -2605,6 +2605,13 @@ function whyHeldBack(t: Ticket, tickets: Ticket[]): string[] {
   if (paused.has(t.id)) {
     why.push(`is paused — no longer labelled ${config.readyLabel}`);
   }
+  if (draining && !hasWorktree(t.id)) {
+    why.push("is not started while the run drains");
+  }
+  if (isWaitingOnLock(t.id) && dbLockHolder() !== "") {
+    why.push("waits for the DB lock");
+  }
+  if (hasLandRecord(t.id)) why.push("is pushed, and its land is not finished");
   for (const b of t.foreignBlockers) {
     why.push(
       `waits for ${ref(b)} ${
@@ -2932,7 +2939,8 @@ function runnable(tickets: Ticket[], lockHeld: boolean): Ticket[] {
 
 /**
  * `runnable` for one ticket, without its session and the exclusive group:
- * would it be started if no session were open in it?
+ * would it be started if no session were open in it? `whyHeldBack` says these
+ * conditions in words.
  */
 function mayStart(t: Ticket, tickets: Ticket[], lockHeld: boolean): boolean {
   return (
@@ -2994,14 +3002,14 @@ function waitingOn(
  *
  * Two can have a worktree, when one was prepped by hand or before the label was
  * set. The first in the list has the slot then, and it keeps it when `azelf
- * first` puts the other one in front (`labelSlot`): the slot would otherwise
+ * first` puts the other one in front (`labelHolder`): the slot would otherwise
  * change hands, and the other would start beside a session that still works.
  */
 const exclusiveInFlight = (tickets: Ticket[]): Ticket | undefined => {
   const inFlight = tickets.filter(
     (t) => t.exclusive && t.open && (occupied(t.id) || hasWorktree(t.id)),
   );
-  return inFlight.find((t) => t.id === labelSlot) ?? inFlight[0];
+  return inFlight.find((t) => t.id === labelHolder) ?? inFlight[0];
 };
 
 // ─── disk ─────────────────────────────────────────────────────────────────
@@ -8689,7 +8697,7 @@ if (flag("--first")) {
       .map(ref)
       .join(
         ", ",
-      )} first from its next round. Its output says what moves, and why a ticket cannot start yet`,
+      )} first from now on. Its output says what moves, and why a ticket cannot start yet`,
   );
   process.exit(0);
 }
@@ -9968,29 +9976,38 @@ try {
     // The land above can have taken long enough for someone to ask.
     noteDrain(tickets);
     noteFirst(tickets);
-    let ready = runnable(tickets, holder !== "");
-    // A land takes as long as its gates and its review do, so the labels read
-    // at the top of this round are old by now. Read again for what is about to
-    // start, and only then. One that turns out paused gives its slot to a ticket
-    // whose label is just as old, so this goes on until every ticket in the
-    // free slots has been read since the land.
-    if (landTried && free > 0) {
-      const readSinceLand = new Set<TicketId>();
-      const nextUnread = () =>
-        ready
-          .slice(0, free)
-          .find((t) => !readSinceLand.has(t.id) && !hasWorktree(t.id));
-      for (let t = nextUnread(); t !== undefined; t = nextUnread()) {
-        readSinceLand.add(t.id);
-        try {
-          readAgain(t);
-        } catch {
-          // Its last state stands, as in refreshOpenState.
+    // What this round has tried to prep. Each took a slot, a failed one too.
+    const tried = new Set<TicketId>();
+    const readSinceLand = new Set<TicketId>();
+    /** What can start and was not tried yet, by the list as it is now. */
+    const startable = (): Ticket[] => {
+      const left = () =>
+        runnable(tickets, holder !== "").filter((t) => !tried.has(t.id));
+      let ready = left();
+      // A land takes as long as its gates and its review do, so the labels read
+      // at the top of this round are old by now. Read again for what is about to
+      // start, and only then. One that turns out paused gives its slot to a ticket
+      // whose label is just as old, so this goes on until every ticket in the
+      // free slots has been read since the land.
+      if (landTried && free > tried.size) {
+        const nextUnread = () =>
+          ready
+            .slice(0, free - tried.size)
+            .find((t) => !readSinceLand.has(t.id) && !hasWorktree(t.id));
+        for (let t = nextUnread(); t !== undefined; t = nextUnread()) {
+          readSinceLand.add(t.id);
+          try {
+            readAgain(t);
+          } catch {
+            // Its last state stands, as in refreshOpenState.
+          }
+          notePaused(tickets);
+          ready = left();
         }
-        notePaused(tickets);
-        ready = runnable(tickets, holder !== "");
       }
-    }
+      return ready;
+    };
+    const ready = startable();
 
     // Once when it changes: a label wait lasts as long as a whole slice does.
     const flying = exclusiveInFlight(tickets);
@@ -10022,8 +10039,8 @@ try {
     const isNew = (t: Ticket) => !hasWorktree(t.id);
     const firstNew = wanted.find(isNew);
     let room = firstNew === undefined || roomToPrep(firstNew.id);
-    const heldOnDisk = room ? [] : wanted.filter(isNew);
-    const starting = wanted.filter((t) => !heldOnDisk.includes(t));
+    let heldOnDisk = room ? [] : wanted.filter(isNew);
+    let starting = wanted.filter((t) => !heldOnDisk.includes(t));
     const prepped: TicketId[] = [];
 
     if (starting.length > 0) {
@@ -10032,7 +10049,7 @@ try {
           .map((t) => `${ref(t.id)}`)
           .join(", ")}`,
       );
-      for (const t of starting) {
+      for (let t = starting.shift(); t !== undefined; t = starting.shift()) {
         // Serially, on purpose: concurrent `git worktree add` against one repo
         // contends on ref locks, and parallel `bun install`s are a pointless
         // spike. A failure here is reported and skipped, never fatal — the
@@ -10045,15 +10062,28 @@ try {
         if (fresh) {
           noteDrain(tickets);
           if (draining) continue;
-          // The slots left were given out by the old order. The next round
-          // gives them out again.
-          if (noteFirst(tickets)) break;
+          // The slots left were given out by the old order, so they are given
+          // out again. In this round: `--once` has no other.
+          if (noteFirst(tickets)) {
+            const before = [t, ...starting];
+            starting = startable().slice(0, free - tried.size);
+            heldOnDisk = [];
+            if (starting.some((o, i) => o !== before[i])) {
+              console.log(
+                `[round ${round}] starting ${starting
+                  .map((o) => ref(o.id))
+                  .join(", ")} next`,
+              );
+            }
+            continue;
+          }
         }
         if (fresh && !(room && roomToPrep(t.id))) {
           room = false;
           heldOnDisk.push(t);
           continue;
         }
+        tried.add(t.id);
         console.log(`  prepping ${ref(t.id)} …`);
         const { ok } = run(
           [
@@ -10475,8 +10505,13 @@ if (landedOnRetry.size > 0) {
  * beside it would only be refused. Not the paused ones: a ticket that is named
  * runs without the label, so the resume would start what someone held back.
  * The list of them at the end has its own command.
+ *
+ * It reads what `azelf first` asked for before it answers. A stop prints this in
+ * the middle of a round, after a land that can take half an hour, and the command
+ * is what someone goes on with: it has to have the order they were promised.
  */
 function resumeCommand(): string {
+  noteFirst(tickets);
   return runCommand(openIds());
 }
 
@@ -10522,8 +10557,11 @@ function launcherCommand(): string {
 }
 
 // One that came while the last round ended: the commands below name the tickets
-// in the order of the list.
-noteFirst(tickets);
+// in the order of the list. A stop may have printed its command before this one
+// came, in the old order, so it is printed again.
+// Not under --parent, where it names no tickets and so has no order.
+const movedLate =
+  noteFirst(tickets) && parentId === undefined && openIds().length > 0;
 
 // Before the parked list, whose command starts these too. The paused ones have a
 // list of their own, because the resume command leaves them out.
@@ -10589,7 +10627,7 @@ if (parked.size > 0) {
   console.log(`  To pick the run up again:\n\n    ${resumeCommand()}`);
   process.exitCode = 1;
 } else if (
-  (stoppedOnError || stoppedBy || drained) &&
+  (stoppedOnError || stoppedBy || drained || movedLate) &&
   // With only paused tickets left there are no ids to name, and a run without
   // ids is a run of every ready ticket.
   (parentId !== undefined || openIds().length > 0 || paused.size === 0)

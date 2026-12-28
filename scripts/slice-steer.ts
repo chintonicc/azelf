@@ -80,7 +80,7 @@ const REQUEST = /^azelf-run-([0-9]+)\.(?:drain|first-([0-9]+)-([0-9]+))$/;
  * Written aside and renamed into place, so a run that looks at this moment does
  * not read half a file. The name it has until then is no `REQUEST`.
  */
-function leave(path: string, lines: string[]): void {
+function writeWhole(path: string, lines: string[]): void {
   const mine = `${path}.${process.pid}`;
   writeFileSync(mine, `${lines.join("\n")}\n`);
   renameSync(mine, path);
@@ -100,7 +100,7 @@ export function drainAsked(commonDir: string, run: Owner): boolean {
 }
 
 export function askToDrain(commonDir: string, run: Owner): void {
-  leave(drainFile(commonDir, run.pid), [run.started]);
+  writeWhole(drainFile(commonDir, run.pid), [run.started]);
 }
 
 export function takeDrainBack(commonDir: string, pid: number): void {
@@ -118,7 +118,7 @@ export function askFirst(
   now = Date.now(),
 ): void {
   const name = `azelf-run-${run.pid}.first-${now}-${process.pid}`;
-  leave(join(commonDir, name), [run.started, ...ids]);
+  writeWhole(join(commonDir, name), [run.started, ...ids]);
 }
 
 /**

@@ -130,6 +130,10 @@ The list was not enough in one place. Two tickets with `exclusiveLockLabel` can 
 worktree, and the first of them in the list has the group's slot. A move would have given the slot
 to the other one and started it beside a session that still works, so the one in flight keeps it.
 
+A request can also come where the list has been used already. While a worktree is made, the slots
+still free are given out again in the same round, because `--once` has no other. And the resume command
+reads the requests before it is printed: a stop over a broken base prints it right after a land.
+
 - [x] 2a. `azelf first <ticket…>`, with 1a's way to find the run. All tickets must be in the same run.
 - [x] 2b. The dispatcher moves them and their open blockers to the front of `tickets`, and says it.
 - [x] 2c. README and `agent/commands/azelf.md`.

@@ -515,7 +515,7 @@ that held up none.
 
 ```
 ./scripts/azelf first 27 30
-  ✓ the running dispatcher (pid 45696, since 14:55) takes #27, #30 first from its next round. Its output says what moves, and why a ticket cannot start yet
+  ✓ the running dispatcher (pid 45696, since 14:55) takes #27, #30 first from now on. Its output says what moves, and why a ticket cannot start yet
 ```
 
 The run says what it did:
@@ -533,14 +533,15 @@ The run says what it did:
   tickets, so a restart has the old order.
 - **Nothing is forced.** No session is ended, and a ticket that could not start before still
   cannot. The run says why: a blocker, in the run or in another repo, a
-  [paused ticket](#pausing-a-ticket), one that waits on a human, the one in flight of its
-  `exclusiveLockLabel` group, or a run that [drains](#azelf-drain-ticket---off).
+  [paused ticket](#pausing-a-ticket), one that waits on a human, the DB lock, the one in flight
+  of its `exclusiveLockLabel` group, or a run that [drains](#azelf-drain-ticket---off).
 - **Two rules stay above it.** Slices that have a worktree get the free slots before new
   tickets, and a slice retried only because the base moved
   [lands after the others](#what-retries-a-parked-slice).
 - **It is read** before a land is chosen, before the slots are given out, and before each new
-  worktree. One that comes while a worktree is being made leaves the slots that are still free
-  to the next round.
+  worktree. One that comes while a worktree is being made has the slots that are still free
+  given out again, in the new order. And it is read before a stop prints the command that picks
+  the run up again, so that command has the order too.
 
 All the tickets must be in one run. One that no run has is refused, because this changes the
 order and not the set, and so are tickets of two runs. A run started with an azelf older than
