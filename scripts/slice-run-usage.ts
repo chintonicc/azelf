@@ -49,6 +49,11 @@ export const USAGE = `usage: azelf run [flags] [ticket…]
                              hold slice 12's worktree for work by hand: nothing
                              lands, relaunches or removes it (azelf hold)
   azelf run --release 12     give a hold back (azelf release)
+  azelf run --drain [12] [--off]
+                             the running dispatcher finishes what has a
+                             worktree, starts nothing new, and ends; --off
+                             takes that back. With several runs, 12 is a
+                             ticket of the one meant (azelf drain)
   azelf run --sync-edges [-y]    write the edges the bodies claim, then stop
   azelf run --ignore-body-blockers   dispatch although a body names a blocker
                              the tracker has no edge for
@@ -90,6 +95,8 @@ const FLAGS = new Set([
   "--gates",
   "--on-base",
   "--refresh",
+  "--drain",
+  "--off",
   "--no-lock",
   "--keep-going",
   "--at-commit",

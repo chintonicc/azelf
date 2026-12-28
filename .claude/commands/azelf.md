@@ -51,6 +51,14 @@ label. A run with only paused tickets left, and tickets that wait on them, ends,
 and prints the command to start them. That command names the tickets, so it starts them
 without the label too: someone held them back, so ask before you run it.
 
+**To slow a run down, drain it, and leave the labels alone.** `./scripts/azelf drain` lets the
+running dispatcher finish and land what has a worktree and start nothing new. It then ends,
+exits 1, lists what has not started and prints the command that picks it up; that later start
+is the user's to ask for. `--off` takes it back while the run is still going. With several runs
+in the repo, name a ticket of the one you mean: `./scripts/azelf drain 41`. Taking the label off
+is for one ticket, and killing the run leaves its sessions with nothing to land them. A run that
+is refused as started with an older azelf has to be stopped and started again first.
+
 They always come from **the repo you are standing in** — `gh` resolves the owner and
 name from the git remote of the working directory, so there is nothing to configure
 and no way for one repo's tickets to leak into another's run. The ticket body is then
@@ -64,6 +72,7 @@ file rather than making a network call.
 ./scripts/azelf run --parent 9 # the ready tickets under #9; ones labelled later join
 ./scripts/azelf run            # the whole first wave
 ./scripts/azelf run --auto     # dispatch, then land each slice as it finishes
+./scripts/azelf drain          # finish what has started, start nothing new, then end
 ./scripts/azelf run --help     # every flag
 ```
 
@@ -155,8 +164,8 @@ stops instead of sleeping in a circle. The run ends with a list of what is parke
 why, and the command that picks the run up again, and exits non-zero. Every attempt's
 review and resolution is kept in `.slice-reviews/`.
 
-**How a run exits.** 0: every ticket landed. 1: work is left (something is parked, or
-the dispatch was refused). 2: every ticket landed, and the plan-level review has
+**How a run exits.** 0: every ticket landed. 1: work is left (something is parked, the run
+was drained, or the dispatch was refused). 2: every ticket landed, and the plan-level review has
 findings or gave no result; the run's last line is `plan review: N findings → <path>`.
 Read that report and tell the user what it found. Nothing is filed from it. 64: a
 flag was wrong.

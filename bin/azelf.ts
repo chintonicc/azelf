@@ -7,13 +7,14 @@
  *   azelf retry <id>      retry a parked slice in the running dispatcher
  *   azelf hold <id> [--by <who>] [--why <text>]   hold a worktree for work by hand
  *   azelf release <id>    give the hold back
+ *   azelf drain [<id>] [--off]   the running dispatcher finishes what has started, and starts nothing new
  *   azelf provision <id>  re-provision a worktree, launching nothing
  *   azelf gates [<id>] [--keep-going]   run the landing gates on a worktree, land nothing
  *   azelf refresh [<id>]  install and refresh a worktree after a rebase by hand
  *   azelf push-main       push the base branch from the main checkout, under the land lock
  *   azelf hook            print the shell block, for pasting by hand
  *
- * `run`, `retry`, `hold`, `release` and `gates` SPAWN the dispatcher rather than importing it. slice-run.ts is a
+ * `run`, `retry`, `hold`, `release`, `drain` and `gates` SPAWN the dispatcher rather than importing it. slice-run.ts is a
  * script, not a library: it reads `process.argv` and does its work at import
  * time under a top-level await. Importing it here would mean rewriting argv
  * underneath it and inheriting its exit path; a spawn keeps both files honest
@@ -110,6 +111,10 @@ const usage = (asked = false): never => {
       "        or removes it until azelf release <ticket>",
       "  azelf release <ticket>",
       "        give a hold back; the running dispatcher takes the slice back",
+      "  azelf drain [<ticket>] [--off]",
+      "        the running dispatcher finishes and lands what has a worktree, starts",
+      "        nothing new, and then ends; --off takes that back while it still runs.",
+      "        With several runs in this repo, name a ticket of the one you mean",
       "  azelf provision <ticket>",
       "        copy what a worktree is missing, install, rewrite the ticket brief;",
       "        launches nothing (for a worktree re-added by hand)",
@@ -201,6 +206,14 @@ if (verb === "init") {
   runChild("bun", [
     `${packageRoot}/scripts/slice-run.ts`,
     "--on-base",
+    ...argv.slice(1),
+  ]);
+} else if (verb === "drain") {
+  const ids = argv.slice(1).filter((a) => a !== "--off");
+  if (ids.length > 1 || ids[0]?.startsWith("-")) usage();
+  runChild("bun", [
+    `${packageRoot}/scripts/slice-run.ts`,
+    "--drain",
     ...argv.slice(1),
   ]);
 } else if (verb === "refresh") {

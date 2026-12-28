@@ -127,6 +127,11 @@ export type Owner = {
   label: string;
   /** When it was taken, ISO. */
   since: string;
+  /**
+   * Only on a dispatcher's ticket claims: the requests its run reads
+   * (slice-steer.ts). Absent on one taken by an azelf that read none.
+   */
+  reads?: string[];
 };
 
 /** When `pid` started, as `ps` prints it, or null when it is not running. */
@@ -174,11 +179,13 @@ export function parseOwner(text: string): Owner | null {
     text.match(new RegExp(`^${k}=(.*)$`, "m"))?.[1] ?? "";
   const pid = Number(field("pid"));
   if (!Number.isInteger(pid) || pid <= 0) return null;
+  const reads = field("reads");
   return {
     pid,
     started: field("started"),
     label: field("label"),
     since: field("since"),
+    ...(reads ? { reads: reads.split(" ") } : {}),
   };
 }
 
@@ -187,7 +194,9 @@ const sameOwner = (a: Owner | null | undefined, b: Owner | null | undefined) =>
 
 /** What an owner file holds. Also the shape of slice-run's `azelf-resolver`. */
 export const formatOwner = (o: Owner) =>
-  `pid=${o.pid}\nstarted=${o.started}\nlabel=${o.label}\nsince=${o.since}\n`;
+  `pid=${o.pid}\nstarted=${o.started}\nlabel=${o.label}\nsince=${o.since}\n${
+    o.reads?.length ? `reads=${o.reads.join(" ")}\n` : ""
+  }`;
 
 /** rename(2), answering false when something is already at `to`. */
 function renameOnto(from: string, to: string): boolean {

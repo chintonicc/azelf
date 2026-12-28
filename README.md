@@ -281,6 +281,7 @@ Installs into the repo you are standing in.
 | `-y`, `--yes` | non-interactive: park on any failure instead of asking |
 | `--retry <id>` | what `azelf retry` runs |
 | `--relaunch <id>` | what `azelf relaunch` runs |
+| `--drain [id] [--off]` | what `azelf drain` runs |
 | `-h`, `--help` | print every flag and exit |
 
 `--gates` is how you check a slice by hand — no tracker call, no rebase, no land.
@@ -438,8 +439,8 @@ A tracker of your own can throw `TrackerUnavailable` (exported) to get the same.
 else thrown at that point is a bug, and keeps its stack.
 
 A run that stops with work left (everything parked, the disk below `minFreeDiskGb`,
-the tracker gone, or an error in a round) ends with the command that picks it up
-again: the same flags minus `--once`, and the tickets it left open. A restart adopts
+the tracker gone, an error in a round, or [`azelf drain`](#azelf-drain-ticket---off)) ends
+with the command that picks it up again: the same flags minus `--once`, and the tickets it left open. A restart adopts
 the sessions that are still running.
 
 Ctrl-C, or a `kill`, stops a run the same way. The first signal ends the round and
@@ -453,6 +454,55 @@ it. At a question (`proceed? [y/N]`) Ctrl-C quits at once, as it always did.
 
     ./scripts/azelf run --auto -y 43 55
 ```
+
+### `azelf drain [<ticket>] [--off]`
+
+Lets the running dispatcher finish what has started and start nothing new. This is how to
+slow a run down: the labels stay as they are, and the sessions that are working still land.
+On consumer-b the ready label was taken off 28 tickets for this, and put back later.
+
+```
+./scripts/azelf drain
+  ✓ the running dispatcher (pid 45696, since 14:55) starts nothing new from its next round. What has a worktree still lands, and then the run ends
+  azelf drain --off takes it back until then
+```
+
+The run says it once and marks its round line. When nothing that has started can go on, it
+lists what has not started, and ends:
+
+```
+[round 31] draining — nothing new starts; #41, #43 go on, and the run ends when they are done
+[round 31] 2 running · 3 queued · 4 blocked · 9 open — draining
+
+  drained — nothing that has started can go on.
+
+── not started (7) ────────────────────────
+  #44 #45 #46 #47 #48 #49 #50
+
+  To pick the run up again:
+
+    ./scripts/azelf run --auto -y 44 45 46 47 48 49 50
+```
+
+- **"Started" means it has a worktree**, as for a [paused ticket](#pausing-a-ticket). A slice
+  sent back after red gates or a BLOCK, one that waits for the DB lock and one whose session
+  crashed go on, and get a new session when they need one.
+- **The run waits for what it waits for without a drain**: an open session, a held worktree, a
+  parked slice that is due a retry. A slice parked with nothing due is not waited for. It is in
+  the parked list, and the command names it too.
+- **It is read** at the top of a round, again after a land, and before each new worktree.
+- **Under `--parent`** no new child joins while the run drains.
+- **`--off`** takes it back while the run is still going. After that, the command does.
+- **Exit 1**, as for any run with work left, and then without the plan-level review. A run that
+  has landed every ticket when it is done ends as it always does.
+
+With several runs in the repo, name a ticket of the one you mean. Without one the command lists
+them and exits 1. It also refuses a run that was started with an azelf older than this command,
+which would never read the request: stop that run and start it again.
+
+The request is a file beside the run's claims, `azelf-run-<pid>.drain`, with the run's start
+time in it. The run takes it along when it ends. One that a killed run left behind does
+nothing, and the next run removes it.
 
 ### `azelf retry <ticket>`
 
@@ -1099,6 +1149,9 @@ A paused ticket takes no slot, so the next ticket that can start does, and the t
 it blocks stay blocked. The label is read again every round. It only matters before the
 start: a slice that has a worktree goes on without it. A ticket you named that had no
 label from the beginning is not paused either; it runs because you named it.
+
+This is for one ticket. To keep back everything that has not started, use
+[`azelf drain`](#azelf-drain-ticket---off) and leave the labels alone.
 
 A run with nothing left but paused tickets, and tickets that wait on them, ends and
 exits 1. Whatever ends a run, the paused tickets are listed with the command that
@@ -2660,7 +2713,7 @@ by a fresh clone. Re-run `azelf init` there.
 ## Repository layout
 
 ```
-bin/azelf.ts            the CLI: init, run, retry, hold, release, provision, gates, push-main, hook
+bin/azelf.ts            the CLI: init, run, drain, retry, hold, release, provision, gates, push-main, hook
 index.ts                the public surface a slice.config.ts imports
 scripts/
   slice-run.ts          the dispatcher — waves, launching, landing, escalation
@@ -2669,6 +2722,7 @@ scripts/
   slice-gates.ts        the gate contract and its three shapes
   slice-lock.ts         the land and gate locks: taken whole, taken over from the dead, the land's keyed by the remote
   slice-hold.ts         holds: git's worktree lock on a worktree in use by hand
+  slice-steer.ts        which runs are going in a repo, and the requests left for one (azelf drain)
   slice-tracker.ts      the tracker contract and github()
   slice-overlap.ts      which live slices are editing the same files
   slice-launcher.ts     the launcher contract, manual/warp/tmux, autostart probe

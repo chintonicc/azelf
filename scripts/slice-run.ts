@@ -181,6 +181,16 @@ import {
 // The flags, and the text `--help` prints: a module of its own so bin/azelf.ts
 // can print it where there is no slice.config.ts for this file to load.
 import { USAGE, VALUE_FLAGS, unknownFlag, wantsHelp } from "./slice-run-usage";
+// Which runs are going in this repo, and what another process asks of one.
+import {
+  READS,
+  type Run,
+  askToDrain,
+  drainAsked,
+  liveRuns,
+  sweepRequests,
+  takeDrainBack,
+} from "./slice-steer";
 // And the tracker: every ticket and every blocking edge below is read through
 // `tracker`, never through gh directly. Ids are strings the tracker defines
 // (`ref` writes one the way that tracker does — `#3`, or `ENG-3`); see
@@ -2402,6 +2412,92 @@ function notePaused(tickets: Ticket[]): void {
   }
 }
 
+// ─── drain: finish what has started, start nothing new ────────────────────
+
+/**
+ * Did `azelf drain` ask this run to start nothing new, at the last look? "Started"
+ * means it has a worktree, as for `paused`: a slice sent back after red gates or
+ * a BLOCK, one that waits on the DB lock and one whose session crashed go on.
+ *
+ * On consumer-b the only way to slow a run down was to take the ready label off
+ * every ticket that had not started, 28 of them once, and to put it back later.
+ */
+let draining = false;
+/** Set when the run ended because of it, for the list and the command after the loop. */
+let drained = false;
+
+/**
+ * Look for the request again, and say each change once. Asked at the top of a
+ * round, before the slots are given out, before each new worktree and before the
+ * run ends over it: a land can take half an hour, and one round can prep several.
+ */
+function noteDrain(tickets: Ticket[]): void {
+  const now = drainAsked(commonDir(), claimOwner());
+  if (now === draining) return;
+  draining = now;
+  if (!now) {
+    console.log(
+      `\n[round ${round}] no longer draining — tickets are started again`,
+    );
+    return;
+  }
+  const left = goingOn(tickets).map((t) => ref(t.id));
+  console.log(
+    `\n[round ${round}] draining — nothing new starts${
+      left.length === 0
+        ? ", and nothing that has started is left to finish"
+        : left.length === 1
+          ? `; ${left[0]} goes on, and the run ends when it is done`
+          : `; ${left.join(", ")} go on, and the run ends when they are done`
+    }`,
+  );
+}
+
+/**
+ * What a drain waits for: the open tickets with a worktree that can still get
+ * somewhere in this run. One with a session does, whatever the session says, and
+ * so does one a person holds: the run waits for those without a drain too. A
+ * parked one does when a retry is due.
+ *
+ * One with neither goes on when it can land or be relaunched, now or once a slice
+ * that goes on itself has landed. Not when it waits for a person, another run, or
+ * a ticket that a drain does not start: that wait would have no end.
+ */
+function goingOn(tickets: Ticket[]): Ticket[] {
+  const flying = exclusiveInFlight(tickets);
+  const byId = new Map(tickets.map((t) => [t.id, t]));
+  const memo = new Map<TicketId, boolean>();
+  const look = (t: Ticket): boolean => {
+    if (!t.open || !hasWorktree(t.id)) return false;
+    if (occupied(t.id) || handsOff(t.id)) return true;
+    const p = parked.get(t.id);
+    if (p) return retryDue(t.id, p) !== null;
+    if (awaitingLand(t, () => false)) return true;
+    if (t.human || hasLandRecord(t.id) || t.foreignBlockers.length > 0) {
+      return false;
+    }
+    // Its group's one slot is taken until that one has landed.
+    if (t.exclusive && flying && flying.id !== t.id && !goes(flying)) {
+      return false;
+    }
+    return t.blockedBy.every((b) => {
+      const o = byId.get(b);
+      return o !== undefined && (!o.open || goes(o));
+    });
+  };
+  const goes = (t: Ticket): boolean => {
+    let known = memo.get(t.id);
+    if (known === undefined) {
+      // Until it is known, so a circle of blockers ends as one that does not go on.
+      memo.set(t.id, false);
+      known = look(t);
+      memo.set(t.id, known);
+    }
+    return known;
+  };
+  return tickets.filter(goes);
+}
+
 // ─── --parent: the children that join ─────────────────────────────────────
 
 /** Ready tickets read and found not to be under the parent: not read again. */
@@ -2673,7 +2769,8 @@ function unparkClosed(tickets: Ticket[]): void {
  * (`inProgress`): a session opened there would work on top of someone's
  * half-finished fix.
  *
- * And not a person's ticket (`humanLabel`), named or not, nor a `paused` one.
+ * And not a person's ticket (`humanLabel`), named or not, nor a `paused` one,
+ * nor, while the run drains, one that has no worktree yet.
  *
  * Last, `exclusiveLockLabel` tickets are a group of size one: while one is in
  * flight (see `exclusiveInFlight`) only that one may be relaunched, and with
@@ -2717,6 +2814,7 @@ function mayStart(t: Ticket, tickets: Ticket[], lockHeld: boolean): boolean {
     !isReadyToLand(t.id) &&
     !parked.has(t.id) &&
     !paused.has(t.id) &&
+    !(draining && !hasWorktree(t.id)) &&
     !handsOff(t.id) &&
     !hasLandRecord(t.id) &&
     !(lockHeld && isWaitingOnLock(t.id)) &&
@@ -7610,11 +7708,9 @@ function byHolder(
   return groups;
 }
 
-const heldLine = (holder: Owner | null, ids: TicketId[]): string => {
-  const list = ids.map(ref).join(", ");
-  const verb = ids.length === 1 ? "is" : "are";
-  if (!holder) return `${list} ${verb} already being dispatched by another run`;
-  const since = new Date(holder.since);
+/** `pid 45696, since 14:55` */
+const pidSince = (o: Owner): string => {
+  const since = new Date(o.since);
   const at = Number.isNaN(since.getTime())
     ? ""
     : `, since ${since.toLocaleTimeString("en-GB", {
@@ -7622,8 +7718,65 @@ const heldLine = (holder: Owner | null, ids: TicketId[]): string => {
         hour: "2-digit",
         minute: "2-digit",
       })}`;
-  return `${list} ${verb} already being dispatched by another run (pid ${holder.pid}${at}): ${holder.label}`;
+  return `pid ${o.pid}${at}`;
 };
+
+const heldLine = (holder: Owner | null, ids: TicketId[]): string => {
+  const list = ids.map(ref).join(", ");
+  const verb = ids.length === 1 ? "is" : "are";
+  if (!holder) return `${list} ${verb} already being dispatched by another run`;
+  return `${list} ${verb} already being dispatched by another run (${pidSince(
+    holder,
+  )}): ${holder.label}`;
+};
+
+/**
+ * The run a command to a running dispatcher means: the one that has ticket `id`,
+ * or without an id the only one there is. When that does not name one, it lists
+ * the runs, each with the command that does (`command` writes it for a ticket),
+ * and exits 1.
+ */
+function runMeant(
+  id: TicketId | undefined,
+  command: (id: TicketId) => string,
+): Run {
+  const runs = liveRuns(commonDir());
+  const meant =
+    id === undefined ? runs : runs.filter((r) => r.ids.includes(id));
+  if (meant.length === 1) return meant[0] as Run;
+  if (runs.length === 0) {
+    console.error("  ✗ no azelf run is going in this repo");
+    process.exit(1);
+  }
+  console.error(
+    id === undefined
+      ? `  ✗ ${runs.length} runs are going in this repo — name a ticket of the one you mean:`
+      : `  ✗ no run that is going has ${ref(id)}. ${
+          runs.length === 1 ? "There is this one" : "There are these"
+        }:`,
+  );
+  for (const r of runs) {
+    console.error(
+      `\n    ${launcherCommand()} ${command(r.ids[0] as TicketId)}\n      ${
+        r.owner.label
+      } (${pidSince(r.owner)}), with ${r.ids.map(ref).join(" ")}`,
+    );
+  }
+  process.exit(1);
+}
+
+/** Exits 1 over a run whose azelf does not read this request: see slice-steer.ts. */
+function refuseUnread(r: Run, request: string): void {
+  if (r.owner.reads?.includes(request)) return;
+  console.error(
+    `  ✗ the running dispatcher (${pidSince(
+      r.owner,
+    )}) was started with an azelf that does not know \`${request}\`, and would never read it. Stop it (Ctrl-C in its tab, or kill ${
+      r.owner.pid
+    }) and start it again: its sessions keep running, and the new run takes them over.`,
+  );
+  process.exit(1);
+}
 
 /** `--plan`: who holds what, said and nothing taken. */
 function noteClaims(plan: Ticket[]): void {
@@ -7640,8 +7793,10 @@ function noteClaims(plan: Ticket[]): void {
 }
 
 const claimed: TicketId[] = [];
+/** The claims first: without them no command finds this run and asks again. */
 function releaseClaims(): void {
   for (const id of claimed.splice(0)) release(runLock(id), process.pid);
+  takeDrainBack(commonDir(), process.pid);
 }
 
 /**
@@ -7659,11 +7814,14 @@ function claimOwner(): Owner {
     started: processStart(process.pid) ?? "",
     label: ["azelf run", ...argv].join(" "),
     since: new Date().toISOString(),
+    reads: READS,
   };
   return owner;
 }
 
 function claimTickets(plan: Ticket[]): void {
+  // Before the first claim, which is what lets a command find this run.
+  sweepRequests(commonDir());
   process.on("exit", releaseClaims);
   const me = claimOwner();
   const held: { id: TicketId; holder: Owner | null }[] = [];
@@ -8319,6 +8477,52 @@ if (flag("--hold") || flag("--release")) {
           id,
         )} — azelf run --auto ${id} picks it up`,
   );
+  process.exit(0);
+}
+
+// `--drain [n] [--off]`: what `azelf drain` runs. It leaves the request for the
+// running dispatcher, or takes it back (see slice-steer.ts and `noteDrain`).
+// Before any plan is loaded, like --retry.
+if (flag("--off") && !flag("--drain")) {
+  console.error("--off goes with --drain: azelf drain [<ticket>] --off");
+  process.exit(64);
+}
+if (flag("--drain")) {
+  const off = flag("--off");
+  const named = argv.filter(
+    (a, i) => !a.startsWith("-") && !VALUE_FLAGS.has(argv[i - 1] ?? ""),
+  );
+  const id = named[0];
+  if (named.length > 1 || (id !== undefined && !isTicketId(id))) {
+    console.error(
+      "--drain takes one ticket id or none: azelf drain [<ticket>] [--off]",
+    );
+    process.exit(64);
+  }
+  const command = (n?: TicketId) =>
+    ["drain", ...(n === undefined ? [] : [n]), ...(off ? ["--off"] : [])].join(
+      " ",
+    );
+  const meant = runMeant(id, command);
+  refuseUnread(meant, "drain");
+  const it = `the running dispatcher (${pidSince(meant.owner)})`;
+  const already = drainAsked(commonDir(), meant.owner);
+  if (off) {
+    takeDrainBack(commonDir(), meant.owner.pid);
+    console.log(
+      already
+        ? `  ✓ ${it} starts tickets again from its next round`
+        : `  ${it} is not draining — nothing to take back`,
+    );
+    process.exit(0);
+  }
+  askToDrain(commonDir(), meant.owner);
+  console.log(
+    already
+      ? `  ${it} is draining already`
+      : `  ✓ ${it} starts nothing new from its next round. What has a worktree still lands, and then the run ends`,
+  );
+  console.log(`  azelf ${command(id)} --off takes it back until then`);
   process.exit(0);
 }
 
@@ -9474,7 +9678,10 @@ try {
       }
       retryCloses();
       unparkClosed(tickets);
-      if (parentId !== undefined) joinChildren(parentId);
+    }
+    noteDrain(tickets);
+    if (round > 1 && parentId !== undefined && !draining) {
+      joinChildren(parentId);
     }
     notePaused(tickets);
 
@@ -9589,6 +9796,8 @@ try {
     // and nothing starts until enough of them are over.
     const onLock = idleOnLock(tickets, holder);
     const free = maxParallel - up.filter((t) => !onLock.has(t.id)).length;
+    // The land above can have taken long enough for someone to ask.
+    noteDrain(tickets);
     let ready = runnable(tickets, holder !== "");
     // A land takes as long as its gates and its review do, so the labels read
     // at the top of this round are old by now. Read again for what is about to
@@ -9662,6 +9871,11 @@ try {
         // The disk is read again before every new worktree: the one before it
         // took its share.
         const fresh = isNew(t);
+        // As is the request to drain: the prep before this one took its time.
+        if (fresh) {
+          noteDrain(tickets);
+          if (draining) continue;
+        }
         if (fresh && !(room && roomToPrep(t.id))) {
           room = false;
           heldOnDisk.push(t);
@@ -9811,12 +10025,13 @@ try {
         blocked.flatMap((t) => t.foreignBlockers.filter((b) => !isTicketId(b))),
       ),
     ];
-    const advance =
-      elsewhere.length &&
-      !running.length &&
-      !waitingOnLock.length &&
-      !toLand.length &&
-      queued <= 0
+    const advance = draining
+      ? "draining"
+      : elsewhere.length &&
+          !running.length &&
+          !waitingOnLock.length &&
+          !toLand.length &&
+          queued <= 0
         ? `waiting on another repo: ${elsewhere.map(ref).join(", ")}`
         : "land one to advance";
     const roundLine = `${running.length} running · ${
@@ -9990,6 +10205,38 @@ try {
       break;
     }
 
+    /**
+     * What `azelf drain` asked for: nothing that has started can go on. Not when
+     * the last of it was the last of the plan: the next round then says that every
+     * ticket is closed, and the run ends as any other. Looked for once more
+     * first, so a drain taken back during this round does not end the run.
+     */
+    if (draining) noteDrain(tickets);
+    if (
+      draining &&
+      tickets.some((t) => t.open) &&
+      goingOn(tickets).length === 0
+    ) {
+      // Neither parked, which has its list below, nor without a worktree.
+      const waits = tickets.filter(
+        (t) => t.open && hasWorktree(t.id) && !parked.has(t.id),
+      );
+      console.log(
+        `\n  drained — nothing that has started can go on.${
+          waits.length
+            ? ` ${waits.map((t) => ref(t.id)).join(", ")} ${
+                waits.length === 1
+                  ? "has a worktree, but waits"
+                  : "have worktrees, but wait"
+              } for something that does not come in this run.`
+            : ""
+        }`,
+      );
+      drained = true;
+      process.exitCode = 1;
+      break;
+    }
+
     const waitFrom = Date.now();
     await new Promise<void>((r) => {
       if (stoppedBy) return r();
@@ -10101,6 +10348,24 @@ function launcherCommand(): string {
     : `bun ${join(ownRoot, "bin", "azelf.ts")}`;
 }
 
+// Before the parked list, whose command starts these too. The paused ones have a
+// list of their own, because the resume command leaves them out.
+const notStarted = drained
+  ? tickets.filter(
+      (t) =>
+        t.open && !hasWorktree(t.id) && !parked.has(t.id) && !paused.has(t.id),
+    )
+  : [];
+if (notStarted.length > 0) {
+  console.log(
+    `\n── not started (${
+      notStarted.length
+    }) ────────────────────────\n  ${notStarted
+      .map((t) => ref(t.id))
+      .join(" ")}`,
+  );
+}
+
 /**
  * The last word of a run: what did not land, and what to do about each.
  *
@@ -10147,7 +10412,7 @@ if (parked.size > 0) {
   console.log(`  To pick the run up again:\n\n    ${resumeCommand()}`);
   process.exitCode = 1;
 } else if (
-  (stoppedOnError || stoppedBy) &&
+  (stoppedOnError || stoppedBy || drained) &&
   // With only paused tickets left there are no ids to name, and a run without
   // ids is a run of every ready ticket.
   (parentId !== undefined || openIds().length > 0 || paused.size === 0)
