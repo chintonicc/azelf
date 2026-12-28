@@ -18,5 +18,10 @@ export default defineConfig({
     testTimeout: TEST_LIMIT_MS,
     hookTimeout: HOOK_LIMIT_MS,
     setupFiles: ["./tests/setup.ts"],
+    // How many files run at once. A test here is a row of processes and keeps
+    // more than one core busy, so vitest's default, a file on every core but
+    // one, takes the whole machine. With other slices running, a signal then
+    // reached a process that had not come to its handlers yet.
+    maxWorkers: "60%",
   },
 });
