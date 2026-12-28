@@ -161,9 +161,6 @@ commit each, one after the other: all three change `slice-run.ts`. Phase 3 is th
 
 ## Not in this plan
 
-- **Tickets another repo waits for go first on their own.** It would have prevented the three hours in
-  point 2 without anyone watching. It is the next decision on the list, and it can use the same
-  reordering as `first`.
 - **A pause command per ticket.** The label does that, and it is visible on the ticket.
 - **Changing `--max` while a run goes.** `drain` covers the two cases that came up. For fewer sessions,
   drain and start again with a lower `--max`.

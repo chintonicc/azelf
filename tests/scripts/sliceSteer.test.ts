@@ -3,6 +3,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   readdirSync,
   realpathSync,
   rmSync,
@@ -30,6 +31,7 @@ import {
   fakeSession,
   git,
   makeConsumer,
+  runDispatcher,
   sh,
   startDispatcher,
   startScript,
@@ -912,6 +914,212 @@ describe("azelf first", () => {
     expect(azelf(fx, "first", "40", "--off").code).toBe(2);
     expect(azelf(fx, "first", "x").code).toBe(64);
     expect(azelf(fx, "run", "--first").code).toBe(64);
+  });
+});
+
+/**
+ * The same three hours, with nobody watching: ticket A in the app repo waited for
+ * B in the backend repo, B for C, and C had no blocker of its own.
+ */
+describe("a ticket that another repo waits for", () => {
+  /** #41, #42, … are ready; nothing has a worktree. */
+  const plan = (opts: Parameters<typeof makeConsumer>[0] = {}) => {
+    const fx = makeConsumer({
+      remote: true,
+      agent: ["true"],
+      blocking: true,
+      ...opts,
+    });
+    c = fx;
+    for (const id of ["41", "42", "43"]) fx.setTicket(id, {});
+    return fx;
+  };
+  /** `id` waits for `blockedBy`. Not ready: another repo's never is one of ours. */
+  const waits = (fx: Consumer, id: string, ...blockedBy: string[]) =>
+    fx.setTicket(id, { blockedBy, ready: false });
+  /** One round with one slot: which ticket gets it, and what the run said. */
+  const oneRound = (fx: Consumer, ...args: string[]) => {
+    const r = runDispatcher(fx, ["-y", "--once", "--max", "1", ...args]);
+    return {
+      ...r,
+      started: [...r.out.matchAll(/^ {2}prepping #(\d+)/gm)].map((m) => m[1]),
+    };
+  };
+  const asked = (fx: Consumer) =>
+    readFileSync(join(fx.root, "blocking-asked"), "utf8").trim().split("\n");
+  /** The tickets of the plan and their waves, without what is said below them. */
+  const tree = (out: string) => out.match(/^ {2}wave [\s\S]*? can never help/m);
+
+  it("starts before one that is earlier in the plan", () => {
+    const fx = plan();
+    waits(fx, "acme/app#7", "42");
+    const r = oneRound(fx, "41", "42");
+    expect(r.started, r.ending).toEqual(["42"]);
+    expect(r.out).toContain(
+      "  #42 goes first — acme/app#7 in another repo waits for it\n",
+    );
+    expect(asked(fx)).toEqual(["41", "42"]);
+  });
+
+  it("starts after the tickets it waits for itself: C, then B, then the rest", async () => {
+    const fx = plan({ launch: true, startingGraceMs: 500, agent: AGENT });
+    fx.setTicket("42", { blockedBy: ["43"] });
+    waits(fx, "acme/app#7", "42");
+    const d = run(
+      fx,
+      ...["--auto", "--no-review", "--max", "1", "41", "42", "43"],
+    );
+    expect(await d.exited).toBe(0);
+    expect(started(d)).toEqual(["43", "42", "41"]);
+    expect(d.output()).toContain(
+      "  #42 goes first, after #43, which blocks it — acme/app#7 in another repo waits for it\n",
+    );
+    // Once, when the plan was read, however many rounds there were.
+    expect(asked(fx)).toEqual(["41", "42", "43"]);
+    expect(count(d, "goes first")).toBe(1);
+  });
+
+  it("changes nothing for a closed ticket there, or for an open one of this repo", () => {
+    const fx = plan();
+    waits(fx, "acme/app#7", "42");
+    fx.setTicket("acme/app#7", { state: "closed" });
+    waits(fx, "50", "42");
+    fx.setTicket("43", { blockedBy: ["42"] });
+    const r = oneRound(fx, "41", "42", "43");
+    expect(r.started, r.ending).toEqual(["41"]);
+    expect(r.out).not.toContain("goes first");
+  });
+
+  it("keeps today's order with a tracker that has no such method", () => {
+    const fx = plan({ blocking: undefined });
+    waits(fx, "acme/app#7", "42");
+    const r = oneRound(fx, "41", "42");
+    expect(r.started, r.ending).toEqual(["41"]);
+    expect(r.out).not.toContain("goes first");
+    expect(r.out).not.toContain("another repo");
+  });
+
+  it("keeps today's order when the call fails, and says so once", () => {
+    const fx = plan();
+    for (const id of ["41", "42"]) fx.setTicket(id, { unreadable: true });
+    waits(fx, "acme/app#7", "42");
+    const r = oneRound(fx, "41", "42");
+    expect(r.started, r.ending).toEqual(["41"]);
+    expect(r.out).toContain(
+      "\n  ⚠ couldn't read from Fake whether another repo waits for #41, #42 — they keep their place in the order: HTTP 404: Not Found\n",
+    );
+    expect(r.out.split("couldn't read").length - 1).toBe(1);
+  });
+
+  it("uses the answers it has when one fails", () => {
+    const fx = plan();
+    fx.setTicket("41", { unreadable: true });
+    waits(fx, "acme/app#7", "43");
+    const r = oneRound(fx, "41", "42", "43");
+    expect(r.started, r.ending).toEqual(["43"]);
+    expect(r.out).toContain("waits for #41 — it keeps its place in the order:");
+  });
+
+  it("asks no further once the tracker cannot be reached", () => {
+    const fx = plan({ blocking: "down" });
+    waits(fx, "acme/app#7", "42");
+    const r = oneRound(fx, "41", "42", "43");
+    expect(r.started, r.ending).toEqual(["41"]);
+    expect(r.out).toContain("waits for #41, #42, #43 — they keep their place");
+    expect(asked(fx)).toEqual(["41"]);
+  });
+
+  it("is named by --plan with who waits, several in the plan's order, and the waves stay", () => {
+    const fx = plan();
+    fx.setTicket("44", { state: "closed" });
+    fx.setTicket("42", { blockedBy: ["41"] });
+    const args = ["--plan", "43", "42", "41", "44"];
+    const before = runDispatcher(fx, args);
+    expect(before.code, before.ending).toBe(0);
+    expect(before.out).not.toContain("goes first");
+
+    waits(fx, "acme/app#7", "42");
+    waits(fx, "acme/web#8", "42", "43");
+    const r = runDispatcher(fx, args);
+    expect(r.code, r.ending).toBe(0);
+    expect(r.out).toContain(
+      "can never help\n\n  #43 goes first — acme/web#8 in another repo waits for it\n  #42 goes first, after #41, which blocks it — acme/app#7, acme/web#8 in another repo wait for it\n",
+    );
+    expect(tree(before.out)).not.toBeNull();
+    expect(tree(r.out)?.[0]).toBe(tree(before.out)?.[0]);
+    // Not for the closed one.
+    expect(asked(fx)).not.toContain("44");
+  });
+
+  it("does not go before a slice that has a worktree", () => {
+    const fx = plan({ worktrees: [41] });
+    waits(fx, "acme/app#7", "42");
+    const r = oneRound(fx, "41", "42");
+    expect(r.started, r.ending).toEqual(["41"]);
+  });
+
+  it("does not take the exclusiveLockLabel slot from the one in flight, and --plan clears no marker", async () => {
+    const fx = plan({
+      worktrees: [41, 42],
+      lockPaths: ["db"],
+      configExtra: 'exclusiveLockLabel: "db",',
+    });
+    for (const id of ["41", "42"]) fx.setTicket(id, { labels: ["db"] });
+    waits(fx, "acme/app#7", "42");
+    const marker = join(fx.wt(41), ".slice-live");
+    writeFileSync(marker, `${deadPid()}\n`);
+    const r = runDispatcher(fx, ["--plan", "41", "42"]);
+    expect(r.out).toContain("#42, #41 carry [db]");
+    expect(existsSync(marker)).toBe(true);
+    rmSync(marker);
+
+    fakeSession(fx, 41);
+    const d = run(fx, "--max", "2", "41", "42");
+    await moreRounds(d, 1);
+    await d.until("one at a time: #41 in flight; waiting on it: #42");
+    expect(started(d)).toEqual([]);
+  });
+
+  it("goes to the front when it joins under --parent, behind what azelf first moved", async () => {
+    const PARENT = "## Parent\n\n#206\n";
+    const fx = wave({ blocking: true });
+    fx.setTicket("206", { title: "the wave" });
+    for (const id of ["40", "41", "42"]) fx.setTicket(id, { body: PARENT });
+    for (const id of ["43", "44", "45"]) {
+      fx.setTicket(id, { body: PARENT, ready: false });
+    }
+    fx.setTicket("44", { blockedBy: ["43", "45"] });
+    waits(fx, "acme/app#7", "44");
+    const session = fakeSession(fx, 40);
+    const d = run(fx, "--max", "1", "--parent", "206");
+    await d.until("[round 1] 1 running");
+    azelf(fx, "first", "42");
+    await d.until("] #42 goes first\n");
+    fx.setTicket("44", { ready: true });
+    await d.until(
+      "  #44 goes right behind #42 (azelf first) — acme/app#7 in another repo waits for it\n",
+    );
+    // Its blocker joins later, and goes before it.
+    fx.setTicket("43", { ready: true });
+    await d.until(
+      "  #44 goes right behind #42 (azelf first), after #43, which blocks it — acme/app#7 in another repo waits for it\n",
+    );
+    // Moved by hand as well, and a blocker that joins after that goes before it.
+    azelf(fx, "first", "44");
+    await d.until("] #44 goes first, after #43, which blocks it, but it waits");
+    fx.setTicket("45", { ready: true });
+    await d.until(
+      "  #44 goes first, after #43, #45, which block it — acme/app#7 in another repo waits for it\n",
+    );
+    expect(asked(fx).sort()).toEqual(["40", "41", "42", "43", "44", "45"]);
+    azelf(fx, "drain");
+    await d.until("— draining\n");
+    await done(fx, 40, session);
+
+    expect(await d.exited).toBe(1);
+    expect(d.output()).toMatch(
+      /── not started \(5\) ─+\n {2}#43 #45 #44 #42 #41\n/,
+    );
   });
 });
 

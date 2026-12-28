@@ -119,7 +119,7 @@ export type FakeTicket = {
   blockedBy?: string[];
   /** What `thread` answers, under `threads`. */
   comments?: { author: string; at: string; body: string }[];
-  /** `thread` throws for this one, under `threads`. */
+  /** `thread` throws for this one, under `threads`, and `blocking`, under `blocking`. */
   unreadable?: boolean;
 };
 
@@ -158,6 +158,12 @@ export function makeConsumer(opts: {
   body?: string;
   /** Raw lines added to the config object, e.g. `tabTitle: false,`. */
   configExtra?: string;
+  /**
+   * The fake tracker has `blocking`: who waits for a ticket, read off every
+   * ticket's `blockedBy`. Each ask is a line in `blocking-asked` in the root.
+   * `"down"`: it cannot be reached, while the other reads answer.
+   */
+  blocking?: true | "down";
   /** The fake tracker has `thread`, so a prep writes `.slice-refs.md`. */
   threads?: boolean;
   /** The config's `startPrompt`; `"x"` when absent. */
@@ -354,7 +360,19 @@ const tracker: Tracker = {
   },
   blockers: (id) =>
     (ticket(id).blockedBy ?? []).map((b) => ({ id: b, state: ticket(b).state })),
-  addBlocker: (id, blockerId) => {
+${
+  opts.blocking
+    ? `  blocking: (id) => {
+    appendFileSync(${JSON.stringify(join(root, "blocking-asked"))}, \`\${id}\\n\`);
+    if (${opts.blocking === "down"}) unreachable(\`api blocking \${id}\`);
+    if (ticket(id).unreadable) throw new Error(\`gh api blocking \${id} failed:\\nHTTP 404: Not Found\`);
+    return Object.keys(all())
+      .filter((o) => ticket(o).blockedBy?.includes(id))
+      .map((o) => ({ id: o, state: ticket(o).state }));
+  },
+`
+    : ""
+}  addBlocker: (id, blockerId) => {
     const next = all();
     next[id] = { ...next[id], blockedBy: [...(next[id]?.blockedBy ?? []), blockerId] };
     writeFileSync(TICKETS, JSON.stringify(next));

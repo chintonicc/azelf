@@ -316,9 +316,10 @@ and `N queued` for slices that could start but have no slot, no disk or no lock:
 ```
 
 Free slots go to the slices that already have a worktree first (one sent back to a
-session, for example), then to new tickets, both in plan order, which
-[`azelf first`](#azelf-first-ticket) changes while the run goes. A slice that is done
-takes no slot, even while its agent is still open at its prompt. Nor does one that
+session, for example), then to new tickets, both in plan order. In that order a ticket
+that [another repo waits for](#a-ticket-another-repo-waits-for-goes-first) is before the
+others, and [`azelf first`](#azelf-first-ticket) changes it while the run goes. A slice
+that is done takes no slot, even while its agent is still open at its prompt. Nor does one that
 [waits on the DB lock](#the-exclusive-lock) while another holds it, once its
 worktree has not changed for two rounds. `N waiting for the lock` counts those, and
 appears only when it is not zero:
@@ -534,6 +535,9 @@ The run says what it did:
   which of the slices that are done lands first, which ticket of an `exclusiveLockLabel` group
   is next, and the command that picks the run up again. Under `--parent` that command names no
   tickets, so a restart has the old order.
+- **It goes before a ticket that another repo waits for**, which the plan
+  [puts first on its own](#a-ticket-another-repo-waits-for-goes-first). Only in this run: the
+  next one asks who waits again, and puts those first.
 - **Nothing is forced.** No session is ended, and a ticket that could not start before still
   cannot. The run says why: a blocker, in the run or in another repo, a
   [paused ticket](#pausing-a-ticket), one that waits on a human, the DB lock, the one in flight
@@ -1331,6 +1335,33 @@ GitHub's own name for it:
 - **Or by the name you gave the repo.** See below.
 - **A cycle across the two repos waits forever.** Each dispatcher sees only its own
   graph, so neither can see the cycle.
+
+#### A ticket another repo waits for goes first
+
+The same edge, seen from the other side. The backend's dispatcher asks GitHub which
+tickets each of its own blocks. One that an open ticket in another repo waits for goes to
+the front of the run, and its open blockers in the run go before it, however deep. The
+plan says so below the waves, under `--plan` too:
+
+```
+  #140 goes first, after #138, which blocks it — acme/app#3 in another repo waits for it
+```
+
+On consumer-b nothing did that: the backend run took five other tickets first, and the app
+run, with 13 tickets behind the one that waited, stood still for three hours.
+
+- **Only the order changes.** The waves are the same, nothing starts that could not start
+  before, and slices that have a worktree still get the free slots first. Several such
+  tickets keep their order among themselves, however many tickets wait for each.
+- **Named ids too.** `azelf run 43 12` starts 43 first, unless another repo waits for 12.
+- **[`azelf first`](#azelf-first-ticket) wins** for as long as the run goes.
+- **It is asked once**, when the plan is read, and for a child that joins under `--parent`:
+  one call per open ticket. An edge made later counts from the next run on; until then
+  there is `azelf first`.
+- **No answer changes nothing.** The run names the tickets it could not ask about, once,
+  and they keep their place.
+
+A tracker of your own does the same with the optional `blocking(id)`.
 
 #### "Backend #281" is the other repo's ticket, once you name the repo
 

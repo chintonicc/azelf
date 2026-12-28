@@ -7,9 +7,10 @@
  *   tracker.body(id)           # the ticket text — the spec a slice is built to
  *   tracker.close(id, comment) # the step that unblocks the next wave (see below)
  *
- * and five optional ones: `children(id)` and `parentClaims()` for hierarchy,
+ * and six optional ones: `children(id)` and `parentClaims()` for hierarchy,
  * `addBlocker(id, blockerId)` for `--sync-edges`, `thread(id)` for a ticket with
- * its comments, `idAfter(before, id)` for a project in several repos.
+ * its comments, `idAfter(before, id)` and `blocking(id)` for a project in several
+ * repos.
  *
  * `slice.config.ts` names one under `tracker`; `github()` below is the adapter
  * that ships. Nothing here reads the config, on purpose — the config imports
@@ -21,14 +22,17 @@
  * Three things about the graph are load-bearing, and none of them fits in a
  * string:
  *
- *  1. EDGES ARE READ IN ONE DIRECTION. `blockers(id)` is the only edge query
- *     there is; there is no `blocking(id)`. GitHub's dependency endpoint reads
- *     only `blocked_by` — the `blocks` side 404s — so the dispatcher derives
- *     every reverse edge by inverting the forward ones over the set it holds
- *     (assignWaves / printTree in slice-run.ts). An adapter is never asked for
- *     the reverse direction, and must not need it. Linear and Jira model the
- *     relation as a symmetric link with a type; an adapter for them answers
- *     `blockers` from that link and ignores the rest.
+ *  1. THE PLAN IS BUILT FROM ONE DIRECTION. What may start, and in which wave,
+ *     comes from `blockers(id)` alone: the dispatcher derives every reverse edge
+ *     by inverting the forward ones over the set it holds (assignWaves /
+ *     printTree in slice-run.ts), and an adapter must not need the other
+ *     direction. The optional `blocking(id)` is that direction, for the one
+ *     thing inverting cannot find: a ticket in ANOTHER project that waits for
+ *     one of this run's. It changes the order of a run and nothing else. GitHub
+ *     answers it under `dependencies/blocking`; `dependencies/blocks` is a 404,
+ *     which this file used to read as "cannot be asked". Linear and Jira model
+ *     the relation as a symmetric link with a type; an adapter for them answers
+ *     both from that link and ignores the rest.
  *
  *  2. CLOSING IS LOAD-BEARING, NOT COSMETIC. A blocker counts as cleared iff
  *     its state is `closed` — that is the whole scheduling rule, and `close`
@@ -140,6 +144,15 @@ export type Tracker = {
    */
   blockers(id: TicketId): Blocker[];
   /**
+   * The other direction: every ticket `id` blocks, each with its state, under
+   * the ids `blockers` would give them, so one in another project comes back
+   * under an id outside `idPattern`. Optional. The dispatcher asks it once per
+   * ticket of a run and starts one that an open ticket in another project waits
+   * for before the others; without it a run keeps the order it was given. Throws
+   * when it cannot be read, and that ticket then keeps its place.
+   */
+  blocking?(id: TicketId): { id: TicketId; state: TicketState }[];
+  /**
    * The ticket text; empty string when it has none. Reads another project's
    * ticket too, under the id `blockers` gives it: a `## Parent` can name one.
    */
@@ -157,8 +170,7 @@ export type Tracker = {
    * at all, and an adapter that omits this stays valid: the dispatcher falls
    * back to the `## Parent` convention through `parentFromBody`.
    *
-   * Children and not parent, for the same reason `blockers` is blocked-by and
-   * not blocks (point 1 in the header): this is the direction GitHub can
+   * Children and not parent, because this is the direction GitHub can
    * actually answer. `/issues/{n}/sub_issues` lists children; nothing returns a
    * parent, and deriving one would mean scanning every candidate. A tracker
    * that natively knows the parent instead — Jira's epic link, Linear's parent
@@ -909,12 +921,37 @@ export function github(opts: GithubOptions = {}): Tracker {
   };
 
   /**
-   * The id of ticket `n` in `repo` (lower case; none is this repo). `blockers`
-   * and `idAfter` both ask here, because they have to agree: a ticket named two
-   * ways would be two tickets to the plan.
+   * The id of ticket `n` in `repo` (lower case; none is this repo). `blockers`,
+   * `blocking` and `idAfter` all ask here, because they have to agree: a ticket
+   * named two ways would be two tickets to the plan.
    */
   const idIn = (repo: string | undefined, n: TicketId): TicketId =>
     !repo || repo === ownRepo() ? n : `${repo}#${n}`;
+
+  /**
+   * One side of `id`'s dependencies, closed tickets included. The two sides
+   * GitHub has are `blocked_by` and `blocking`; `blocks` is a 404.
+   */
+  const dependencies = (
+    id: TicketId,
+    side: string,
+  ): { id: TicketId; state: TicketState }[] =>
+    call<{ number: number; state: string; repository_url?: string }[]>([
+      "api",
+      `repos/{owner}/{repo}/issues/${id}/dependencies/${side}`,
+      "--jq",
+      "[.[] | {number, state, repository_url}]",
+    ]).map((d) => {
+      // `https://api.github.com/repos/<owner>/<repo>`, and `…/api/v3/repos/…`
+      // on GitHub Enterprise. A ticket in another repo keeps its repo in its
+      // id; see "A blocker in another project" in the header.
+      const repo = d.repository_url
+        ?.split("/")
+        .slice(-2)
+        .join("/")
+        .toLowerCase();
+      return { id: idIn(repo, String(d.number)), state: stateOf(d.state) };
+    });
 
   // `owner/repo#n` is a ticket in another repo, as `idIn` writes it:
   // its repo and its number, or nothing for this repo's own id.
@@ -1034,29 +1071,13 @@ export function github(opts: GithubOptions = {}): Tracker {
     },
 
     blockers(id) {
-      // The dependencies endpoint reads only in the blocked_by direction —
-      // `blocks` 404s. See point 1 in the header for what that means.
-      return call<{ number: number; state: string; repository_url?: string }[]>(
-        [
-          "api",
-          `repos/{owner}/{repo}/issues/${id}/dependencies/blocked_by`,
-          "--jq",
-          "[.[] | {number, state, repository_url}]",
-        ],
-      ).map((b) => {
-        // `https://api.github.com/repos/<owner>/<repo>`, and `…/api/v3/repos/…`
-        // on GitHub Enterprise. A blocker in another repo keeps its repo in
-        // its id; see "A blocker in another project" in the header.
-        const repo = b.repository_url
-          ?.split("/")
-          .slice(-2)
-          .join("/")
-          .toLowerCase();
-        return {
-          id: idIn(repo, String(b.number)),
-          state: stateOf(b.state),
-        };
-      });
+      return dependencies(id, "blocked_by");
+    },
+
+    blocking(id) {
+      // A page is 30 by default, and one ticket can block more than that: the
+      // ticket in the other repo must not be on a page nobody reads.
+      return dependencies(id, "blocking?per_page=100");
     },
 
     body(id) {

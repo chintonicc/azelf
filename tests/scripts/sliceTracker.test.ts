@@ -24,7 +24,7 @@ import { describe, expect, it } from "vitest";
 /**
  * The GitHub adapter is tested through a scripted `gh` — no network, and the
  * assertions are about the CONTRACT in scripts/slice-tracker.ts's header: ids
- * come back as strings, states collapse to open/closed, the edge query is the
+ * come back as strings, states collapse to open/closed, `blockers` asks for the
  * blocked_by direction and nothing else, and every failure throws rather than
  * reading as "no tickets" or "no blockers".
  */
@@ -202,7 +202,7 @@ describe("github() — the adapter that ships", () => {
       { id: "6", state: "open" },
     ]);
     expect(openBlockers(all)).toEqual([{ id: "6", state: "open" }]);
-    // The forward edge, and the reverse is never asked for.
+    // The forward edge, and the reverse is not asked for here.
     const edges = calls.filter((c) => c[0] === "api");
     expect(edges).toHaveLength(1);
     expect(edges[0]?.[1]).toMatch(/\/dependencies\/blocked_by$/);
@@ -256,6 +256,29 @@ describe("github() — the adapter that ships", () => {
     t.blockers("7");
     t.blockers("8");
     expect(calls.filter((c) => c[0] === "repo")).toHaveLength(1);
+  });
+
+  it("blocking reads the other direction, under the ids blockers gives", () => {
+    const { gh, calls } = fakeGh({
+      "api repos/{owner}/{repo}/issues/140/dependencies/blocking?per_page=100 --jq [.[] | {number, state, repository_url}]":
+        {
+          stdout: JSON.stringify([
+            blocker(141, "open", "acme/api"),
+            blocker(7, "open", "Acme/App"),
+            blocker(8, "closed", "acme/app"),
+          ]),
+        },
+      [REPO_VIEW]: { stdout: '{"nameWithOwner":"acme/api"}' },
+    });
+    const t = github({ gh });
+    expect(t.blocking?.("140")).toEqual([
+      { id: "141", state: "open" },
+      { id: "acme/app#7", state: "open" },
+      { id: "acme/app#8", state: "closed" },
+    ]);
+    expect(calls.filter((c) => c[0] === "api")).toHaveLength(1);
+    // A failed answer is not "nobody waits".
+    expect(() => t.blocking?.("1")).toThrow(/unscripted/);
   });
 
   it("get reads a ticket in another repo through -R, and keeps its id", () => {

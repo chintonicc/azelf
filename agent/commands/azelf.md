@@ -64,7 +64,9 @@ the front of the run in that order, each after its open blockers in the run: nex
 first to land of those that are done, and first in the command that picks the run up again. Do
 not stop the run for that, and do not take labels off the others. It ends no session and forces
 nothing: when a ticket cannot start yet, the run's output says why (a blocker, paused, a human,
-another repo, a drain). All of them must be in one run, and it adds none to it.
+another repo, a drain). All of them must be in one run, and it adds none to it. A ticket that an
+open ticket in another repo waits for needs none of this: the plan puts it first on its own, and
+says which one waits (`#140 goes first — acme/app#3 in another repo waits for it`).
 
 **To end a run you started in the background, use `./scripts/azelf stop`**, not a pid you wrote
 down and not `pkill`. It finds the dispatcher and sends it the signal of a Ctrl-C. The run

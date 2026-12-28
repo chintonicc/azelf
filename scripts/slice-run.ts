@@ -492,7 +492,8 @@ type MissingEdge = {
  *
  * Only the forward edges are read (`tracker.blockers`), and the reverse ones
  * are derived from them by assignWaves and printTree — that is the one
- * direction every tracker can answer; see slice-tracker.ts.
+ * direction every tracker can answer; see slice-tracker.ts. Who waits in another
+ * repo is asked after the plan is read, for the order alone (`askWhoWaits`).
  */
 function loadTickets(
   explicit: TicketId[],
@@ -2504,10 +2505,16 @@ function goingOn(tickets: Ticket[]): Ticket[] {
 // ─── first: a ticket to the front of the run ──────────────────────────────
 
 /**
- * The ticket that had the `exclusiveLockLabel` slot when `azelf first` last moved
- * one: see `exclusiveInFlight`.
+ * The ticket that had the `exclusiveLockLabel` slot when the list last changed:
+ * see `exclusiveInFlight`.
  */
 let labelHolder: TicketId | undefined;
+
+/**
+ * What `azelf first` moved, and what went up before it: a child that joins later
+ * and that another repo waits for goes behind these (`moveWaitedFor`).
+ */
+const movedByHand = new Set<TicketId>();
 
 /**
  * Read what `azelf first` asked for since the last look, and do it. Was there
@@ -2536,7 +2543,6 @@ function noteFirst(tickets: Ticket[]): boolean {
  * moved too, and why it cannot is said.
  */
 function moveFirst(ids: TicketId[], tickets: Ticket[]): void {
-  labelHolder = exclusiveInFlight(tickets)?.id;
   const front = new Set<Ticket>();
   const explained = new Set<TicketId>(ids);
   for (const id of ids) {
@@ -2551,13 +2557,7 @@ function moveFirst(ids: TicketId[], tickets: Ticket[]): void {
     for (const o of [...blockers, t]) front.add(o);
     const but = whyHeldBack(t, tickets).map((why) => `it ${why}`);
     console.log(
-      `\n[round ${round}] ${ref(t.id)} goes first${
-        blockers.length
-          ? `, after ${blockers.map((b) => ref(b.id)).join(", ")}, which ${
-              blockers.length === 1 ? "blocks" : "block"
-            } it`
-          : ""
-      }${
+      `\n[round ${round}] ${ref(t.id)} goes first${afterBlockers(blockers)}${
         but.length
           ? `, but ${but.join(", and ")}`
           : hasWorktree(t.id) && blockers.length === 0
@@ -2572,9 +2572,24 @@ function moveFirst(ids: TicketId[], tickets: Ticket[]): void {
       if (why.length) console.log(`  ${ref(b.id)} ${why.join(", and ")}`);
     }
   }
+  for (const t of front) movedByHand.add(t.id);
+  putInFront(front, tickets);
+}
+
+/** `front` first, in its order, and the rest of the run's list as it was. */
+function putInFront(front: Set<Ticket>, tickets: Ticket[]): void {
+  labelHolder = exclusiveInFlight(tickets)?.id;
   const rest = tickets.filter((t) => !front.has(t));
   tickets.splice(0, tickets.length, ...front, ...rest);
 }
+
+/** ", after #21, which blocks it", for a ticket that moves up behind these. */
+const afterBlockers = (blockers: Ticket[]): string =>
+  blockers.length
+    ? `, after ${blockers.map((b) => ref(b.id)).join(", ")}, which ${
+        blockers.length === 1 ? "blocks" : "block"
+      } it`
+    : "";
 
 /** The open tickets of the run that `t` waits for, however deep, the deepest first. */
 function blockersInRun(t: Ticket, tickets: Ticket[]): Ticket[] {
@@ -2628,6 +2643,111 @@ function whyHeldBack(t: Ticket, tickets: Ticket[]): string[] {
     );
   }
   return why;
+}
+
+// ─── first on its own: a ticket another repo waits for ────────────────────
+
+/** The open tickets in other repos that wait for a ticket of the run, by its id. */
+const waitedForBy = new Map<TicketId, TicketId[]>();
+
+/**
+ * Ask the tracker who waits for each of these, one call per open ticket. Asked
+ * when the plan is read and for a child that joins, and not again after that.
+ *
+ * The run sees what its own tickets wait for, and not who waits for them. In the
+ * three hours `noteFirst` tells of, that was known only to a person who looked.
+ *
+ * Only another repo's tickets count: this repo's own are in the plan, by wave.
+ * A ticket whose answer failed keeps its place, so a tracker that cannot answer
+ * changes nothing. Once it cannot be reached no more are asked, because each call
+ * would wait for its own timeout.
+ */
+function askWhoWaits(asked: Ticket[]): void {
+  if (!tracker.blocking) return;
+  const open = asked.filter((t) => t.open);
+  const unread: Ticket[] = [];
+  let error = "";
+  for (const [i, t] of open.entries()) {
+    try {
+      const waiting = tracker
+        .blocking(t.id)
+        .filter((w) => w.state === "open" && !isTicketId(w.id));
+      if (waiting.length) {
+        waitedForBy.set(
+          t.id,
+          waiting.map((w) => w.id),
+        );
+      }
+    } catch (e) {
+      error ||= errorLine(e);
+      if (isTrackerUnavailable(e)) {
+        unread.push(...open.slice(i));
+        break;
+      }
+      unread.push(t);
+    }
+  }
+  if (unread.length > 0) {
+    console.log(
+      `\n  ⚠ couldn't read from ${
+        tracker.name
+      } whether another repo waits for ${unread
+        .map((t) => ref(t.id))
+        .join(", ")} — ${
+        unread.length === 1 ? "it keeps its" : "they keep their"
+      } place in the order: ${error}`,
+    );
+  }
+}
+
+/** The open tickets of the run that another repo waits for, in the run's order. */
+const waitedFor = (tickets: Ticket[]): Ticket[] =>
+  tickets.filter((t) => t.open && waitedForBy.has(t.id));
+
+/**
+ * Put those at the front as `azelf first` does, each behind its open blockers in
+ * the run, but behind what `azelf first` itself moved: someone asked for that.
+ */
+function moveWaitedFor(tickets: Ticket[]): void {
+  const waited = waitedFor(tickets);
+  if (waited.length === 0) return;
+  const front = new Set<Ticket>();
+  const byHand = tickets.filter((t) => movedByHand.has(t.id));
+  for (const t of [...byHand, ...waited]) {
+    // One can be both, and a blocker of it can have joined since it was moved.
+    if (waited.includes(t)) {
+      for (const b of blockersInRun(t, tickets)) front.add(b);
+    }
+    front.add(t);
+  }
+  putInFront(front, tickets);
+}
+
+/**
+ * Say which of them go first and who waits: those in `news`, and those that a
+ * ticket in `news` blocks. After `moveWaitedFor`, whose order it reads.
+ */
+function printWaitedFor(news: Ticket[], tickets: Ticket[]): void {
+  const lines = waitedFor(tickets).flatMap((t) => {
+    const blockers = blockersInRun(t, tickets);
+    if (![t, ...blockers].some((o) => news.includes(o))) return [];
+    const byHand = tickets
+      .slice(0, tickets.indexOf(t))
+      .filter((o) => o.open && movedByHand.has(o.id) && !blockers.includes(o));
+    const by = waitedForBy.get(t.id) ?? [];
+    return [
+      `  ${ref(t.id)} goes ${
+        byHand.length
+          ? `right behind ${byHand
+              .map((o) => ref(o.id))
+              .join(", ")} (azelf first)`
+          : "first"
+      }${afterBlockers(blockers)} — ${by.map(ref).join(", ")} in another repo ${
+        by.length === 1 ? "waits" : "wait"
+      } for it`,
+    ];
+  });
+  if (lines.length > 0) console.log(`\n${lines.join("\n")}`);
 }
 
 // ─── --parent: the children that join ─────────────────────────────────────
@@ -2781,6 +2901,9 @@ function joinChildren(parent: TicketId): void {
       )} since the run started (wave ${t.wave + 1})`,
     );
   }
+  askWhoWaits(joined);
+  moveWaitedFor(tickets);
+  printWaitedFor(joined, tickets);
   if (maxParallel > cap) {
     console.log(
       `  concurrency cap: ${cap} → ${maxParallel}, the widest wave now`,
@@ -2910,11 +3033,12 @@ function unparkClosed(tickets: Ticket[]): void {
  * labelled tickets in one round both open a session, both reach `db-lock.sh
  * claim`, and the loser exits having done nothing but be refused.
  *
- * In the order of the run's list, which is the plan's until `azelf first` moves
- * one, but the tickets that already have a worktree first: the caller gives out
- * the free slots from the front. A slice sent back after red gates can hold the
- * DB lock, and a new ticket that took the only slot would wait for that lock
- * while the slice waited for the slot. And a new ticket can be held for disk
+ * In the order of the run's list, which is the plan's, with what another repo
+ * waits for in front (`moveWaitedFor`), until `azelf first` moves one. But the
+ * tickets that already have a worktree first: the caller gives out the free slots
+ * from the front. A slice sent back after red gates can hold the DB lock, and a
+ * new ticket that took the only slot would wait for that lock while the slice
+ * waited for the slot. And a new ticket can be held for disk
  * space, which only a land frees: behind the others, it takes no slot that one
  * of them could use.
  */
@@ -3002,12 +3126,16 @@ function waitingOn(
  *
  * Two can have a worktree, when one was prepped by hand or before the label was
  * set. The first in the list has the slot then, and it keeps it when `azelf
- * first` puts the other one in front (`labelHolder`): the slot would otherwise
- * change hands, and the other would start beside a session that still works.
+ * first` or a ticket in another repo puts the other one in front (`labelHolder`):
+ * the slot would otherwise change hands, and the other would start beside a
+ * session that still works.
+ *
+ * The worktree is looked for first, because `occupied` clears a dead session's
+ * marker, and the plan asks this too (`moveWaitedFor`): `--plan` only reads.
  */
 const exclusiveInFlight = (tickets: Ticket[]): Ticket | undefined => {
   const inFlight = tickets.filter(
-    (t) => t.exclusive && t.open && (occupied(t.id) || hasWorktree(t.id)),
+    (t) => t.exclusive && t.open && (hasWorktree(t.id) || occupied(t.id)),
   );
   return inFlight.find((t) => t.id === labelHolder) ?? inFlight[0];
 };
@@ -9163,7 +9291,11 @@ if (flag("--sync-edges")) {
 }
 
 assignWaves(tickets);
+// Before the tree is printed: it says in which order labelled tickets run.
+askWhoWaits(tickets);
+moveWaitedFor(tickets);
 const width = printTree(tickets);
+printWaitedFor(tickets, tickets);
 const ignoreBodyBlockers = flag("--ignore-body-blockers");
 printMissingEdges(missingEdges, tickets, ignoreBodyBlockers);
 printNamed(namedEpics, unlabelled, tickets);
