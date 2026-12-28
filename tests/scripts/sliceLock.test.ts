@@ -18,7 +18,7 @@ import {
   release,
 } from "@/scripts/slice-lock";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { AZELF, startScript } from "./fixture";
+import { AZELF, deadPid, startScript } from "./fixture";
 
 /**
  * The land lock and the gate lock share this. The contention tests use real
@@ -35,12 +35,6 @@ beforeEach(() => {
   dir = join(root, "azelf-test.lock");
 });
 afterEach(() => rmSync(root, { recursive: true, force: true }));
-
-/** A pid nothing is running under any more. */
-const deadPid = (): number => {
-  const r = spawnSync("bash", ["-c", "echo $$"], { encoding: "utf8" });
-  return Number(r.stdout.trim());
-};
 
 const plant = (o: Partial<Owner> & { pid: number }) => {
   mkdirSync(dir);

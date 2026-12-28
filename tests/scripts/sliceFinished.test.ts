@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   type Consumer,
+  commitIn,
   endConsumer,
   git,
   makeConsumer,
@@ -21,12 +22,6 @@ afterEach(async () => {
   if (c) await endConsumer(c);
   c = undefined;
 });
-
-const commitIn = (cwd: string, file: string, text: string, msg: string) => {
-  writeFileSync(join(cwd, file), text);
-  git(cwd, "add", file);
-  git(cwd, "commit", "-qm", msg);
-};
 
 const ready = () => {
   const fx = makeConsumer({ worktrees: [40] });

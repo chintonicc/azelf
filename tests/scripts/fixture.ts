@@ -16,7 +16,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
-import { afterEach } from "vitest";
+import { afterAll, afterEach } from "vitest";
 import { EXCLUDE_BLOCK } from "../../scripts/slice-init";
 import { WAIT_LIMIT_MS } from "../limits";
 
@@ -80,6 +80,22 @@ export const shResult = (
     stdout: r.stdout,
   };
 };
+
+/** Commits one file with this text. */
+export const commitIn = (
+  cwd: string,
+  file: string,
+  text: string,
+  msg: string,
+) => {
+  writeFileSync(join(cwd, file), text);
+  git(cwd, "add", file);
+  git(cwd, "commit", "-qm", msg);
+};
+
+/** A pid nothing is running under any more. */
+export const deadPid = (): number =>
+  Number(spawnSync("bash", ["-c", "echo $$"], { encoding: "utf8" }).stdout);
 
 export type Consumer = {
   /** The temp dir everything lives under. */
@@ -659,13 +675,16 @@ export async function endConsumer({ root }: { root: string }): Promise<void> {
   homes.delete(root);
 }
 
+/** Ends every consumer that is not ended yet. */
+export async function endConsumers(): Promise<void> {
+  for (const home of [...homes.values()]) await endConsumer(home);
+}
+
 /**
  * For the consumers a test made and did not end: a second one in the same
  * test, or one no variable of the file's `afterEach` holds.
  */
-afterEach(async () => {
-  for (const home of [...homes.values()]) await endConsumer(home);
-});
+afterEach(endConsumers);
 
 /**
  * Hands a process the test started by itself to the consumer it belongs to,
@@ -740,6 +759,10 @@ echo "Now drawing from 'AC Power'"
   pmsetDir = dir;
   return dir;
 }
+afterAll(() => {
+  if (pmsetDir) rmSync(pmsetDir, { recursive: true, force: true });
+  pmsetDir = undefined;
+});
 
 /** What `pmset -g batt` prints on battery and on mains power. */
 export const PMSET_BATTERY = "Now drawing from 'Battery Power'\n";
@@ -862,6 +885,16 @@ export function startDispatcher(
     true,
   );
 }
+
+/** `azelf <args…>` from the main checkout, as a person types it. */
+export const azelfCli = (c: Consumer, ...args: string[]) => {
+  const r = spawnSync("bun", [join(AZELF, "bin", "azelf.ts"), ...args], {
+    cwd: c.main,
+    encoding: "utf8",
+    env: { ...process.env, SLICE_REPO_ROOT: c.main },
+  });
+  return { code: r.status, out: `${r.stdout}${r.stderr}` };
+};
 
 /**
  * `azelf <args…>` left running in the background, through the wrapper as a

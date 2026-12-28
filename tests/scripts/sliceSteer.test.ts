@@ -1,4 +1,4 @@
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
@@ -27,6 +27,8 @@ import {
   AZELF,
   type Consumer,
   type Dispatcher,
+  azelfCli as azelf,
+  deadPid,
   endConsumer,
   fakeSession,
   git,
@@ -43,10 +45,6 @@ import {
  * it and leave its sessions with nothing to land them. And one ticket that held
  * up 13 in another repo waited three hours behind five that held up none.
  */
-
-/** A pid nothing is running under any more. */
-const deadPid = (): number =>
-  Number(spawnSync("bash", ["-c", "echo $$"], { encoding: "utf8" }).stdout);
 
 /** A claim on `id` as a dispatcher leaves one, in the git dir `dir`. */
 const claim = (dir: string, id: string, o: Partial<Owner> = {}) => {
@@ -177,15 +175,6 @@ const run = (fx: Consumer, ...args: string[]) => {
   const d = startDispatcher(fx, ["-y", "--interval", "0.5", ...args]);
   running.push(d);
   return d;
-};
-/** `azelf <args…>` from the main checkout, as a person types it. */
-const azelf = (fx: Consumer, ...args: string[]) => {
-  const r = spawnSync("bun", [join(AZELF, "bin", "azelf.ts"), ...args], {
-    cwd: fx.main,
-    encoding: "utf8",
-    env: { ...process.env, SLICE_REPO_ROOT: fx.main },
-  });
-  return { code: r.status, out: `${r.stdout}${r.stderr}` };
 };
 const gitDir = (fx: Consumer) => join(fx.main, ".git");
 const requests = (fx: Consumer) =>

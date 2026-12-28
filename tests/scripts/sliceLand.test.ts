@@ -12,6 +12,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   AZELF,
   type Consumer,
+  commitIn,
   endConsumer,
   git,
   makeConsumer,
@@ -546,11 +547,6 @@ describe("the report a slice is marked done with", () => {
  */
 describe("slice-done.sh and a rebase that conflicts", () => {
   let c: Consumer;
-  const commitIn = (cwd: string, file: string, text: string, msg: string) => {
-    writeFileSync(join(cwd, file), text);
-    git(cwd, "add", file);
-    git(cwd, "commit", "-qm", msg);
-  };
   const marker = () => join(c.wt(40), ".slice-ready-to-land");
   /** The slice and the base each add `total.txt`, with another number in it. */
   const conflicting = (opts: { remote?: boolean } = {}) => {
