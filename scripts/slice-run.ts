@@ -185,11 +185,14 @@ import { USAGE, VALUE_FLAGS, unknownFlag, wantsHelp } from "./slice-run-usage";
 import {
   READS,
   type Run,
+  askFirst,
   askToDrain,
   drainAsked,
+  dropRequests,
   liveRuns,
   sweepRequests,
   takeDrainBack,
+  takeFirsts,
 } from "./slice-steer";
 // And the tracker: every ticket and every blocking edge below is read through
 // `tracker`, never through gh directly. Ids are strings the tracker defines
@@ -2498,6 +2501,128 @@ function goingOn(tickets: Ticket[]): Ticket[] {
   return tickets.filter(goes);
 }
 
+// ─── first: a ticket to the front of the run ──────────────────────────────
+
+/**
+ * The ticket that had the `exclusiveLockLabel` slot when `azelf first` last moved
+ * one: see `exclusiveInFlight`.
+ */
+let labelSlot: TicketId | undefined;
+
+/**
+ * Read what `azelf first` asked for since the last look, and do it. Was there
+ * anything? Looked for before a land is chosen, before the slots are given out
+ * and before each new worktree, as a drain is, and once more after the loop, so
+ * the command that picks the run up again has the order someone asked for.
+ *
+ * On consumer-b one ticket held up 13 in another repo and waited three hours
+ * behind five that nothing waited for. The order was fixed when the run started.
+ */
+function noteFirst(tickets: Ticket[]): boolean {
+  const asked = takeFirsts(commonDir(), claimOwner());
+  for (const ids of asked) moveFirst(ids, tickets);
+  return asked.length > 0;
+}
+
+/**
+ * Put `ids` at the front of the run's list, in the order given, each behind its
+ * open blockers in the run, however deep: without them the move would do nothing
+ * for a blocked ticket.
+ *
+ * Only the list changes. What starts next (`runnable`), what lands next
+ * (`landOrder`), which labelled ticket is next and the resume command all go by
+ * it, and what may start at all does not. So a ticket that cannot start yet is
+ * moved too, and why it cannot is said.
+ */
+function moveFirst(ids: TicketId[], tickets: Ticket[]): void {
+  labelSlot = exclusiveInFlight(tickets)?.id;
+  const front = new Set<Ticket>();
+  const explained = new Set<TicketId>(ids);
+  for (const id of ids) {
+    const t = tickets.find((o) => o.id === id);
+    if (!t?.open) {
+      console.log(
+        `\n[round ${round}] ${ref(id)} is closed already — nothing to move`,
+      );
+      continue;
+    }
+    const blockers = blockersInRun(t, tickets);
+    for (const o of [...blockers, t]) front.add(o);
+    const but = whyHeldBack(t, tickets).map((why) => `it ${why}`);
+    if (draining && !hasWorktree(t.id)) {
+      but.push("the run is draining and starts nothing new");
+    }
+    console.log(
+      `\n[round ${round}] ${ref(t.id)} goes first${
+        blockers.length
+          ? `, after ${blockers.map((b) => ref(b.id)).join(", ")}, which ${
+              blockers.length === 1 ? "blocks" : "block"
+            } it`
+          : ""
+      }${
+        but.length
+          ? `, but ${but.join(", and ")}`
+          : hasWorktree(t.id) && blockers.length === 0
+            ? " — it has started already, so it lands before the others that are done"
+            : ""
+      }`,
+    );
+    for (const b of blockers) {
+      if (explained.has(b.id)) continue;
+      explained.add(b.id);
+      const why = whyHeldBack(b, tickets);
+      if (why.length) console.log(`  ${ref(b.id)} ${why.join(", and ")}`);
+    }
+  }
+  const rest = tickets.filter((t) => !front.has(t));
+  tickets.splice(0, tickets.length, ...front, ...rest);
+}
+
+/** The open tickets of the run that `t` waits for, however deep, the deepest first. */
+function blockersInRun(t: Ticket, tickets: Ticket[]): Ticket[] {
+  const found = new Set<Ticket>();
+  const look = (o: Ticket): void => {
+    for (const b of tickets) {
+      if (!b.open || found.has(b) || !o.blockedBy.includes(b.id)) continue;
+      look(b);
+      found.add(b);
+    }
+  };
+  look(t);
+  return [...found];
+}
+
+/**
+ * What keeps `t` from starting or landing now, each to follow its name. Without
+ * its blockers in the run and a drain, which `moveFirst` says itself.
+ */
+function whyHeldBack(t: Ticket, tickets: Ticket[]): string[] {
+  const why: string[] = [];
+  const p = parked.get(t.id);
+  if (handsOff(t.id)) why.push("is in use by hand");
+  if (p) why.push(`is parked — ${firstLine(p.reason)}`);
+  if (t.human) why.push(`waits on a human — labelled ${config.humanLabel}`);
+  if (paused.has(t.id)) {
+    why.push(`is paused — no longer labelled ${config.readyLabel}`);
+  }
+  for (const b of t.foreignBlockers) {
+    why.push(
+      `waits for ${ref(b)} ${
+        isTicketId(b) ? "outside this run" : "in another repo"
+      }${t.foreignHuman.includes(b) ? ", which waits on a human" : ""}`,
+    );
+  }
+  const flying = t.exclusive ? exclusiveInFlight(tickets) : undefined;
+  if (flying && flying !== t && !t.blockedBy.includes(flying.id)) {
+    why.push(
+      `waits for ${ref(flying.id)} — [${
+        config.exclusiveLockLabel
+      }] tickets run one at a time`,
+    );
+  }
+  return why;
+}
+
 // ─── --parent: the children that join ─────────────────────────────────────
 
 /** Ready tickets read and found not to be under the parent: not read again. */
@@ -2778,12 +2903,13 @@ function unparkClosed(tickets: Ticket[]): void {
  * labelled tickets in one round both open a session, both reach `db-lock.sh
  * claim`, and the loser exits having done nothing but be refused.
  *
- * In plan order, but the tickets that already have a worktree first: the caller
- * gives out the free slots from the front. A slice sent back after red gates
- * can hold the DB lock, and a new ticket that took the only slot would wait for
- * that lock while the slice waited for the slot. And a new ticket can be held
- * for disk space, which only a land frees: behind the others, it takes no slot
- * that one of them could use.
+ * In the order of the run's list, which is the plan's until `azelf first` moves
+ * one, but the tickets that already have a worktree first: the caller gives out
+ * the free slots from the front. A slice sent back after red gates can hold the
+ * DB lock, and a new ticket that took the only slot would wait for that lock
+ * while the slice waited for the slot. And a new ticket can be held for disk
+ * space, which only a land frees: behind the others, it takes no slot that one
+ * of them could use.
  */
 function runnable(tickets: Ticket[], lockHeld: boolean): Ticket[] {
   const flying = exclusiveInFlight(tickets);
@@ -2865,11 +2991,18 @@ function waitingOn(
  * on a land, parked, crashed, refused at the claim — and in all of them its
  * migration is not on the base branch yet. A land removes the worktree and
  * closes the ticket, which is what frees the slot.
+ *
+ * Two can have a worktree, when one was prepped by hand or before the label was
+ * set. The first in the list has the slot then, and it keeps it when `azelf
+ * first` puts the other one in front (`labelSlot`): the slot would otherwise
+ * change hands, and the other would start beside a session that still works.
  */
-const exclusiveInFlight = (tickets: Ticket[]): Ticket | undefined =>
-  tickets.find(
+const exclusiveInFlight = (tickets: Ticket[]): Ticket | undefined => {
+  const inFlight = tickets.filter(
     (t) => t.exclusive && t.open && (occupied(t.id) || hasWorktree(t.id)),
   );
+  return inFlight.find((t) => t.id === labelSlot) ?? inFlight[0];
+};
 
 // ─── disk ─────────────────────────────────────────────────────────────────
 
@@ -6003,10 +6136,11 @@ function retryDue(
 const retriedFor = new Map<TicketId, { why: RetryWhy; head: string }>();
 
 /**
- * The order the round's lands go in, one per round. Ticket order, except
- * that a slice retried ONLY because the base moved goes after everything
- * else that is ready: nothing in it changed, and what it is about to be
- * rebased onto may well be the slice behind it in line.
+ * The order the round's lands go in, one per round. The order of the run's
+ * list, which `azelf first` can change while it goes, except that a slice
+ * retried ONLY because the base moved goes after everything else that is
+ * ready: nothing in it changed, and what it is about to be rebased onto may
+ * well be the slice behind it in line.
  *
  * On consumer-b a shared-budget guard parked three slices on one afternoon;
  * one author fixed theirs, the base moved, and the fixed one landed last,
@@ -6014,8 +6148,8 @@ const retriedFor = new Map<TicketId, { why: RetryWhy; head: string }>();
  * guard on the same budget — once with the fixed one's commits in it, which
  * would have passed. A branch that moved, a requested retry, an edited
  * ticket and a slice that was never parked all carry something new; only the
- * base-moved retry does not, so only it waits. Across a restart there is no
- * park state, and the order is ticket order.
+ * base-moved retry does not, so only it waits, one that was moved up included.
+ * Across a restart there is no park state, and the order is the list's.
  */
 function landOrder(ready: Ticket[]): Ticket[] {
   const deferred = (t: Ticket) => {
@@ -7731,35 +7865,41 @@ const heldLine = (holder: Owner | null, ids: TicketId[]): string => {
 };
 
 /**
- * The run a command to a running dispatcher means: the one that has ticket `id`,
- * or without an id the only one there is. When that does not name one, it lists
- * the runs, each with the command that does (`command` writes it for a ticket),
- * and exits 1.
+ * The run a command to a running dispatcher means: the one that has every ticket
+ * of `ids`, or without ids the only one there is. When that does not name one,
+ * it lists the runs, each with the command that does, and exits 1. `command`
+ * writes it for a run, or answers null when there is none.
  */
-function runMeant(
-  id: TicketId | undefined,
-  command: (id: TicketId) => string,
-): Run {
+function runMeant(ids: TicketId[], command: (r: Run) => string | null): Run {
   const runs = liveRuns(commonDir());
-  const meant =
-    id === undefined ? runs : runs.filter((r) => r.ids.includes(id));
-  if (meant.length === 1) return meant[0] as Run;
+  const has = (r: Run) => ids.some((id) => r.ids.includes(id));
+  const nobodys = ids.filter((id) => !runs.some((r) => r.ids.includes(id)));
+  const meant = ids.length === 0 ? runs : runs.filter(has);
+  if (meant.length === 1 && nobodys.length === 0) return meant[0] as Run;
   if (runs.length === 0) {
     console.error("  ✗ no azelf run is going in this repo");
     process.exit(1);
   }
   console.error(
-    id === undefined
-      ? `  ✗ ${runs.length} runs are going in this repo — name a ticket of the one you mean:`
-      : `  ✗ no run that is going has ${ref(id)}. ${
+    nobodys.length > 0
+      ? `  ✗ no run that is going has ${nobodys.map(ref).join(" or ")}. ${
           runs.length === 1 ? "There is this one" : "There are these"
-        }:`,
+        }:`
+      : ids.length === 0
+        ? `  ✗ ${runs.length} runs are going in this repo — name a ticket of the one you mean:`
+        : `  ✗ ${ids.map(ref).join(", ")} are in ${
+            meant.length
+          } different runs — name the tickets of one at a time:`,
   );
-  for (const r of runs) {
+  for (const r of nobodys.length > 0 ? runs : meant) {
+    const its = command(r);
+    const which = `${r.owner.label} (${pidSince(r.owner)}), with ${r.ids
+      .map(ref)
+      .join(" ")}`;
     console.error(
-      `\n    ${launcherCommand()} ${command(r.ids[0] as TicketId)}\n      ${
-        r.owner.label
-      } (${pidSince(r.owner)}), with ${r.ids.map(ref).join(" ")}`,
+      its === null
+        ? `\n    ${which}`
+        : `\n    ${launcherCommand()} ${its}\n      ${which}`,
     );
   }
   process.exit(1);
@@ -7796,7 +7936,7 @@ const claimed: TicketId[] = [];
 /** The claims first: without them no command finds this run and asks again. */
 function releaseClaims(): void {
   for (const id of claimed.splice(0)) release(runLock(id), process.pid);
-  takeDrainBack(commonDir(), process.pid);
+  dropRequests(commonDir(), process.pid);
 }
 
 /**
@@ -8480,6 +8620,12 @@ if (flag("--hold") || flag("--release")) {
   process.exit(0);
 }
 
+/** What a command to a running dispatcher names: every argument that is no flag. */
+const namedArgs = (): string[] =>
+  argv.filter(
+    (a, i) => !a.startsWith("-") && !VALUE_FLAGS.has(argv[i - 1] ?? ""),
+  );
+
 // `--drain [n] [--off]`: what `azelf drain` runs. It leaves the request for the
 // running dispatcher, or takes it back (see slice-steer.ts and `noteDrain`).
 // Before any plan is loaded, like --retry.
@@ -8489,9 +8635,7 @@ if (flag("--off") && !flag("--drain")) {
 }
 if (flag("--drain")) {
   const off = flag("--off");
-  const named = argv.filter(
-    (a, i) => !a.startsWith("-") && !VALUE_FLAGS.has(argv[i - 1] ?? ""),
-  );
+  const named = namedArgs();
   const id = named[0];
   if (named.length > 1 || (id !== undefined && !isTicketId(id))) {
     console.error(
@@ -8503,7 +8647,7 @@ if (flag("--drain")) {
     ["drain", ...(n === undefined ? [] : [n]), ...(off ? ["--off"] : [])].join(
       " ",
     );
-  const meant = runMeant(id, command);
+  const meant = runMeant(named, (r) => command(r.ids[0]));
   refuseUnread(meant, "drain");
   const it = `the running dispatcher (${pidSince(meant.owner)})`;
   const already = drainAsked(commonDir(), meant.owner);
@@ -8523,6 +8667,30 @@ if (flag("--drain")) {
       : `  ✓ ${it} starts nothing new from its next round. What has a worktree still lands, and then the run ends`,
   );
   console.log(`  azelf ${command(id)} --off takes it back until then`);
+  process.exit(0);
+}
+
+// `--first <n…>`: what `azelf first` runs. It leaves the request for the running
+// dispatcher, which moves the tickets and says it (`noteFirst`).
+if (flag("--first")) {
+  const ids = [...new Set(namedArgs())];
+  if (ids.length === 0 || !ids.every(isTicketId)) {
+    console.error("--first takes ticket ids: azelf first <ticket…>");
+    process.exit(64);
+  }
+  const meant = runMeant(ids, (r) => {
+    const its = ids.filter((id) => r.ids.includes(id));
+    return its.length > 0 ? ["first", ...its].join(" ") : null;
+  });
+  refuseUnread(meant, "first");
+  askFirst(commonDir(), meant.owner, ids);
+  console.log(
+    `  ✓ the running dispatcher (${pidSince(meant.owner)}) takes ${ids
+      .map(ref)
+      .join(
+        ", ",
+      )} first from its next round. Its output says what moves, and why a ticket cannot start yet`,
+  );
   process.exit(0);
 }
 
@@ -9716,6 +9884,7 @@ try {
     // afterLand already, and a land's CI on the base may have come back red.
     lookAtLandedCi();
     if (stopForBase()) break;
+    noteFirst(tickets);
     const finished = tickets.filter((t) => awaitingLand(t, isParked));
     let landTried = false;
     if (finished.length) {
@@ -9798,6 +9967,7 @@ try {
     const free = maxParallel - up.filter((t) => !onLock.has(t.id)).length;
     // The land above can have taken long enough for someone to ask.
     noteDrain(tickets);
+    noteFirst(tickets);
     let ready = runnable(tickets, holder !== "");
     // A land takes as long as its gates and its review do, so the labels read
     // at the top of this round are old by now. Read again for what is about to
@@ -9875,6 +10045,9 @@ try {
         if (fresh) {
           noteDrain(tickets);
           if (draining) continue;
+          // The slots left were given out by the old order. The next round
+          // gives them out again.
+          if (noteFirst(tickets)) break;
         }
         if (fresh && !(room && roomToPrep(t.id))) {
           room = false;
@@ -10347,6 +10520,10 @@ function launcherCommand(): string {
     ? "./scripts/azelf"
     : `bun ${join(ownRoot, "bin", "azelf.ts")}`;
 }
+
+// One that came while the last round ended: the commands below name the tickets
+// in the order of the list.
+noteFirst(tickets);
 
 // Before the parked list, whose command starts these too. The paused ones have a
 // list of their own, because the resume command leaves them out.

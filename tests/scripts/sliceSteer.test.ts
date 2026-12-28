@@ -12,11 +12,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type Owner, formatOwner, processStart } from "@/scripts/slice-lock";
 import {
+  askFirst,
   askToDrain,
   drainAsked,
+  dropRequests,
   liveRuns,
   sweepRequests,
   takeDrainBack,
+  takeFirsts,
 } from "@/scripts/slice-steer";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
@@ -34,7 +37,8 @@ import {
 /**
  * Steering a run that is going, from another process. On consumer-b the only
  * way to slow a run down was to take the ready label off 28 tickets, or to kill
- * it and leave its sessions with nothing to land them.
+ * it and leave its sessions with nothing to land them. And one ticket that held
+ * up 13 in another repo waited three hours behind five that held up none.
  */
 
 /** A pid nothing is running under any more. */
@@ -119,78 +123,124 @@ describe("the files between a run and a command", () => {
 
     expect(readdirSync(dir)).toEqual([`azelf-run-${process.ppid}.drain`]);
   });
-});
 
-describe("azelf drain", () => {
-  let c: Consumer | undefined;
-  let running: Dispatcher[] = [];
-  afterEach(async () => {
-    if (c) await endConsumer(c);
-    c = undefined;
-    for (const d of running) await d.stop();
-    running = [];
+  it("takeFirsts reads the requests for this run once, the oldest first", () => {
+    const now = Date.now();
+    askFirst(dir, me(), ["30"], now + 5);
+    askFirst(dir, me(), ["27", "ENG-3"], now);
+    // An earlier run had this process's pid; another run is going; and one is
+    // still being written.
+    askFirst(dir, { ...me(), started: "Mon Dec 21 10:00:00 2020" }, ["1"], 1);
+    const other = { ...me(), pid: process.ppid };
+    askFirst(dir, other, ["2"], now);
+    const half = `azelf-run-${process.pid}.first-${now}-7.7`;
+    writeFileSync(join(dir, half), me().started);
+
+    expect(takeFirsts(dir, me())).toEqual([["27", "ENG-3"], ["30"]]);
+    expect(takeFirsts(dir, me())).toEqual([]);
+    expect(readdirSync(dir).sort()).toEqual(
+      [half, `azelf-run-${process.ppid}.first-${now}-${process.pid}`].sort(),
+    );
   });
 
-  const run = (fx: Consumer, ...args: string[]) => {
-    const d = startDispatcher(fx, ["-y", "--interval", "0.5", ...args]);
-    running.push(d);
-    return d;
-  };
-  /** `azelf <args…>` from the main checkout, as a person types it. */
-  const azelf = (fx: Consumer, ...args: string[]) => {
-    const r = spawnSync("bun", [join(AZELF, "bin", "azelf.ts"), ...args], {
-      cwd: fx.main,
-      encoding: "utf8",
-      env: { ...process.env, SLICE_REPO_ROOT: fx.main },
-    });
-    return { code: r.status, out: `${r.stdout}${r.stderr}` };
-  };
-  const gitDir = (fx: Consumer) => join(fx.main, ".git");
-  const requests = (fx: Consumer) =>
-    readdirSync(gitDir(fx)).filter((n) => n.includes(".drain"));
-  const count = (d: Dispatcher, text: string) =>
-    d.output().split(text).length - 1;
-  const rounds = (d: Dispatcher) =>
-    d.output().match(/^\[round \d+\] \d+ running/gm)?.length ?? 0;
-  const moreRounds = async (d: Dispatcher, n: number) => {
-    const want = rounds(d) + n;
-    await d.until(
-      new RegExp(`(^\\[round \\d+\\] \\d+ running[\\s\\S]*?){${want}}`, "m"),
-    );
-  };
-  const commit = (cwd: string, file: string) => {
-    writeFileSync(join(cwd, file), `${file}\n`);
-    git(cwd, "add", file);
-    git(cwd, "commit", "-qm", `feat: ${file}`);
-  };
-  /**
-   * The slice says it is done, and its fake session goes: it would outlive the
-   * land's request to end, and hold each one up for the five seconds until that
-   * is no longer a request.
-   */
-  const done = async (fx: Consumer, n: number, session?: Dispatcher) => {
-    sh(fx.wt(n), "./scripts/slice-done.sh");
-    await session?.stop();
-  };
-  /** What the gate of a test waits for, so a land lasts until the test says. */
-  const GATE_WAITS = "until [ -e ../gate-go ]; do sleep 0.1; done";
-  const openGate = (fx: Consumer) =>
-    writeFileSync(join(fx.root, "gate-go"), "");
+  it("a run takes its requests with it, and a new one sweeps those of the dead", () => {
+    const other = { ...me(), pid: process.ppid };
+    other.started = processStart(process.ppid) ?? "";
+    askFirst(dir, other, ["2"], 5);
+    askFirst(dir, { ...me(), pid: deadPid() }, ["1"]);
+    askFirst(dir, { ...me(), started: "Mon Dec 21 10:00:00 2020" }, ["1"]);
 
-  /** #40 has a session and a commit; the other tickets are ready. */
-  const wave = (opts: Parameters<typeof makeConsumer>[0] = {}) => {
-    const fx = makeConsumer({
-      worktrees: [40],
-      remote: true,
-      agent: ["true"],
-      ...opts,
-    });
-    c = fx;
-    for (const id of ["40", "41", "42"]) fx.setTicket(id, {});
-    commit(fx.wt(40), "a.txt");
-    return fx;
-  };
+    sweepRequests(dir);
+    const theirs = `azelf-run-${process.ppid}.first-5-${process.pid}`;
+    expect(readdirSync(dir)).toEqual([theirs]);
 
+    askFirst(dir, me(), ["1"]);
+    askToDrain(dir, me());
+    dropRequests(dir, process.pid);
+    expect(readdirSync(dir)).toEqual([theirs]);
+  });
+});
+
+let c: Consumer | undefined;
+let running: Dispatcher[] = [];
+afterEach(async () => {
+  if (c) await endConsumer(c);
+  c = undefined;
+  for (const d of running) await d.stop();
+  running = [];
+});
+
+const run = (fx: Consumer, ...args: string[]) => {
+  const d = startDispatcher(fx, ["-y", "--interval", "0.5", ...args]);
+  running.push(d);
+  return d;
+};
+/** `azelf <args…>` from the main checkout, as a person types it. */
+const azelf = (fx: Consumer, ...args: string[]) => {
+  const r = spawnSync("bun", [join(AZELF, "bin", "azelf.ts"), ...args], {
+    cwd: fx.main,
+    encoding: "utf8",
+    env: { ...process.env, SLICE_REPO_ROOT: fx.main },
+  });
+  return { code: r.status, out: `${r.stdout}${r.stderr}` };
+};
+const gitDir = (fx: Consumer) => join(fx.main, ".git");
+const requests = (fx: Consumer) =>
+  readdirSync(gitDir(fx)).filter((n) => /\.(drain|first)/.test(n));
+/** The tickets a run started, in that order. */
+const started = (d: Dispatcher) =>
+  [...d.output().matchAll(/^ {2}prepping #(\d+)/gm)].map((m) => m[1]);
+const count = (d: Dispatcher, text: string) =>
+  d.output().split(text).length - 1;
+const rounds = (d: Dispatcher) =>
+  d.output().match(/^\[round \d+\] \d+ running/gm)?.length ?? 0;
+const moreRounds = async (d: Dispatcher, n: number) => {
+  const want = rounds(d) + n;
+  await d.until(
+    new RegExp(`(^\\[round \\d+\\] \\d+ running[\\s\\S]*?){${want}}`, "m"),
+  );
+};
+const commit = (cwd: string, file: string) => {
+  writeFileSync(join(cwd, file), `${file}\n`);
+  git(cwd, "add", file);
+  git(cwd, "commit", "-qm", `feat: ${file}`);
+};
+/**
+ * The slice says it is done, and its fake session goes: it would outlive the
+ * land's request to end, and hold each one up for the five seconds until that
+ * is no longer a request.
+ */
+const done = async (fx: Consumer, n: number, session?: Dispatcher) => {
+  sh(fx.wt(n), "./scripts/slice-done.sh");
+  await session?.stop();
+};
+/** What the gate of a test waits for, so a land lasts until the test says. */
+const GATE_WAITS = "until [ -e ../gate-go ]; do sleep 0.1; done";
+const openGate = (fx: Consumer) => writeFileSync(join(fx.root, "gate-go"), "");
+
+/** A session that commits what its ticket's branch is called, and says done. */
+const AGENT = [
+  "bash",
+  "-c",
+  'f=$(git branch --show-current | tr / -).txt; echo x > $f; git add $f; git commit -qm "feat: $f"; ./scripts/slice-done.sh',
+  "agent",
+];
+
+/** #40 has a session and a commit; the other tickets are ready. */
+const wave = (opts: Parameters<typeof makeConsumer>[0] = {}) => {
+  const fx = makeConsumer({
+    worktrees: [40],
+    remote: true,
+    agent: ["true"],
+    ...opts,
+  });
+  c = fx;
+  for (const id of ["40", "41", "42"]) fx.setTicket(id, {});
+  commit(fx.wt(40), "a.txt");
+  return fx;
+};
+
+describe("azelf drain", () => {
   it("lands what is running, starts nothing, and ends with the list and the command", async () => {
     const fx = wave();
     fx.setTicket("42", { blockedBy: ["41"] });
@@ -486,5 +536,311 @@ describe("azelf drain", () => {
       expect(r.out).not.toContain("reading the plan");
     }
     expect(azelf(fx, "drain", "--of").code).toBe(2);
+  });
+});
+
+describe("azelf first", () => {
+  it("gives the next free slot to the ticket, before one that is earlier in the plan", async () => {
+    const fx = wave();
+    const session = fakeSession(fx, 40);
+    const d = run(fx, "--max", "1", "40", "41", "42");
+    await d.until("[round 1] 1 running · 2 queued");
+
+    const r = azelf(fx, "first", "42");
+    expect(r.code).toBe(0);
+    expect(r.out).toMatch(
+      new RegExp(
+        `✓ the running dispatcher \\(pid ${d.pid}, since \\d\\d:\\d\\d\\) takes #42 first from its next round\\.`,
+      ),
+    );
+    await d.until("] #42 goes first\n");
+    await moreRounds(d, 2);
+    expect(requests(fx)).toEqual([]);
+    // Nothing starts or ends for it: the slot is taken.
+    expect(started(d)).toEqual([]);
+    await done(fx, 40, session);
+
+    await d.until("prepping #42");
+    expect(started(d)).toEqual(["42"]);
+    expect(count(d, "goes first")).toBe(1);
+  });
+
+  it("moves its open blockers up with it, however deep, and in the order given", async () => {
+    const fx = wave({ launch: true, startingGraceMs: 500, agent: AGENT });
+    fx.setTicket("43", { blockedBy: ["42"] });
+    fx.setTicket("44", { blockedBy: ["43"] });
+    fx.setTicket("45", {});
+    const session = fakeSession(fx, 40);
+    const d = run(
+      fx,
+      ...["--auto", "--no-review", "--max", "1"],
+      ...["40", "41", "42", "43", "44", "45"],
+    );
+    await d.until("[round 1] 1 running");
+    azelf(fx, "first", "44", "45");
+    await d.until("] #45 goes first\n");
+    expect(d.output()).toContain(
+      "] #44 goes first, after #42, #43, which block it\n",
+    );
+    await done(fx, 40, session);
+
+    expect(await d.exited).toBe(0);
+    expect(started(d)).toEqual(["42", "43", "44", "45", "41"]);
+  });
+
+  it("starts a slice that has a worktree before it", async () => {
+    const fx = wave({ worktrees: [40, 41] });
+    const session = fakeSession(fx, 40);
+    const d = run(fx, "--max", "1", "40", "41", "42");
+    await d.until("[round 1] 1 running · 2 queued");
+    azelf(fx, "first", "42");
+    await d.until("] #42 goes first\n");
+    await done(fx, 40, session);
+
+    await d.until("prepping #41");
+    expect(started(d)).toEqual(["41"]);
+  });
+
+  it("lands it first of two that are done, also when it comes during a land", async () => {
+    const fx = wave({
+      worktrees: [40, 41, 42],
+      gate: ["bash", "-c", GATE_WAITS],
+    });
+    commit(fx.wt(41), "b.txt");
+    commit(fx.wt(42), "c.txt");
+    for (const n of [40, 41, 42]) await done(fx, n);
+    const d = run(fx, "40", "41", "42");
+    await d.until("3 marked done — landing one");
+    azelf(fx, "first", "42");
+    openGate(fx);
+
+    expect(await d.exited).toBe(0);
+    expect(d.output()).toContain(
+      "[round 1] #42 goes first — it has started already, so it lands before the others that are done",
+    );
+    expect(git(fx.main, "log", "-3", "--format=%s").split("\n")).toEqual([
+      "feat: b.txt",
+      "feat: c.txt",
+      "feat: a.txt",
+    ]);
+  });
+
+  it("is read before the land of a round is chosen", async () => {
+    const fx = wave({ worktrees: [40, 41, 42] });
+    commit(fx.wt(41), "b.txt");
+    commit(fx.wt(42), "c.txt");
+    fakeSession(fx, 40);
+    // No slot is free, so neither is started before it is done.
+    const d = run(fx, "--max", "1", "40", "41", "42");
+    await d.until("[round 1] 1 running");
+    // The next round waits at its first read of the tracker, until all three
+    // are there: the round that is still going is long over by then.
+    fx.trackerHeld("get");
+    await new Promise((r) => setTimeout(r, 1_500));
+    await done(fx, 41);
+    await done(fx, 42);
+    azelf(fx, "first", "42");
+    fx.trackerHeld(false);
+
+    await d.until("landing #41");
+    expect(
+      [...d.output().matchAll(/landing #(\d+)/g)].map((m) => m[1]),
+    ).toEqual(["42", "41"]);
+  });
+
+  it("keeps the order in the resume command, under a drain too", async () => {
+    const fx = wave();
+    const session = fakeSession(fx, 40);
+    const d = run(fx, "--max", "1", "40", "41", "42", "43");
+    await d.until("[round 1] 1 running");
+    azelf(fx, "drain");
+    await d.until("— draining\n");
+    azelf(fx, "first", "43", "42");
+    await d.until(
+      "] #42 goes first, but the run is draining and starts nothing new\n",
+    );
+    await done(fx, 40, session);
+
+    expect(await d.exited).toBe(1);
+    expect(d.output()).toMatch(
+      /── not started \(3\) ─+\n {2}#43 #42 #41\n\n {2}To pick the run up again:\n\n {4}\.\/scripts\/azelf run -y --interval 0\.5 --max 1 43 42 41\n/,
+    );
+  });
+
+  it("has the order in the resume command when it comes just before the run is stopped", async () => {
+    const fx = wave();
+    fakeSession(fx, 40);
+    const d = startDispatcher(
+      fx,
+      ["-y", "--interval", "600", "--max", "1"].concat("40", "41", "42"),
+    );
+    running.push(d);
+    await d.until("[round 1] 1 running");
+    azelf(fx, "first", "42");
+    expect(d.output()).not.toContain("goes first");
+
+    expect(await d.stop()).toBe(143);
+    expect(d.output()).toContain("#42 goes first");
+    expect(d.output()).toContain("--max 1 42 40 41\n");
+    expect(requests(fx)).toEqual([]);
+  });
+
+  it("says that a paused ticket is paused, and starts the next one", async () => {
+    const fx = wave();
+    fx.setTicket("43", { blockedBy: ["42"] });
+    const session = fakeSession(fx, 40);
+    const d = run(fx, "--max", "1", "40", "41", "42", "43");
+    await d.until("[round 1] 1 running");
+    fx.setTicket("42", { ready: false });
+    await d.until("#42 is paused");
+    azelf(fx, "first", "42");
+    await d.until(
+      "] #42 goes first, but it is paused — no longer labelled ready\n",
+    );
+    // As a blocker that moves up with another ticket, too.
+    azelf(fx, "first", "43");
+    await d.until(
+      "] #43 goes first, after #42, which blocks it\n  #42 is paused — no longer labelled ready\n",
+    );
+    await done(fx, 40, session);
+
+    await d.until("prepping #41");
+    expect(started(d)).toEqual(["41"]);
+  });
+
+  it("says what else a ticket waits for: a person, another repo, one outside the run", async () => {
+    const fx = wave({ configExtra: 'humanLabel: "human",' });
+    fx.setTicket("41", { labels: ["human"] });
+    fx.setTicket("42", { blockedBy: ["other/repo#8", "50"] });
+    fx.setTicket("50", { labels: ["human"], ready: false });
+    fakeSession(fx, 40);
+    const d = run(fx, "40", "41", "42");
+    await d.until("[round 1] 1 running");
+    azelf(fx, "first", "41", "42");
+
+    await d.until(
+      "] #41 goes first, but it waits on a human — labelled human\n",
+    );
+    await d.until(
+      "] #42 goes first, but it waits for other/repo#8 in another repo, and it waits for #50 outside this run, which waits on a human\n",
+    );
+    await moreRounds(d, 2);
+    expect(started(d)).toEqual([]);
+  });
+
+  it("is next in the exclusiveLockLabel group, and does not take the slot of the one in flight", async () => {
+    const fx = wave({
+      worktrees: [40, 41],
+      lockPaths: ["db"],
+      configExtra: 'exclusiveLockLabel: "db",',
+      launch: true,
+      startingGraceMs: 500,
+      agent: AGENT,
+    });
+    for (const id of ["40", "41", "42", "43"]) {
+      fx.setTicket(id, { labels: ["db"] });
+    }
+    const session = fakeSession(fx, 40);
+    // Slots enough: only the label holds them back. #41 has a worktree as well.
+    const d = run(
+      fx,
+      ...["--auto", "--no-review", "--max", "4"],
+      ...["40", "41", "42", "43"],
+    );
+    await d.until("[round 1] 1 running");
+    azelf(fx, "first", "43", "41");
+    await d.until(
+      "] #41 goes first, but it waits for #40 — [db] tickets run one at a time\n",
+    );
+    await moreRounds(d, 2);
+    expect(started(d)).toEqual([]);
+    await done(fx, 40, session);
+
+    expect(await d.exited).toBe(0);
+    expect(started(d)).toEqual(["41", "43", "42"]);
+  });
+
+  it("gets a slot that is still free, when it comes during the prep of another ticket", async () => {
+    const fx = makeConsumer({
+      remote: true,
+      launch: true,
+      startingGraceMs: 500,
+      agent: AGENT,
+      configExtra: `install: ["bash", "-c", ${JSON.stringify(GATE_WAITS)}],`,
+    });
+    c = fx;
+    const d = run(
+      fx,
+      ...["--auto", "--no-review", "--max", "2"],
+      ...["41", "42", "43"],
+    );
+    await d.until("starting #41, #42");
+    await d.until("prepping #41");
+    azelf(fx, "first", "43");
+    openGate(fx);
+
+    expect(await d.exited).toBe(0);
+    expect(d.output()).toContain("[round 1] #43 goes first\n");
+    expect(started(d)).toEqual(["41", "43", "42"]);
+  });
+
+  it("says that a ticket has landed already", async () => {
+    const fx = wave({ worktrees: [40, 41] });
+    await done(fx, 40);
+    fakeSession(fx, 41);
+    const d = run(fx, "40", "41");
+    await d.until("[round 2] 1 running");
+    expect(azelf(fx, "first", "40").code).toBe(0);
+    await d.until("] #40 is closed already — nothing to move\n");
+  });
+
+  it("refuses a ticket that no run has, and tickets of two runs", () => {
+    const fx = wave();
+    const reads = ["drain", "first"];
+    claim(gitDir(fx), "40", { label: "azelf run 40 41", reads });
+    claim(gitDir(fx), "41", { label: "azelf run 40 41", reads });
+    claim(gitDir(fx), "42", {
+      pid: process.ppid,
+      since: "2026-12-21T11:00:00.000Z",
+      label: "azelf run 42",
+      reads,
+    });
+
+    // One ticket too many, and nothing is moved.
+    const nobodys = azelf(fx, "first", "41", "50");
+    expect(nobodys.code).toBe(1);
+    expect(nobodys.out).toMatch(
+      /no run that is going has #50\. There are these:\n\n {4}\.\/scripts\/azelf first 41\n {6}azelf run 40 41 \(pid \d+, since \d\d:\d\d\), with #40 #41\n\n {4}azelf run 42 \(pid \d+, since \d\d:\d\d\), with #42\n/,
+    );
+
+    const two = azelf(fx, "first", "42", "41", "40");
+    expect(two.code).toBe(1);
+    expect(two.out).toContain(
+      "#42, #41, #40 are in 2 different runs — name the tickets of one at a time:",
+    );
+    expect(two.out).toContain("\n    ./scripts/azelf first 41 40\n");
+    expect(two.out).toContain("\n    ./scripts/azelf first 42\n");
+    expect(requests(fx)).toEqual([]);
+  });
+
+  it("refuses a run that does not read it, no run at all, and what is no ticket", () => {
+    const fx = wave();
+    const none = azelf(fx, "first", "40");
+    expect(none.code).toBe(1);
+    expect(none.out).toContain("no azelf run is going in this repo");
+
+    // One from before this command, which knows `drain` only.
+    claim(gitDir(fx), "40", { label: "azelf run -y 40", reads: ["drain"] });
+    const r = azelf(fx, "first", "40");
+    expect(r.code).toBe(1);
+    expect(r.out).toContain(
+      "was started with an azelf that does not know `first`, and would never read it. Stop it",
+    );
+    expect(requests(fx)).toEqual([]);
+
+    expect(azelf(fx, "first").code).toBe(2);
+    expect(azelf(fx, "first", "40", "--off").code).toBe(2);
+    expect(azelf(fx, "first", "x").code).toBe(64);
+    expect(azelf(fx, "run", "--first").code).toBe(64);
   });
 });

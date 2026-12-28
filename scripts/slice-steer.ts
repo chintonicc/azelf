@@ -22,6 +22,9 @@
  * the run's start time, so a later process that draws the same pid does not
  * inherit it.
  *
+ *   azelf-run-<pid>.drain                there while the run is to drain
+ *   azelf-run-<pid>.first-<ms>-<asker>   one per `azelf first`, gone once read
+ *
  * A run keeps the code it started with, and azelf is updated while runs go. A
  * file that run never reads would be a promise nobody keeps, so a claim says
  * which requests its run reads (`reads`), and a command refuses a run that does
@@ -40,7 +43,7 @@ import { type Owner, isRunning, readOwner } from "./slice-lock";
 import { type TicketId, compareIds } from "./slice-tracker";
 
 /** The requests this azelf's dispatcher reads, as its claims name them. */
-export const READS = ["drain"];
+export const READS = ["drain", "first"];
 
 /** A dispatcher that is going, and every ticket it holds, in ticket order. */
 export type Run = { owner: Owner; ids: TicketId[] };
@@ -70,6 +73,19 @@ export function liveRuns(commonDir: string): Run[] {
     .sort((a, b) => a.owner.since.localeCompare(b.owner.since));
 }
 
+/** A request's file name: the run's pid, and for `first` when and by whom. */
+const REQUEST = /^azelf-run-([0-9]+)\.(?:drain|first-([0-9]+)-([0-9]+))$/;
+
+/**
+ * Written aside and renamed into place, so a run that looks at this moment does
+ * not read half a file. The name it has until then is no `REQUEST`.
+ */
+function leave(path: string, lines: string[]): void {
+  const mine = `${path}.${process.pid}`;
+  writeFileSync(mine, `${lines.join("\n")}\n`);
+  renameSync(mine, path);
+}
+
 const drainFile = (commonDir: string, pid: number) =>
   join(commonDir, `azelf-run-${pid}.drain`);
 
@@ -83,15 +99,8 @@ export function drainAsked(commonDir: string, run: Owner): boolean {
   }
 }
 
-/**
- * Written aside and renamed into place, so a run that looks at this moment does
- * not read half a file and take the drain for one that was taken back.
- */
 export function askToDrain(commonDir: string, run: Owner): void {
-  const path = drainFile(commonDir, run.pid);
-  const mine = `${path}.${process.pid}`;
-  writeFileSync(mine, `${run.started}\n`);
-  renameSync(mine, path);
+  leave(drainFile(commonDir, run.pid), [run.started]);
 }
 
 export function takeDrainBack(commonDir: string, pid: number): void {
@@ -99,26 +108,74 @@ export function takeDrainBack(commonDir: string, pid: number): void {
 }
 
 /**
+ * Ask this run to put `ids` first, in this order. A file of its own for each
+ * request, so two that come between two looks are both read.
+ */
+export function askFirst(
+  commonDir: string,
+  run: Owner,
+  ids: TicketId[],
+  now = Date.now(),
+): void {
+  const name = `azelf-run-${run.pid}.first-${now}-${process.pid}`;
+  leave(join(commonDir, name), [run.started, ...ids]);
+}
+
+/**
+ * What `azelf first` asked of this run since the last look, the oldest request
+ * first. Each is deleted as it is read. So is one with another start time: no
+ * other process has this pid now, so the run it was meant for is gone.
+ */
+export function takeFirsts(commonDir: string, run: Owner): TicketId[][] {
+  const mine = readdirSync(commonDir).flatMap((name) => {
+    const [, pid, at, by] = REQUEST.exec(name) ?? [];
+    return at !== undefined && Number(pid) === run.pid
+      ? [{ path: join(commonDir, name), at: Number(at), by: Number(by) }]
+      : [];
+  });
+  mine.sort((a, b) => a.at - b.at || a.by - b.by);
+  return mine.flatMap(({ path }) => {
+    let lines: string[];
+    try {
+      lines = readFileSync(path, "utf8").trimEnd().split("\n");
+    } catch {
+      return [];
+    }
+    rmSync(path, { force: true });
+    const [started, ...ids] = lines;
+    return started === run.started ? [ids] : [];
+  });
+}
+
+/** Every request left for `pid`: a run takes them with it when it ends. */
+export function dropRequests(commonDir: string, pid: number): void {
+  for (const name of readdirSync(commonDir)) {
+    if (Number(REQUEST.exec(name)?.[1]) === pid) {
+      rmSync(join(commonDir, name), { force: true });
+    }
+  }
+}
+
+/**
  * At a run's start, before its first claim: the requests of runs that are gone,
- * and one under this process's own pid, which can only be an earlier run's. A run
- * takes its file with it when it ends, so these are from runs that were killed.
+ * and those under this process's own pid, which can only be an earlier run's. A
+ * run takes its files with it when it ends, so these are from runs that were
+ * killed.
  */
 export function sweepRequests(commonDir: string): void {
+  dropRequests(commonDir, process.pid);
   for (const name of readdirSync(commonDir)) {
-    const m = /^azelf-run-([0-9]+)\.drain$/.exec(name);
+    const m = REQUEST.exec(name);
     if (!m) continue;
-    const pid = Number(m[1]);
+    const path = join(commonDir, name);
     let started: string;
     try {
-      started = readFileSync(join(commonDir, name), "utf8").trim();
+      started = readFileSync(path, "utf8").split("\n")[0] ?? "";
     } catch {
       continue;
     }
-    if (
-      pid === process.pid ||
-      !isRunning({ pid, started, label: "", since: "" })
-    ) {
-      takeDrainBack(commonDir, pid);
+    if (!isRunning({ pid: Number(m[1]), started, label: "", since: "" })) {
+      rmSync(path, { force: true });
     }
   }
 }

@@ -59,6 +59,13 @@ in the repo, name a ticket of the one you mean: `./scripts/azelf drain 41`. Taki
 is for one ticket, and killing the run leaves its sessions with nothing to land them. A run that
 is refused as started with an older azelf has to be stopped and started again first.
 
+**To move a ticket up in a run that is going, use `./scripts/azelf first 27 30`.** They go to
+the front of the run in that order, each after its open blockers in the run: next free slot,
+first to land of those that are done, and first in the command that picks the run up again. Do
+not stop the run for that, and do not take labels off the others. It ends no session and forces
+nothing: when a ticket cannot start yet, the run's output says why (a blocker, paused, a human,
+another repo, a drain). All of them must be in one run, and it adds none to it.
+
 They always come from **the repo you are standing in** — `gh` resolves the owner and
 name from the git remote of the working directory, so there is nothing to configure
 and no way for one repo's tickets to leak into another's run. The ticket body is then
@@ -73,6 +80,7 @@ file rather than making a network call.
 ./scripts/azelf run            # the whole first wave
 ./scripts/azelf run --auto     # dispatch, then land each slice as it finishes
 ./scripts/azelf drain          # finish what has started, start nothing new, then end
+./scripts/azelf first 27       # the running dispatcher takes #27 next
 ./scripts/azelf run --help     # every flag
 ```
 

@@ -54,6 +54,9 @@ export const USAGE = `usage: azelf run [flags] [ticket…]
                              worktree, starts nothing new, and ends; --off
                              takes that back. With several runs, 12 is a
                              ticket of the one meant (azelf drain)
+  azelf run --first 12 14    the running dispatcher takes these first, in this
+                             order, and what blocks them before them: for the
+                             next free slot and the next land (azelf first)
   azelf run --sync-edges [-y]    write the edges the bodies claim, then stop
   azelf run --ignore-body-blockers   dispatch although a body names a blocker
                              the tracker has no edge for
@@ -96,6 +99,7 @@ const FLAGS = new Set([
   "--on-base",
   "--refresh",
   "--drain",
+  "--first",
   "--off",
   "--no-lock",
   "--keep-going",

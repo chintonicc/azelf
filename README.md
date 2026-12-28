@@ -282,6 +282,7 @@ Installs into the repo you are standing in.
 | `--retry <id>` | what `azelf retry` runs |
 | `--relaunch <id>` | what `azelf relaunch` runs |
 | `--drain [id] [--off]` | what `azelf drain` runs |
+| `--first <id…>` | what `azelf first` runs |
 | `-h`, `--help` | print every flag and exit |
 
 `--gates` is how you check a slice by hand — no tracker call, no rebase, no land.
@@ -314,7 +315,8 @@ and `N queued` for slices that could start but have no slot, no disk or no lock:
 ```
 
 Free slots go to the slices that already have a worktree first (one sent back to a
-session, for example), then to new tickets, both in plan order. A slice that is done
+session, for example), then to new tickets, both in plan order, which
+[`azelf first`](#azelf-first-ticket) changes while the run goes. A slice that is done
 takes no slot, even while its agent is still open at its prompt. Nor does one that
 [waits on the DB lock](#the-exclusive-lock) while another holds it, once its
 worktree has not changed for two rounds. `N waiting for the lock` counts those, and
@@ -503,6 +505,49 @@ which would never read the request: stop that run and start it again.
 The request is a file beside the run's claims, `azelf-run-<pid>.drain`, with the run's start
 time in it. The run takes it along when it ends. One that a killed run left behind does
 nothing, and the next run removes it.
+
+### `azelf first <ticket…>`
+
+Moves tickets to the front of the run that is going, in the order you name them. A run takes
+its tickets in the order of its plan, and this is how to change that without a restart. On
+consumer-b one ticket held up 13 tickets in another repo, and waited three hours behind five
+that held up none.
+
+```
+./scripts/azelf first 27 30
+  ✓ the running dispatcher (pid 45696, since 14:55) takes #27, #30 first from its next round. Its output says what moves, and why a ticket cannot start yet
+```
+
+The run says what it did:
+
+```
+[round 12] #27 goes first, after #21, which blocks it
+[round 12] #30 goes first, but it is paused — no longer labelled ready-for-agent
+```
+
+- **Its open blockers in the run move up with it**, before it, however deep. Without them the
+  move would do nothing for a blocked ticket.
+- **What follows the run's order follows the new one**: which ticket gets the next free slot,
+  which of the slices that are done lands first, which ticket of an `exclusiveLockLabel` group
+  is next, and the command that picks the run up again. Under `--parent` that command names no
+  tickets, so a restart has the old order.
+- **Nothing is forced.** No session is ended, and a ticket that could not start before still
+  cannot. The run says why: a blocker, in the run or in another repo, a
+  [paused ticket](#pausing-a-ticket), one that waits on a human, the one in flight of its
+  `exclusiveLockLabel` group, or a run that [drains](#azelf-drain-ticket---off).
+- **Two rules stay above it.** Slices that have a worktree get the free slots before new
+  tickets, and a slice retried only because the base moved
+  [lands after the others](#what-retries-a-parked-slice).
+- **It is read** before a land is chosen, before the slots are given out, and before each new
+  worktree. One that comes while a worktree is being made leaves the slots that are still free
+  to the next round.
+
+All the tickets must be in one run. One that no run has is refused, because this changes the
+order and not the set, and so are tickets of two runs. A run started with an azelf older than
+this command is refused as for `azelf drain`.
+
+Each request is a file of its own beside the run's claims, `azelf-run-<pid>.first-…`. The run
+reads them oldest first and deletes them, so the one asked for last is in front.
 
 ### `azelf retry <ticket>`
 
@@ -2232,15 +2277,16 @@ fixed on the tracker, not in the branch. It costs one tracker call per review-pa
 slice per round.
 
 **Among the slices ready in one round, one retried only because the base moved goes
-last.** The round lands one slice, in ticket order, except that a slice un-parked by
-the base-branch trigger alone waits behind everything else that is ready: a branch that
-moved, a requested retry, an edited ticket and a slice that was never parked all carry
-something new, and the base-moved one does not. What it is about to be rebased onto may
-well be the slice behind it in line — three slices parked by one shared-budget guard,
-one of them fixed, and the fixed one landed last after each of the others had spent an
-automatic retry failing the same guard. The deferral holds until the slice lands, parks
-again or its branch moves; the round says `#41 first — #40 is retried only because main
-moved`. Across a restart there is no park state, and the order is ticket order.
+last.** The round lands one slice, in the order of the run's tickets, except that a
+slice un-parked by the base-branch trigger alone waits behind everything else that is
+ready: a branch that moved, a requested retry, an edited ticket and a slice that was
+never parked all carry something new, and the base-moved one does not. What it is about
+to be rebased onto may well be the slice behind it in line — three slices parked by one
+shared-budget guard, one of them fixed, and the fixed one landed last after each of the
+others had spent an automatic retry failing the same guard. The deferral holds until the
+slice lands, parks again or its branch moves; the round says `#41 first — #40 is retried
+only because main moved`. It holds for a slice that `azelf first` moved up as well.
+Across a restart there is no park state, and the order is the one of the command.
 
 `azelf retry <ticket>` is for everything else — you know the answer changed and azelf
 cannot see why. It drops a `.slice-retry` marker into the slice's worktree, and the
@@ -2713,7 +2759,7 @@ by a fresh clone. Re-run `azelf init` there.
 ## Repository layout
 
 ```
-bin/azelf.ts            the CLI: init, run, drain, retry, hold, release, provision, gates, push-main, hook
+bin/azelf.ts            the CLI: init, run, drain, first, retry, hold, release, provision, gates, push-main, hook
 index.ts                the public surface a slice.config.ts imports
 scripts/
   slice-run.ts          the dispatcher — waves, launching, landing, escalation
@@ -2722,7 +2768,7 @@ scripts/
   slice-gates.ts        the gate contract and its three shapes
   slice-lock.ts         the land and gate locks: taken whole, taken over from the dead, the land's keyed by the remote
   slice-hold.ts         holds: git's worktree lock on a worktree in use by hand
-  slice-steer.ts        which runs are going in a repo, and the requests left for one (azelf drain)
+  slice-steer.ts        which runs are going in a repo, and the requests left for one (azelf drain, azelf first)
   slice-tracker.ts      the tracker contract and github()
   slice-overlap.ts      which live slices are editing the same files
   slice-launcher.ts     the launcher contract, manual/warp/tmux, autostart probe
