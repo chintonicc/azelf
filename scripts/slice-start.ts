@@ -11,7 +11,7 @@
  * worktree.
  */
 
-import { readFileSync, rmSync } from "node:fs";
+import { readFileSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { inGitDir } from "./slice-effort";
 
@@ -71,6 +71,17 @@ export function lastStart(worktree: string): Start | null {
     code: Number(failed[2]) || null,
     said: rest.filter((l) => l.trim()),
   };
+}
+
+/** When the agent of the last start ended with exit code 0, in ms, or null. */
+export function endedWellAt(worktree: string): number | null {
+  try {
+    const path = inGitDir(worktree, RECORD);
+    if (!path || !/^open\n0\n/.test(readFileSync(path, "utf8"))) return null;
+    return statSync(path).mtimeMs;
+  } catch {
+    return null;
+  }
 }
 
 /** Before a launch, so that what is read after it is that launch's. */

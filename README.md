@@ -2527,8 +2527,8 @@ minutes, and a moving base rarely removes a conflict. So does a slice CI could n
 (parked as `ci`, see [CI as a gate](#ci-as-a-gate)): CI does not come back because the
 base moved. And so does a slice whose session [never came up](#a-session-that-never-comes-up)
 three times in a row, or whose prep failed, and one whose sessions
-[left without finishing](#a-session-that-leaves-without-finishing): there the retry starts a
-session, and lands nothing.
+[left without finishing](#a-session-that-leaves-without-finishing) or
+[crashed](#troubleshooting) each time: there the retry starts a session, and lands nothing.
 
 The base-branch trigger covers a flaky test fixed on master, and a slice that lost the
 fast-forward race to other lands three times in one try (a lost race is otherwise
@@ -2686,7 +2686,7 @@ the next run. The count begins again then.
 
 A new commit sets the count back to zero, and a rebase alone is none. Not counted are a
 session that waits for the DB lock, one that azelf ended itself, and
-[a crash](#troubleshooting), which is any end but exit code 0. A session that leaves commits
+[a crash](#troubleshooting), which is any end but exit code 0 and has a count of its own. A session that leaves commits
 and a clean tree is finished as before, and lands. Without `--auto` no slice is parked for
 this.
 
@@ -3094,7 +3094,7 @@ If that process is stuck, end it: a lock whose holder has exited is taken over. 
 [Two dispatchers on one repo](#two-dispatchers-on-one-repo).
 
 **A session crashed, or the machine restarted mid-wave.**
-Nothing to do. The next round finds that the pid in the slice's `.slice-live` is no
+Nothing to do, unless the same slice crashes three times in a row (below). The next round finds that the pid in the slice's `.slice-live` is no
 longer its session, and relaunches it in the same worktree:
 
 ```
@@ -3113,6 +3113,33 @@ removed, or that came from origin, is not landed when its start fails or its tab
 opens. It is deleted right before the next agent opens. An end that azelf causes itself (a
 land, a relaunch, the end of a wait for the DB lock) is no crash, and `slice-done.sh` lands
 the slice whatever marker is there.
+
+Under `--auto`, a slice whose agent crashes **three times in a row** with no new commit in
+between is parked, and its slot goes to the next ticket. The line says how the last one ended,
+what is uncommitted, and where to look:
+
+```
+  ✗ #40 is not started again — its agent crashed 3 times in a row, with no new commit in between. The last one was ended by SIGKILL (exit code 137) after 48s, as the system does when memory runs out. Uncommitted: src/a.ts. Look at its tab, if it is still open, and at git status and git diff in its worktree, and at what the sessions did in /…/.claude/projects/-…-repo-ticket-40
+     worktree: /…/repo-ticket-40
+     parked — started again when its branch moves, or now with: azelf retry 40
+```
+
+`azelf relaunch 40`, a session started by hand and the next run take it up again as well, and
+the count begins again then. A crash after a new commit is the first of a new row; a commit
+that was only rebased is not new. Not counted are a closed tab and a restart of the Mac
+(SIGHUP, SIGTERM, or a session that is gone without a word), a session azelf ended itself, and
+one that waits for the DB lock. An agent that ends with an error within its first 30 seconds
+[never came up](#a-session-that-never-comes-up), and a session that
+[left without finishing](#a-session-that-leaves-without-finishing) is counted apart.
+
+When the agents of two different tickets crash one after the other, and no session gets
+through in between, it is the machine or the agent's service and not the tickets. The run says
+`every agent crashes`, parks none of them for it, and takes back a park it has just made. It
+then tries one ticket at a time, at most one per launcher window, until a session is done, ends
+with 0, or stays open for twice as long as the longest of those that crashed. The crashes
+meanwhile count as one for each ticket. After 30 minutes (`SLICE_START_OUTAGE_SECONDS`) it
+tries no more and ends as it does when
+[no session comes up](#a-session-that-never-comes-up).
 
 What `--auto` cannot tell from a finished ticket is an agent that ends with 0 in the middle
 of its work, with a clean tree. Those commits are landed if the gates and the review pass.
@@ -3169,7 +3196,7 @@ scripts/
   slice-hold.ts         holds: git's worktree lock on a worktree in use by hand
   slice-steer.ts        which runs are going in a repo, and the requests left for one (azelf drain, azelf first)
   slice-start-check.ts  asks startCheck whether tickets may start, with a time limit
-  slice-unfinished.ts   how many sessions of a slice in a row left without finishing
+  slice-unfinished.ts   how many sessions of a slice in a row left without finishing, or crashed
   slice-tracker.ts      the tracker contract and github()
   slice-overlap.ts      which live slices are editing the same files
   slice-launcher.ts     the launcher contract, manual/warp/tmux, autostart probe

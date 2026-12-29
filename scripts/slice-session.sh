@@ -1135,6 +1135,7 @@ new_commit_since() { # <head>
 }
 head_before=$(git rev-parse HEAD)
 unfinished_record="$(git rev-parse --path-format=absolute --git-path azelf-unfinished)"
+crash_record="$(git rev-parse --path-format=absolute --git-path azelf-crashes)"
 if [[ -s "$unfinished_record" ]]; then
   if new_commit_since "$(sed -n 2p "$unfinished_record")"; then
     rm -f "$unfinished_record"
@@ -1299,7 +1300,8 @@ elif [[ -n "$said_dir" ]]; then
   # What this script said until here is not the agent's error.
   : >"$said_dir/said"
 fi
-up_at=$(($(date +%s) + UP_AFTER))
+opened_at=$(date +%s)
+up_at=$((opened_at + UP_AFTER))
 record_start "open $up_at"
 agent_open=true
 
@@ -1344,29 +1346,63 @@ came_up() {
 # brought the slice no further are counted, and the dispatcher parks it on the
 # count (`noteUnfinished` in slice-run.ts). A new commit ends the row.
 #
-# Only an agent that ended with 0. A crash has its own rule (`mark_unfinished`), and
-# so have the ends azelf causes or knows the reason of: a wait for the DB lock, a
+# Only an agent that ended with 0. A crash has its own count (`count_crash`), and
+# there are rules for the ends azelf causes or knows the reason of: a wait for the DB lock, a
 # hand-over and a relaunch, which leave their marks, and a session that no longer has
 # the slice. One that is marked done got further, and so did one that left commits
 # and a clean tree, which --auto lands.
-count_unfinished() {
-  local live="" count=0
-  if [[ -e "$worktree_path/.slice-ready-to-land" ]]; then
-    rm -f "$unfinished_record"
-    return 0
-  fi
+ended_by_itself() {
+  local live=""
   if [[ -f "$live_marker" ]]; then read -r live 2>/dev/null <"$live_marker" || true; fi
-  if [[ "$live" != "$$" || -e "$worktree_path/.slice-lock-wait" ||
-    -e "$worktree_path/.slice-interrupted" ]]; then
+  [[ "$live" == "$$" && ! -e "$worktree_path/.slice-lock-wait" &&
+    ! -e "$worktree_path/.slice-interrupted" ]]
+}
+count_unfinished() {
+  local count=0
+  if [[ -e "$worktree_path/.slice-ready-to-land" ]]; then
+    rm -f "$unfinished_record" "$crash_record"
     return 0
   fi
+  ended_by_itself || return 0
   if new_commit_since "$head_before" ||
     [[ "$(own_commits)" != "0" && -z "$(git status --porcelain 2>/dev/null)" ]]; then
-    rm -f "$unfinished_record"
+    rm -f "$unfinished_record" "$crash_record"
     return 0
   fi
   if [[ -f "$unfinished_record" ]]; then read -r count <"$unfinished_record" || true; fi
   printf '%s\n%s\n' "$((count + 1))" "$(git rev-parse HEAD)" >"$unfinished_record"
+}
+
+# ─── Did it crash again? ─────────────────────────────────────────────────
+#
+# An agent that crashes each time after it came up was started again without end:
+# `mark_unfinished` sends the slice back to a session, `came_up` says that the start
+# was good, and `count_unfinished` is not about it. So these are counted as well, and
+# apart from those (`noteCrashes` and `noteUnfinished` in slice-run.ts).
+#
+# In a row means with no new commit since the one before. A crash after a new commit
+# is the first of a new row, so a slice that gets further each time is never parked.
+#
+# An end by SIGHUP or SIGTERM is no crash: a closed tab, a restart of the Mac, or
+# azelf, which leaves its marks too. Most of those end this script as well, and then
+# nothing is counted.
+#
+# The record: the count, the commit, the exit code, how many seconds the agent was
+# open, and when it ended. slice-unfinished.ts reads it.
+count_crash() {
+  local count=0 now
+  if [[ -e "$worktree_path/.slice-ready-to-land" ]]; then
+    rm -f "$unfinished_record" "$crash_record"
+    return 0
+  fi
+  case $agent_status in 129 | 143) return 0 ;; esac
+  ended_by_itself || return 0
+  if [[ -s "$crash_record" ]] && ! new_commit_since "$(sed -n 2p "$crash_record")"; then
+    read -r count <"$crash_record" || true
+  fi
+  now=$(date +%s)
+  printf '%s\n' "$((count + 1))" "$(git rev-parse HEAD)" "$agent_status" \
+    "$((now - opened_at))" "$now" >"$crash_record"
 }
 
 # The end of what stands in this tmux pane since the launch. The agent had the
@@ -1381,9 +1417,11 @@ pane_said() {
 }
 
 if came_up; then
-  record_start open
-  # While .slice-live is there: a round that no longer sees it reads the count.
-  if $self_land && [[ $agent_status -eq 0 ]]; then count_unfinished || true; fi
+  record_start open "$agent_status"
+  # While .slice-live is there: a round that no longer sees it reads the counts.
+  if $self_land; then
+    if [[ $agent_status -eq 0 ]]; then count_unfinished || true; else count_crash || true; fi
+  fi
 else
   agent_open=false
   failed_by="agent"

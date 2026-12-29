@@ -206,7 +206,13 @@ import {
 // can print it where there is no slice.config.ts for this file to load.
 import { USAGE, VALUE_FLAGS, unknownFlag, wantsHelp } from "./slice-run-usage";
 // How far the last start of a slice's session got; see noteStarts.
-import { forgetStart, howItEnded, lastStart, prepSaid } from "./slice-start";
+import {
+  endedWellAt,
+  forgetStart,
+  howItEnded,
+  lastStart,
+  prepSaid,
+} from "./slice-start";
 // What a project's own `startCheck` answered; the asking is a process of its own.
 import {
   type StartAnswer,
@@ -257,10 +263,16 @@ import {
   tokensIn,
   toldSince,
 } from "./slice-transcript";
-// How many sessions in a row left without finishing; see noteUnfinished.
+// How many sessions in a row left without finishing, or crashed; see noteUnfinished
+// and noteCrashes.
 import {
+  type Crashes,
+  MAX_CRASHES,
   MAX_UNFINISHED,
+  crashesOf,
+  howItCrashed,
   restartUnfinishedCount,
+  setCrashCount,
   unfinishedSessions,
 } from "./slice-unfinished";
 // Which azelf this is, read again every round: see the version check below.
@@ -3994,9 +4006,16 @@ const startOutageMs =
 /** Do starts fail whatever the ticket is? None is parked for its start then. */
 const noneComesUp = (): boolean => failedInARow.size >= 2;
 
+/** The same for sessions that came up: does the agent of each crash (`noteCrashes`)? */
+const noneLasts = (): boolean => crashedInARow.size >= 2;
+
+/** Is it no use to start a ticket in every free slot? */
+const startsFail = (): boolean => noneComesUp() || noneLasts();
+
 /** Has that lasted too long? A sleep starts the time again: nothing was tried in it. */
 const startsGivenUp = (): boolean =>
-  noneComesUp() && awakeSince(failingStartsSince) >= startOutageMs;
+  (noneComesUp() && awakeSince(failingStartsSince) >= startOutageMs) ||
+  (noneLasts() && awakeSince(crashingSince) >= startOutageMs);
 
 /**
  * Is it time for the next try? One per window of the launcher: a launch has its
@@ -4100,19 +4119,20 @@ function noteUps(tickets: Ticket[]): void {
 }
 
 /**
- * While no session comes up, the order for the one try: a ticket whose start has
- * not failed yet, until three have, and then the one that failed longest ago. Two
+ * While no session comes up, or none lasts, the order for the one try: a ticket whose
+ * start has not failed yet, until three have, and then the one that failed longest ago. Two
  * tickets can each be broken in their own way, and only a third can show that. But
  * each new one costs a worktree, and once more than two fail it does not matter
  * which is tried. Where no new worktree can be made, those that have one.
  */
 function inTryOrder(ready: Ticket[]): Ticket[] {
-  if (!noneComesUp()) return ready;
-  const again = [...failedInARow.keys()].flatMap((id) =>
+  if (!startsFail()) return ready;
+  const row = noneComesUp() ? failedInARow : crashedInARow;
+  const again = [...row.keys()].flatMap((id) =>
     ready.filter((t) => t.id === id),
   );
-  const others = ready.filter((t) => !failedInARow.has(t.id));
-  return failedInARow.size < 3 && !diskHeld && !baseStale
+  const others = ready.filter((t) => !row.has(t.id));
+  return row.size < 3 && !diskHeld && !baseStale
     ? [...others, ...again]
     : [...again, ...others];
 }
@@ -4218,6 +4238,179 @@ function noteStarts(tickets: Ticket[]): void {
   else for (const count of failed) count();
 }
 
+// ─── agents that crash whatever the ticket ────────────────────────────────
+
+/**
+ * The tickets whose agent crashed since a session last got through, the longest ago
+ * first. As with the starts that fail (`failedInARow`), two of them mean the machine
+ * or the agent's service and not the tickets: with no memory left, or the service
+ * down, each ticket in turn would be parked after three crashes, all within minutes.
+ *
+ * `before` is how many crashes the ticket had when this row began.
+ */
+type CrashedAgent = { before: number; last: Crashes };
+const crashedInARow = new Map<TicketId, CrashedAgent>();
+/** Since when there are two. */
+let crashingSince = 0;
+/** What crashed before this is no part of a row. At first: what an earlier run saw. */
+let lastLastedAt = Date.now();
+let saidNoneLasts = false;
+
+/** When the session that is open in this slice claimed it, or null without one. */
+function openSince(n: TicketId): number | null {
+  if (!hasSession(n)) return null;
+  try {
+    return statSync(join(worktreeFor(n), LIVE_MARKER)).mtimeMs;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * When this slice last showed that an agent can get through a session, or null.
+ *
+ * That a session came up shows nothing here, and neither does a commit: an agent can
+ * make one and crash each time. So it is one that is marked done, or ended with 0, or
+ * has been open for twice as long as any agent of the row was. The last counts from
+ * when it was opened, because it says nothing about a crash after that.
+ */
+function lastedAt(n: TicketId): number | null {
+  const times: number[] = [];
+  const well = endedWellAt(worktreeFor(n));
+  if (well !== null) times.push(well);
+  try {
+    times.push(statSync(join(worktreeFor(n), READY_MARKER)).mtimeMs);
+  } catch {
+    // Not done.
+  }
+  const since = openSince(n);
+  if (since !== null && crashedInARow.size > 0) {
+    // A second more, since the record has whole ones.
+    const longest =
+      Math.max(...[...crashedInARow.values()].map((c) => c.last.lastedMs)) +
+      1000;
+    const open = Date.now() - Math.max(since, wokeAt);
+    if (open >= Math.max(2 * longest, launcher.startingGraceMs)) {
+      times.push(since);
+    }
+  }
+  return times.length ? Math.max(...times) : null;
+}
+
+/**
+ * Look for sessions that got through. When none did before, the crashes meanwhile
+ * count as one for each ticket, as failed starts do (`noteCameUp`). Before the
+ * round's land as well, which takes the worktree with what it says.
+ */
+function noteLasting(tickets: Ticket[]): void {
+  if (!autoLand) return;
+  for (const t of tickets) {
+    if (!t.open || !hasWorktree(t.id)) continue;
+    const at = lastedAt(t.id);
+    if (at === null || at <= lastLastedAt) continue;
+    lastLastedAt = at;
+    const outage = noneLasts();
+    const row = [...crashedInARow];
+    for (const [id, c] of row) {
+      if (c.last.endedAt <= at) crashedInARow.delete(id);
+    }
+    if (!outage || noneLasts()) continue;
+    saidNoneLasts = false;
+    saidGivenUp = false;
+    console.log(
+      `\n[round ${round}] the session of ${ref(
+        t.id,
+      )} did not crash — starting tickets again as before`,
+    );
+    for (const [id, c] of row) {
+      if (id !== t.id && hasWorktree(id)) {
+        setCrashCount(worktreeFor(id), c.before + 1);
+      }
+    }
+  }
+}
+
+/**
+ * Under --auto, look for agents that crashed after they had come up. slice-session.sh
+ * counts those per slice (`count_crash`), and `noteUnfinished` parks one with
+ * MAX_CRASHES in a row. Not while every agent crashes: the count of a ticket then
+ * stays what it was before, and a park that this row made is taken back.
+ */
+function noteCrashes(tickets: Ticket[]): void {
+  if (!autoLand) return;
+  noteLasting(tickets);
+  for (const id of crashedInARow.keys()) {
+    if (!tickets.some((t) => t.id === id && t.open)) crashedInARow.delete(id);
+  }
+  const known = noneLasts();
+  const crashed = tickets
+    .filter((t) => t.open && hasWorktree(t.id))
+    .flatMap((t) => {
+      const last = crashesOf(worktreeFor(t.id));
+      return last ? [{ id: t.id, last }] : [];
+    })
+    .filter(
+      ({ id, last }) =>
+        last.endedAt > lastLastedAt &&
+        last.endedAt !== crashedInARow.get(id)?.last.endedAt,
+    )
+    .sort((a, b) => a.last.endedAt - b.last.endedAt);
+  for (const { id, last } of crashed) {
+    // Fewer than before when it made a new commit in between.
+    const before = Math.min(
+      crashedInARow.get(id)?.before ?? Number.POSITIVE_INFINITY,
+      Math.max(0, last.count - 1),
+    );
+    // To the end of the row, which is the order they are tried again in.
+    crashedInARow.delete(id);
+    crashedInARow.set(id, { before, last });
+  }
+  if (!noneLasts()) {
+    saidNoneLasts = false;
+    return;
+  }
+  if (!known) crashingSince = Date.now();
+  for (const [id, c] of crashedInARow) {
+    const wt = worktreeFor(id);
+    // Not every round: a session can be writing its own crash down.
+    if (crashesOf(wt)?.count !== c.before) setCrashCount(wt, c.before);
+  }
+  if (saidNoneLasts) return;
+  saidNoneLasts = true;
+  const ids = [...crashedInARow.keys()];
+  console.log(
+    `\n[round ${round}] every agent crashes — the sessions of ${ids
+      .map(ref)
+      .join(
+        ", ",
+      )} crashed one after the other, and none got through in between. That is not the tickets, so none is parked for it. Trying one ticket at a time until one gets through, for ${duration(
+      startOutageMs,
+    )}:${crashedLines()}`,
+  );
+  for (const id of ids) {
+    if (parked.get(id)?.kind !== "crash") continue;
+    parked.delete(id);
+    console.log(`  ${ref(id)} is no longer parked`);
+  }
+}
+
+/** The tickets of the row with how each agent ended, one indented line each. */
+const crashedLines = (): string =>
+  [...crashedInARow]
+    .map(([id, c]) => `\n    ${ref(id)}: its agent ${crashSaid(c.last)}`)
+    .join("");
+
+const crashSaid = (c: Crashes): string =>
+  howItCrashed(
+    c,
+    c.lastedMs < 60_000 ? `${c.lastedMs / 1000}s` : duration(c.lastedMs),
+  );
+
+/** Is the one try of a row of crashes still open? */
+const tryIsOpen = (tickets: Ticket[]): boolean =>
+  noneLasts() &&
+  tickets.some((t) => t.open && (openSince(t.id) ?? 0) > crashingSince);
+
 /**
  * What only the next round can say of this slice, because it changed in the middle
  * of this one:
@@ -4225,14 +4418,23 @@ function noteStarts(tickets: Ticket[]): void {
  *    that launch would never be reported or counted.
  *  - under --auto its session ended, finished, after this round looked for lands. It
  *    is to land, not to be started again.
- *  - or it ended unfinished after `noteUnfinished` looked, and is to be parked.
+ *  - or it ended unfinished, or crashed, after `noteUnfinished` looked, and is to be
+ *    parked.
  */
 const nextRoundSays = (n: TicketId) =>
   hasWorktree(n) &&
-  (launchedAt.has(n) || (autoLand && (autoFinished(n) || leftTooOften(n))));
+  (launchedAt.has(n) ||
+    (autoLand &&
+      (autoFinished(n) || leftTooOften(n) || crashedTooOften(n) !== null)));
 
 const leftTooOften = (n: TicketId) =>
   unfinishedSessions(worktreeFor(n)) >= MAX_UNFINISHED;
+
+/** The crashes of a slice that has had too many of them, else null. */
+function crashedTooOften(n: TicketId): Crashes | null {
+  const crashes = crashesOf(worktreeFor(n));
+  return crashes && crashes.count >= MAX_CRASHES ? crashes : null;
+}
 
 /** The uncommitted files of a slice for a sentence: the first few, and how many more. */
 function uncommittedSaid(n: TicketId): string {
@@ -4256,6 +4458,8 @@ function uncommittedSaid(n: TicketId): string {
  * MAX_UNFINISHED times in a row (slice-unfinished.ts). The next one would meet the
  * same red gate, as a whole session, and its slot is another ticket's.
  *
+ * And those whose agent crashed MAX_CRASHES times in a row, for the same reason.
+ *
  * Only what would be started now, so a slice that waits for something else is not
  * parked on top of that. The count starts again with the park: whatever takes the
  * slice up again, this run or the next one, gives it as many sessions as before.
@@ -4267,7 +4471,8 @@ function noteUnfinished(tickets: Ticket[], lockHeld: boolean): void {
   if (!autoLand) return;
   for (const t of tickets) {
     if (!t.open || !hasWorktree(t.id)) continue;
-    if (parked.get(t.id)?.kind === "unfinished") {
+    const kind = parked.get(t.id)?.kind;
+    if (kind === "unfinished" || kind === "crash") {
       if (!hasSession(t.id) && !isReadyToLand(t.id)) continue;
       parked.delete(t.id);
       console.log(
@@ -4277,11 +4482,30 @@ function noteUnfinished(tickets: Ticket[], lockHeld: boolean): void {
     }
     if (occupied(t.id) || !mayStart(t, tickets, lockHeld)) continue;
     const wt = worktreeFor(t.id);
+    const transcripts = transcriptDir(wt);
+    const crashes = noneLasts() ? null : crashedTooOften(t.id);
+    if (crashes) {
+      setCrashCount(wt, 0);
+      parkUnstarted(
+        t,
+        `its agent crashed ${
+          crashes.count
+        } times in a row, with no new commit in between. The last one ${crashSaid(
+          crashes,
+        )}. ${uncommittedSaid(
+          t.id,
+        )}. Look at its tab, if it is still open, and at git status and git diff in its worktree${
+          transcripts ? `, and at what the sessions did in ${transcripts}` : ""
+        }`,
+        "crash",
+      );
+      recordEffort(effortLine(t.id, "parked"));
+      continue;
+    }
     const times = unfinishedSessions(wt);
     if (times < MAX_UNFINISHED) continue;
     restartUnfinishedCount(wt);
     const said = firstLine(finishedSaid(t.id)?.report ?? "");
-    const transcripts = transcriptDir(wt);
     parkUnstarted(
       t,
       `its session ended ${
@@ -4368,7 +4592,7 @@ function prepFailed(t: Ticket, status: number | null): void {
 function parkUnstarted(
   t: Ticket,
   reason: string,
-  kind: "start" | "unfinished" = "start",
+  kind: "start" | "unfinished" | "crash" = "start",
 ): void {
   failedStarts.delete(t.id);
   parked.set(t.id, {
@@ -7227,7 +7451,8 @@ function repairResolution(t: Ticket, failure: string): boolean {
  * parking a ticket (`baseStale`).
  *
  * `unfinished` is not about a land either: a slice whose sessions left without
- * finishing (`noteUnfinished`). It comes back as `start` does.
+ * finishing (`noteUnfinished`). It comes back as `start` does. So does `crash`, a
+ * slice whose agent crashed each time.
  */
 type ParkKind =
   | "rebase"
@@ -7236,10 +7461,11 @@ type ParkKind =
   | "land"
   | "ci"
   | "start"
-  | "unfinished";
+  | "unfinished"
+  | "crash";
 /** Parked before there was anything to land: a retry starts a session. */
 const startsAgain = (kind: ParkKind) =>
-  kind === "start" || kind === "unfinished";
+  kind === "start" || kind === "unfinished" || kind === "crash";
 type Parked = {
   reason: string;
   kind: ParkKind;
@@ -10833,6 +11059,9 @@ for (const t of tickets) {
   if (hasWorktree(t.id) && leftTooOften(t.id)) {
     restartUnfinishedCount(worktreeFor(t.id));
   }
+  if (hasWorktree(t.id) && crashedTooOften(t.id)) {
+    setCrashCount(worktreeFor(t.id), 0);
+  }
   // Throwaway worktrees a crashed run left behind.
   removeThrowaway(baseTestDir(t.id));
   removeThrowaway(baseGateDir(t.id));
@@ -11357,6 +11586,7 @@ try {
     if (stopForBase()) break;
     noteFirst(tickets);
     noteUps(tickets);
+    noteLasting(tickets);
     const finished = tickets.filter((t) => awaitingLand(t, isParked));
     let landTried = false;
     if (finished.length) {
@@ -11432,6 +11662,7 @@ try {
     lookForSleep();
     restartCutOff(tickets);
     noteStarts(tickets);
+    noteCrashes(tickets);
     noteUnfinished(tickets, holder !== "");
 
     const up = tickets.filter((t) => t.open && occupied(t.id));
@@ -11449,10 +11680,12 @@ try {
     // every round, and with --max 1 the next ticket was never tried.
     const tried = new Set<TicketId>();
     const prepped: TicketId[] = [];
-    // While no session comes up at all, one try per window and not one per slot. Asked
-    // each time, because a prep that fails can be what shows it.
+    // While no session comes up at all, or none lasts, one try per window and not one
+    // per slot. Asked each time, because a prep that fails can be what shows it.
     const slots = () =>
-      noneComesUp() ? Math.min(free, startsMayTry() ? 1 : 0) : free;
+      startsFail()
+        ? Math.min(free, startsMayTry() && !tryIsOpen(tickets) ? 1 : 0)
+        : free;
     const slotsLeft = () => Math.max(0, slots() - prepped.length);
     const readSinceLand = new Set<TicketId>();
     // What `startCheck` was asked about this round, and what it could not be.
@@ -11831,9 +12064,14 @@ try {
      * nothing more, and ends when they are done.
      */
     if (startsGivenUp() && !once) {
-      const since = `no session has come up since ${clock(
-        failingStartsSince,
-      )}, whatever the ticket`;
+      const comesUp = !noneComesUp();
+      const since = comesUp
+        ? `every agent has crashed since ${clock(
+            crashingSince,
+          )}, whatever the ticket`
+        : `no session has come up since ${clock(
+            failingStartsSince,
+          )}, whatever the ticket`;
       const going = goingOn(tickets);
       // Not the last try, which has its window yet.
       const left = going
@@ -11849,10 +12087,16 @@ try {
       }
       if (going.length === 0 && remaining.every((t) => t.open)) {
         console.log(
-          `\n  nothing can advance — ${since}. How the last starts failed:${failedStartLines()}\n  Look at what ${
-            launcher.name
-          } opens, or start one by hand, which shows the error: ${byHand(
-            [...failedInARow.keys()].pop() as TicketId,
+          `\n  nothing can advance — ${since}. ${
+            comesUp
+              ? `How the last ones ended:${crashedLines()}\n  Look at the memory of this machine and at the agent's service`
+              : `How the last starts failed:${failedStartLines()}\n  Look at what ${
+                  launcher.name
+                } opens`
+          }, or start one by hand, which shows the error: ${byHand(
+            [
+              ...(comesUp ? crashedInARow : failedInARow).keys(),
+            ].pop() as TicketId,
           )}\n  Then pick the run up again:\n\n    ${resumeCommand()}`,
         );
         process.exitCode = 1;
@@ -12020,7 +12264,7 @@ try {
      */
     if (
       heldOnDisk.length > 0 &&
-      !noneComesUp() &&
+      !startsFail() &&
       !working() &&
       prepped.length === 0 &&
       remaining.every((t) => {
@@ -12054,7 +12298,7 @@ try {
      */
     if (
       baseStale &&
-      !noneComesUp() &&
+      !startsFail() &&
       !working() &&
       prepped.length === 0 &&
       remaining.every((t) => {

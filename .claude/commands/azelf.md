@@ -227,6 +227,11 @@ a `.slice-live` whose pid is no longer the session; the dispatcher notices, mark
 worktree `.slice-interrupted`, and opens a new session there. An agent that ended with
 anything but 0 leaves that mark itself, and so does a prep until its agent opens: commits in
 such a worktree are not a finished ticket. Do not delete the mark to get them landed.
+Under `--auto`, three crashes in a row with no new commit in between park the slice; the park
+line says how the last one ended and where to look. Find the cause before `azelf retry
+<ticket>` or `azelf relaunch <ticket>`. When the log says `every agent crashes`, it is not the
+tickets: tell the user to look at the machine's memory and the agent's service. Nothing is
+parked for that, and the run goes on by itself once a session gets through.
 
 **A session that leaves without finishing is started once more, then parked**, under
 `--auto`: it ended with 0, did not mark the slice done, made no new commit and handed nothing
