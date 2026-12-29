@@ -2500,9 +2500,7 @@ function askStartCheck(ids: TicketId[]): {
       continue;
     }
     try {
-      // As the prep writes it: one newline at the end, whatever the body has.
-      const text = `${ticketBrief(tracker, id).replace(/\n+$/, "")}\n`;
-      asked.push({ id, text });
+      asked.push({ id, text: ticketBrief(tracker, id) });
     } catch (e) {
       unread.set(id, errorLine(e));
       if (isTrackerUnavailable(e)) down = errorLine(e);

@@ -206,6 +206,51 @@ describe("what startCheck is given", () => {
     expect(readFileSync(join(c.root, "cwd"), "utf8")).toBe(`${c.main}\n0\n`);
   });
 
+  it("the same text when a person starts the session, up to a last line without a newline", () => {
+    // `read` drops a last line that no newline ends.
+    const byLine = `while read -r line; do
+  if [ "$line" = "- legal/terms.md" ]; then echo "$line is not approved"; exit 1; fi
+done < "../text-$SLICE_TICKET"`;
+    c = fresh();
+    c.setTicket("41", { body: "Touches:\n\n- legal/terms.md" });
+    refuse(c, "41", byLine);
+    const textOf41 = join(c.root, "text-41");
+
+    expect(runDispatcher(c, args("41")).out).toContain(
+      "#41 waits — startCheck: - legal/terms.md is not approved\n",
+    );
+    const inARun = readFileSync(textOf41, "utf8");
+    rmSync(textOf41);
+
+    expect(
+      sh(c.main, "./scripts/slice-session.sh 41 --prep-only 2>&1"),
+    ).toContain(
+      "a run would let #41 wait — startCheck: - legal/terms.md is not approved\n",
+    );
+    expect(readFileSync(textOf41, "utf8")).toBe(inARun);
+    expect(readFileSync(join(c.wt(41), ".slice-ticket.md"), "utf8")).toBe(
+      inARun,
+    );
+  });
+
+  it("a command named by a relative path is the main checkout's, in a run and by hand", () => {
+    c = fresh(checkedBy(["./may-start.sh"]));
+    writeFileSync(
+      join(c.main, "may-start.sh"),
+      "#!/usr/bin/env bash\necho 'said by may-start.sh'\nexit 1\n",
+      { mode: 0o755 },
+    );
+
+    expect(runDispatcher(c, args("41")).out).toContain(
+      "#41 waits — startCheck: said by may-start.sh\n",
+    );
+    expect(
+      sh(c.main, "./scripts/slice-session.sh 41 --prep-only 2>&1"),
+    ).toContain(
+      "a run would let #41 wait — startCheck: said by may-start.sh\n",
+    );
+  });
+
   it("a long text it does not read does no harm", () => {
     c = fresh(checkedBy(["true"]));
     c.setTicket("41", { body: "long ".repeat(200_000) });

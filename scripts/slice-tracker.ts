@@ -371,14 +371,17 @@ export function ticketText(tracker: Tracker, id: TicketId): string {
 
 /**
  * What goes in `.slice-ticket.md`, and what a `startCheck` reads before there is
- * one: the title and the link, then `ticketText`. Without a last newline, which
- * whoever writes it adds. Throws when the tracker cannot be read.
+ * one: the title and the link, then `ticketText`. It ends in exactly one newline,
+ * whatever the body has, as the prep's `printf '%s\n' "$(…)"` writes it: a check
+ * that reads line by line must not lose the last line. Throws when the tracker
+ * cannot be read.
  */
 export function ticketBrief(tracker: Tracker, id: TicketId): string {
   const t = tracker.get(id);
+  const text = ticketText(tracker, id).replace(/\n+$/, "");
   return `# ${refFor(tracker.refTemplate, id)} — ${t.title}\n\n${
     t.url
-  }\n\n---\n\n${ticketText(tracker, id)}`;
+  }\n\n---\n\n${text}\n`;
 }
 
 /** At most this many tickets in one `.slice-refs.md`, and this many bytes. */
