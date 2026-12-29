@@ -197,6 +197,14 @@ import {
 // The flags, and the text `--help` prints: a module of its own so bin/azelf.ts
 // can print it where there is no slice.config.ts for this file to load.
 import { USAGE, VALUE_FLAGS, unknownFlag, wantsHelp } from "./slice-run-usage";
+// What a project's own `startCheck` answered; the asking is a process of its own.
+import {
+  type StartAnswer,
+  type StartRefusal,
+  refusalLine,
+  refusalRest,
+  startCheckTimeoutMs,
+} from "./slice-start-check";
 // Which runs are going in this repo, and what another process asks of one.
 import {
   READS,
@@ -226,6 +234,7 @@ import {
   isTrackerUnavailable,
   openBlockers,
   parentFromBody,
+  ticketBrief,
   ticketText,
 } from "./slice-tracker";
 // Whether a session's transcript ends on an API error, and what identifies one,
@@ -2455,6 +2464,169 @@ function notePaused(tickets: Ticket[]): void {
   }
 }
 
+// ─── startCheck: a project's own condition for a start ────────────────────
+
+const startCheck: string[] = config.startCheck ?? [];
+const START_CHECK_SCRIPT = fileURLToPath(
+  new URL("./slice-start-check.ts", import.meta.url),
+);
+
+/**
+ * The tickets `startCheck` did not let start when it was last asked, with what
+ * it said. Like a `paused` one, such a ticket takes no slot, holds its dependents
+ * and nothing else, and has no worktree. Unlike one, it starts by itself: it is
+ * asked again every round in which it could start otherwise.
+ */
+const refused = new Map<TicketId, StartRefusal>();
+/** Tickets said to have a text that could not be read for the check. */
+const saidUnread = new Set<TicketId>();
+
+/**
+ * Ask `startCheck` about these, in one blocking call. `unread` has the ones that
+ * could not be asked because the tracker did not give their text, with the error.
+ * Once it cannot be reached no more are read, because each call would wait for
+ * its own timeout.
+ */
+function askStartCheck(ids: TicketId[]): {
+  answers: Map<TicketId, StartAnswer>;
+  unread: Map<TicketId, string>;
+} {
+  const unread = new Map<TicketId, string>();
+  const asked: { id: TicketId; text: string }[] = [];
+  let down = "";
+  for (const id of ids) {
+    if (down) {
+      unread.set(id, down);
+      continue;
+    }
+    try {
+      // As the prep writes it: one newline at the end, whatever the body has.
+      const text = `${ticketBrief(tracker, id).replace(/\n+$/, "")}\n`;
+      asked.push({ id, text });
+    } catch (e) {
+      unread.set(id, errorLine(e));
+      if (isTrackerUnavailable(e)) down = errorLine(e);
+    }
+  }
+  if (asked.length === 0) return { answers: new Map(), unread };
+  // Started in azelf's own directory, as slice-install-run.ts is.
+  const helper = run([process.execPath, START_CHECK_SCRIPT], {
+    cwd: ownRoot,
+    allowFail: true,
+    input: JSON.stringify({
+      cwd: repoRoot,
+      command: startCheck,
+      timeoutMs: startCheckTimeoutMs,
+      tickets: asked,
+    }),
+  });
+  let answers: StartAnswer[];
+  try {
+    // One line, whatever bun said on stderr after it.
+    answers = JSON.parse(helper.out.split("\n")[0] ?? "") as StartAnswer[];
+  } catch {
+    const how = `the process that asks it ended: ${
+      helper.out.split("\n").pop() || "no output"
+    }`;
+    answers = asked.map(() => ({ kind: "failed", how, said: "" }));
+  }
+  return {
+    answers: new Map(asked.map((t, i) => [t.id, answers[i] as StartAnswer])),
+    unread,
+  };
+}
+
+/**
+ * Ask about these tickets, bring `refused` up to date, and say each change once.
+ * Returns the ones that could not be asked: they do not start this round, and
+ * they are not refused either, because a run with nothing but refused tickets
+ * left ends, and a tracker that did not answer once is no reason to.
+ */
+function noteStartCheck(ids: TicketId[]): TicketId[] {
+  const { answers, unread } = askStartCheck(ids);
+  // Stopped while it was asked: the check died of that, and said nothing.
+  if (stoppedBy) return ids;
+  for (const [id, error] of unread) {
+    if (saidUnread.has(id)) continue;
+    saidUnread.add(id);
+    console.log(
+      `\n[round ${round}] couldn't read ${ref(id)} from ${
+        tracker.name
+      } to ask startCheck about it — not started, asked again next round: ${error}`,
+    );
+  }
+  for (const [id, answer] of answers) {
+    saidUnread.delete(id);
+    const before = refused.get(id);
+    if (answer.kind === "go") {
+      if (!refused.delete(id)) continue;
+      console.log(
+        `\n[round ${round}] ${ref(
+          id,
+        )} is in the run again — startCheck lets it start`,
+      );
+      continue;
+    }
+    refused.set(id, answer);
+    if (JSON.stringify(before) === JSON.stringify(answer)) continue;
+    console.log(`\n[round ${round}] ${ref(id)} waits — ${refusalLine(answer)}`);
+    for (const line of refusalRest(answer)) console.log(`    ${line}`);
+  }
+  return [...unread.keys()];
+}
+
+/**
+ * Take out of `refused` what it no longer describes: a ticket that was closed,
+ * paused (`notePaused` has said that), or given a worktree by hand.
+ */
+function dropRefused(tickets: Ticket[]): void {
+  for (const t of tickets) {
+    if (!refused.has(t.id)) continue;
+    const started = hasWorktree(t.id);
+    if (t.open && !started && !paused.has(t.id)) continue;
+    refused.delete(t.id);
+    if (t.open && started) {
+      console.log(
+        `\n[round ${round}] ${ref(
+          t.id,
+        )} is in the run again — it has a worktree now`,
+      );
+    }
+  }
+}
+
+/**
+ * Under `--plan`: ask about every open ticket without a worktree, blocked ones
+ * too, and list the ones that would wait. Before a night's run a person can still
+ * do something about them. Not a person's ticket, which no session is opened for.
+ */
+function planStartCheck(tickets: Ticket[]): void {
+  const asked = tickets.filter((t) => t.open && !t.human && !hasWorktree(t.id));
+  if (startCheck.length === 0 || asked.length === 0) return;
+  const { answers, unread } = askStartCheck(asked.map((t) => t.id));
+  const waits = [...answers].flatMap(([id, a]) =>
+    a.kind === "go" ? [] : [{ id, a }],
+  );
+  console.log(
+    `\n  startCheck: ${
+      waits.length === 0
+        ? `asked about ${answers.size}, none would wait`
+        : `${waits.length} of ${answers.size} would wait:`
+    }`,
+  );
+  for (const { id, a } of waits) {
+    console.log(`    ${ref(id)}  ${refusalLine(a)}`);
+    for (const line of refusalRest(a)) console.log(`        ${line}`);
+  }
+  for (const [id, error] of unread) {
+    console.log(
+      `    ${ref(id)}  not asked: couldn't read it from ${
+        tracker.name
+      } — ${error}`,
+    );
+  }
+}
+
 // ─── drain: finish what has started, start nothing new ────────────────────
 
 /**
@@ -2659,6 +2831,8 @@ function whyHeldBack(t: Ticket, tickets: Ticket[]): string[] {
   if (paused.has(t.id)) {
     why.push(`is paused — no longer labelled ${config.readyLabel}`);
   }
+  const no = refused.get(t.id);
+  if (no) why.push(`waits — ${refusalLine(no)}`);
   if (draining && !hasWorktree(t.id)) {
     why.push("is not started while the run drains");
   }
@@ -3064,7 +3238,9 @@ function unparkClosed(tickets: Ticket[]): void {
  * half-finished fix.
  *
  * And not a person's ticket (`humanLabel`), named or not, nor a `paused` one,
- * nor, while the run drains, one that has no worktree yet.
+ * nor, while the run drains, one that has no worktree yet. Nor one that
+ * `startCheck` refused, which is looked at here and not in `mayStart`, because
+ * what it is asked about again is what `mayStart` lets through (`toAsk`).
  *
  * Last, `exclusiveLockLabel` tickets are a group of size one: while one is in
  * flight (see `exclusiveInFlight`) only that one may be relaunched, and with
@@ -3085,7 +3261,8 @@ function runnable(tickets: Ticket[], lockHeld: boolean): Ticket[] {
   const flying = exclusiveInFlight(tickets);
   let exclusiveTaken = false;
   const ready = tickets.filter(
-    (t) => !occupied(t.id) && mayStart(t, tickets, lockHeld),
+    (t) =>
+      !occupied(t.id) && !refused.has(t.id) && mayStart(t, tickets, lockHeld),
   );
   const startable = ready.filter((t) => {
     if (!t.exclusive) return true;
@@ -3101,9 +3278,9 @@ function runnable(tickets: Ticket[], lockHeld: boolean): Ticket[] {
 }
 
 /**
- * `runnable` for one ticket, without its session and the exclusive group:
- * would it be started if no session were open in it? `whyHeldBack` says these
- * conditions in words.
+ * `runnable` for one ticket, without its session, `startCheck` and the exclusive
+ * group: would it be started if no session were open in it? `whyHeldBack` says
+ * these conditions in words.
  */
 function mayStart(t: Ticket, tickets: Ticket[], lockHeld: boolean): boolean {
   return (
@@ -3129,9 +3306,12 @@ function mayStart(t: Ticket, tickets: Ticket[], lockHeld: boolean): boolean {
 const waitingOnHuman = (tickets: Ticket[]): Set<TicketId> =>
   waitingOn(tickets, (t) => t.human || t.foreignHuman.length > 0);
 
-/** The paused tickets, and the open ones that wait on one the same way. */
-const waitingOnPaused = (tickets: Ticket[]): Set<TicketId> =>
-  waitingOn(tickets, (t) => paused.has(t.id));
+/**
+ * The tickets that are paused or that `startCheck` refused, and the open ones
+ * that wait on one the same way.
+ */
+const waitingOnKeptBack = (tickets: Ticket[]): Set<TicketId> =>
+  waitingOn(tickets, (t) => paused.has(t.id) || refused.has(t.id));
 
 /** Open tickets for which `self` holds, or that are blocked by one, however deep. */
 function waitingOn(
@@ -9486,6 +9666,7 @@ if (missingEdges.length > 0 && !ignoreBodyBlockers) {
 let maxParallel = Number(value("--max") ?? width);
 
 if (planOnly) {
+  planStartCheck(tickets);
   noteClaims(tickets);
   process.exit(0);
 }
@@ -9652,6 +9833,13 @@ if (
 ) {
   console.log(
     "  ⚠ startPromptParent is set but startPrompt has no {parent}, so it is never used — put {parent} where the parent spec should be mentioned.",
+  );
+}
+if (startCheck.length) {
+  console.log(
+    `  startCheck: ${startCheck.join(
+      " ",
+    )} — asked before a ticket gets its worktree; one it refuses waits, and is asked again each round.`,
   );
 }
 // origin's repository on GitHub, for afterLandCi. The URL as configured, as
@@ -10213,6 +10401,7 @@ try {
       joinChildren(parentId);
     }
     notePaused(tickets);
+    dropRefused(tickets);
 
     const remaining = tickets.filter((t) => t.open);
     if (remaining.length === 0) {
@@ -10332,10 +10521,48 @@ try {
     // What this round has tried to prep. Each took a slot, a failed one too.
     const tried = new Set<TicketId>();
     const readSinceLand = new Set<TicketId>();
+    // What `startCheck` was asked about this round, and what it could not be.
+    const asked = new Set<TicketId>();
+    const unasked = new Set<TicketId>();
+    /**
+     * What to ask `startCheck` about now: the new tickets in the free slots, and
+     * the ones it refused before that nothing else holds, whatever slots are free.
+     */
+    const toAsk = (ready: Ticket[]): TicketId[] => {
+      if (startCheck.length === 0) return [];
+      const inSlots = ready
+        .slice(0, Math.max(0, free - tried.size))
+        .filter((t) => !hasWorktree(t.id));
+      const again = tickets.filter(
+        (t) =>
+          refused.has(t.id) &&
+          !occupied(t.id) &&
+          mayStart(t, tickets, holder !== "") &&
+          !(t.exclusive && exclusiveInFlight(tickets)),
+      );
+      return [...inSlots, ...again]
+        .map((t) => t.id)
+        .filter((id) => !asked.has(id));
+    };
     /** What can start and was not tried yet, by the list as it is now. */
     const startable = (): Ticket[] => {
+      // Again after each answer: a ticket that is refused gives its slot to one
+      // that was not asked yet.
+      for (;;) {
+        const ready = notYetAsked();
+        const ids = toAsk(ready);
+        if (ids.length === 0) return ready;
+        if (stoppedBy) return [];
+        for (const id of ids) asked.add(id);
+        for (const id of noteStartCheck(ids)) unasked.add(id);
+      }
+    };
+    /** The same, before `startCheck` is asked about what is in it. */
+    const notYetAsked = (): Ticket[] => {
       const left = () =>
-        runnable(tickets, holder !== "").filter((t) => !tried.has(t.id));
+        runnable(tickets, holder !== "").filter(
+          (t) => !tried.has(t.id) && !unasked.has(t.id),
+        );
       let ready = left();
       // A land takes as long as its gates and its review do, so the labels read
       // at the top of this round are old by now. Read again for what is about to
@@ -10355,19 +10582,28 @@ try {
             // Its last state stands, as in refreshOpenState.
           }
           notePaused(tickets);
+          dropRefused(tickets);
           ready = left();
         }
       }
       return ready;
     };
     const ready = startable();
+    // A stop that arrived while `startCheck` was asked, as above.
+    if (stoppedBy) break;
+    // Nothing the run could still start: what was not asked is asked next round.
+    const nothingToStart = ready.length === 0 && unasked.size === 0;
 
     // Once when it changes: a label wait lasts as long as a whole slice does.
     const flying = exclusiveInFlight(tickets);
     const labelWaiting = flying
       ? tickets.filter(
           (t) =>
-            t.open && t.exclusive && t.id !== flying.id && !paused.has(t.id),
+            t.open &&
+            t.exclusive &&
+            t.id !== flying.id &&
+            !paused.has(t.id) &&
+            !refused.has(t.id),
         )
       : [];
     const labelLine = labelWaiting.length
@@ -10506,12 +10742,16 @@ try {
     // reads word for word as it always did, so a watcher that matches it keeps
     // working. A ticket waiting on a person is counted there and not as
     // blocked, even when its blocker is open: what it waits for is the person.
-    // A paused ticket is counted as that and nothing else, `open` included.
+    // A paused ticket is counted as that and nothing else, `open` included, and
+    // so is one that `startCheck` refused.
     // `waiting for the lock` too prints only when it is not zero: the live
     // sessions that take no slot (`idleOnLock`), whatever else they said.
-    const openNow = tickets.filter((t) => t.open && !paused.has(t.id));
+    const openNow = tickets.filter(
+      (t) => t.open && !paused.has(t.id) && !refused.has(t.id),
+    );
     const pausedNow = tickets.filter((t) => t.open && paused.has(t.id));
-    const stillOpen = new Set([...openNow, ...pausedNow].map((t) => t.id));
+    const refusedNow = tickets.filter((t) => t.open && refused.has(t.id));
+    const stillOpen = new Set(tickets.filter((t) => t.open).map((t) => t.id));
     const waiting = waitingOnHuman(tickets);
     const onHuman = openNow.filter(
       (t) =>
@@ -10602,8 +10842,8 @@ try {
     }${queued > 0 ? `${queued} queued · ` : ""}${blocked.length} blocked · ${
       onHuman.length ? `${onHuman.length} waiting on a human · ` : ""
     }${pausedNow.length ? `${pausedNow.length} paused · ` : ""}${
-      openNow.length
-    } open${parked.size ? ` · ${parked.size} parked` : ""}${
+      refusedNow.length ? `${refusedNow.length} waiting on startCheck · ` : ""
+    }${openNow.length} open${parked.size ? ` · ${parked.size} parked` : ""}${
       held ? ` · ${held} held` : ""
     } — ${advance}`;
     if (
@@ -10634,7 +10874,7 @@ try {
      */
     if (
       up.length === 0 &&
-      ready.length === 0 &&
+      nothingToStart &&
       remaining.length > 0 &&
       remaining.every((t) => {
         const p = parked.get(t.id);
@@ -10648,17 +10888,17 @@ try {
     /**
      * The same stop, when what holds the rest is a person: nothing running or
      * startable, and every ticket left either waits on a `humanLabel` ticket
-     * or a paused one, or is parked with nothing due. It does not wait for the
-     * person, who may be days: it names the tickets to close and the command
-     * that picks the run up after.
+     * or one that is paused or refused by `startCheck`, or is parked with nothing
+     * due. It does not wait for the person, who may be days: it names the tickets
+     * to close and the command that picks the run up after.
      */
-    const waitsOnPaused = waitingOnPaused(tickets);
+    const waitsOnKeptBack = waitingOnKeptBack(tickets);
     if (
       up.length === 0 &&
-      ready.length === 0 &&
+      nothingToStart &&
       onHuman.length > 0 &&
       remaining.every((t) => {
-        if (waiting.has(t.id) || waitsOnPaused.has(t.id)) return true;
+        if (waiting.has(t.id) || waitsOnKeptBack.has(t.id)) return true;
         const p = parked.get(t.id);
         return p !== undefined && !handsOff(t.id) && retryDue(t.id, p) === null;
       })
@@ -10704,23 +10944,38 @@ try {
     /**
      * The same stop, when what holds the rest is a label someone took off. It
      * may never come back, so the run does not wait for it; the list after the
-     * loop names the paused tickets and the command that starts them.
+     * loop names the paused tickets and the command that starts them. So for a
+     * ticket `startCheck` refuses: what it wants may take a person until morning.
      */
     if (
       up.length === 0 &&
-      ready.length === 0 &&
+      nothingToStart &&
       toLand.length === 0 &&
-      pausedNow.length > 0 &&
+      pausedNow.length + refusedNow.length > 0 &&
       remaining.every((t) => {
-        if (waitsOnPaused.has(t.id) && !handsOff(t.id)) return true;
+        if (waitsOnKeptBack.has(t.id) && !handsOff(t.id)) return true;
         const p = parked.get(t.id);
         return p !== undefined && !handsOff(t.id) && retryDue(t.id, p) === null;
       })
     ) {
+      const [left, onOne] =
+        refusedNow.length === 0
+          ? ["is paused", "waits on one that is"]
+          : pausedNow.length === 0
+            ? ["waits on startCheck", "is blocked by one that does"]
+            : [
+                "is paused or waits on startCheck",
+                "is blocked by one that is or does",
+              ];
       console.log(
-        `\n  nothing can advance — every ticket left is paused${
-          remaining.some((t) => waitsOnPaused.has(t.id) && !paused.has(t.id))
-            ? ", or waits on one that is"
+        `\n  nothing can advance — every ticket left ${left}${
+          remaining.some(
+            (t) =>
+              waitsOnKeptBack.has(t.id) &&
+              !paused.has(t.id) &&
+              !refused.has(t.id),
+          )
+            ? `, or ${onOne}`
             : ""
         }${remaining.some((t) => parked.has(t.id)) ? ", or is parked" : ""}.`,
       );
@@ -10922,7 +11177,11 @@ const movedLate =
 const notStarted = drained
   ? tickets.filter(
       (t) =>
-        t.open && !hasWorktree(t.id) && !parked.has(t.id) && !paused.has(t.id),
+        t.open &&
+        !hasWorktree(t.id) &&
+        !parked.has(t.id) &&
+        !paused.has(t.id) &&
+        !refused.has(t.id),
     )
   : [];
 if (notStarted.length > 0) {
@@ -10933,6 +11192,25 @@ if (notStarted.length > 0) {
       .map((t) => ref(t.id))
       .join(" ")}`,
   );
+}
+
+// Whatever ended the run, and before the resume command too: it names these, and
+// the next run asks about them again.
+const refusedAtEnd = tickets.filter((t) => t.open && refused.has(t.id));
+if (refusedAtEnd.length > 0) {
+  console.log(
+    `\n── waiting on startCheck (${refusedAtEnd.length}) ─────────────────────`,
+  );
+  for (const t of refusedAtEnd) {
+    const blocks = tickets
+      .filter((o) => o.open && o.blockedBy.includes(t.id))
+      .map((o) => ref(o.id));
+    console.log(
+      `  ${ref(t.id)}  ${refusalLine(refused.get(t.id) as StartRefusal)}${
+        blocks.length ? ` — blocks ${blocks.join(", ")}` : ""
+      }`,
+    );
+  }
 }
 
 /**
@@ -10981,7 +11259,11 @@ if (parked.size > 0) {
   console.log(`  To pick the run up again:\n\n    ${resumeCommand()}`);
   process.exitCode = 1;
 } else if (
-  (stoppedOnError || stoppedBy || drained || movedLate) &&
+  (stoppedOnError ||
+    stoppedBy ||
+    drained ||
+    movedLate ||
+    refusedAtEnd.length > 0) &&
   // With only paused tickets left there are no ids to name, and a run without
   // ids is a run of every ready ticket.
   (parentId !== undefined || openIds().length > 0 || paused.size === 0)

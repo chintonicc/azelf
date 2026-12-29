@@ -53,6 +53,27 @@ export type SliceConfig = {
    * stops and prints the command that picks it up again.
    */
   humanLabel?: string;
+  /**
+   * A command that says whether a ticket may start, asked in the main checkout
+   * before the ticket gets its worktree. Optional; left out or `[]`, nothing is
+   * asked. It gets SLICE_TICKET, and on stdin the text the session would get as
+   * `.slice-ticket.md`.
+   *
+   *   startCheck: ["./scripts/may-start.sh"]
+   *
+   * - Exit 0: the ticket may start.
+   * - Exit 1: it waits, and what the command printed is the reason. A waiting
+   *   ticket takes no slot and is asked again each round, so it starts by itself
+   *   once the reason is gone.
+   * - Anything else, a command that cannot be started, or no answer within a
+   *   minute: it waits too, and the run says that the check itself failed.
+   *
+   * Several tickets can be asked at the same time, so the command should only
+   * read. For a condition azelf cannot know: on consumer-b a ticket that touches
+   * another person's files needs a line in an approvals file first, a gate
+   * checked that at the end, and one was built halfway before anyone saw it.
+   */
+  startCheck?: string[];
   /** Gitignored files copied into each new worktree. */
   provisionCopy: string[];
   /**

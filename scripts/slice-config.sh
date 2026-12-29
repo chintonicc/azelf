@@ -33,6 +33,7 @@
 #     package.json and not the lockfile yet; empty when there is no such form)
 #   SLICE_INSTALL_TIMEOUT_MINUTES (the limit of one install; `0` is none)
 #   SLICE_AFTER_LAND[] (slice-land.sh's last step; empty when none)
+#   SLICE_HAS_START_CHECK (`1` when the config has a startCheck, else empty)
 #   SLICE_HAS_AT_COMMIT_GATES (`1` when a gate is `atCommit`, else empty)
 #   SLICE_EFFORT_DEFAULT (empty without `effort`; with it there is also
 #     slice_effort_flags <level>, which sets SLICE_EFFORT_FLAGS[])

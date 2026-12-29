@@ -69,7 +69,7 @@ import {
   parentFromBody,
   refFor,
   refsBrief,
-  ticketText,
+  ticketBrief,
 } from "./slice-tracker";
 import { ownRoot } from "./slice-version";
 
@@ -493,6 +493,16 @@ function validate(c: SliceConfig): SliceConfig {
       "installTimeoutMinutes must be a number of minutes, 0 or more — 0 sets no limit",
     );
   }
+  if (c.startCheck !== undefined) {
+    if (
+      !Array.isArray(c.startCheck) ||
+      c.startCheck.some((w) => typeof w !== "string" || w === "")
+    ) {
+      bad(
+        'startCheck must be an array of non-empty strings, like ["./scripts/may-start.sh"] — [] or left out asks nothing',
+      );
+    }
+  }
   if (c.afterLand !== undefined) {
     if (
       !Array.isArray(c.afterLand) ||
@@ -789,6 +799,9 @@ export function shellAssignments(): string {
     shArray("SLICE_INSTALL_UNFROZEN", install.unfrozen ?? []),
     `SLICE_INSTALL_TIMEOUT_MINUTES=${shq(String(installTimeoutMinutes))}`,
     shArray("SLICE_AFTER_LAND", config.afterLand ?? []),
+    // Whether slice-session.sh asks `startCheck` for a session started by hand:
+    // `1` or empty. The command itself stays with slice-start-check.ts.
+    `SLICE_HAS_START_CHECK=${shq(config.startCheck?.length ? "1" : "")}`,
     // Whether session-commit.sh asks for the `atCommit` gates after a commit:
     // `1` or empty. Without one, a commit starts no second bun.
     `SLICE_HAS_AT_COMMIT_GATES=${shq(
@@ -865,13 +878,7 @@ function trackerCli(args: string[]): never {
         console.log(String(openBlockers(tracker.blockers(id)).length));
         break;
       case "brief": {
-        const t = tracker.get(id);
-        console.log(
-          `# ${ref(id)} — ${t.title}\n\n${t.url}\n\n---\n\n${ticketText(
-            tracker,
-            id,
-          )}`,
-        );
+        console.log(ticketBrief(tracker, id));
         break;
       }
       case "parent": {

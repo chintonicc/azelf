@@ -51,6 +51,14 @@ label. A run with only paused tickets left, and tickets that wait on them, ends,
 and prints the command to start them. That command names the tickets, so it starts them
 without the label too: someone held them back, so ask before you run it.
 
+**A ticket that "waits — startCheck: …" lacks something the project asks for before a
+start.** `startCheck` in `slice.config.ts` is the project's own command, and what follows is
+its reason. Such a ticket takes no slot and starts by itself once the reason is gone; a run
+with only those left ends, exits 1 and prints the command that picks it up. Run
+`./scripts/azelf run --plan` before a long run: it lists the ones that would wait. What is
+missing may be a person's to give, an approval for example, so ask and do not add it
+yourself. "startCheck itself failed" means the command is broken, not the ticket.
+
 **An `effort:<level>` label sets how hard a ticket's sessions think**, when `slice.config.ts` has
 `effort`: `low`, `medium`, `high`, `xhigh` or `max`. The plan shows it, and the run says each
 slice's level when it starts. Without a label it is the config's default. A slice a review sent

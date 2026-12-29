@@ -335,7 +335,10 @@ nothing new starts until fewer than `--max` count.
 `N waiting on a human` appears the same way, for tickets held by a `humanLabel`
 ticket (see [Epics are excluded from the plan](#epics-are-excluded-from-the-plan)).
 So does `N paused`, for tickets whose ready label was taken off (see
-[Pausing a ticket](#pausing-a-ticket)); they are not in the `open` count.
+[Pausing a ticket](#pausing-a-ticket)), and `N waiting on startCheck`, for tickets your
+own check does not let start yet (see
+[A check before a ticket starts](#a-check-before-a-ticket-starts)). Neither are in the
+`open` count.
 
 `N waiting for you` appears when a session has said its turn is over with
 `./scripts/slice-finished.sh` — the ending of a run without `--auto`. Its shell is
@@ -540,7 +543,8 @@ The run says what it did:
   next one asks who waits again, and puts those first.
 - **Nothing is forced.** No session is ended, and a ticket that could not start before still
   cannot. The run says why: a blocker, in the run or in another repo, a
-  [paused ticket](#pausing-a-ticket), one that waits on a human, the DB lock, the one in flight
+  [paused ticket](#pausing-a-ticket), one that [`startCheck`](#a-check-before-a-ticket-starts)
+  refused, one that waits on a human, the DB lock, the one in flight
   of its `exclusiveLockLabel` group, or a run that [drains](#azelf-drain-ticket---off).
 - **Two rules stay above it.** Slices that have a worktree get the free slots before new
   tickets, and a slice retried only because the base moved
@@ -819,6 +823,7 @@ export default {
 | `exclusiveLockPaths` | `string[]` | paths only one worktree may hold changes to; `[]` disables |
 | `exclusiveLockLabel` | `string?` | tracker label on tickets that will touch `exclusiveLockPaths`; they are started one at a time. Needs `exclusiveLockPaths` |
 | `humanLabel` | `string?` | tracker label on tickets only a person can do. They are never dispatched, even when named, and they hold their dependents until closed. `init` writes `ready-for-human` |
+| `startCheck` | `string[]?` | a command that says whether a ticket may start, asked in the main checkout before the ticket gets its worktree. Exit 0 starts it; exit 1 lets it wait, with what the command printed as the reason. See [A check before a ticket starts](#a-check-before-a-ticket-starts) |
 | `provisionCopy` | `string[]` | gitignored files copied into each new worktree. An untracked `slice.config.ts` belongs here only if sessions are to read it; the shims read it from the main checkout, so `./scripts/slice-gates.sh` and the DB lock work without. The shims and agent files `init` writes need not be listed: the prep copies those by its own list |
 | `install` | `string[]?` | the command that installs a worktree's dependencies, after a prep and after a rebase that moved a manifest. Left out, the lockfile decides: `bun.lock` or `bun.lockb` → `bun install --frozen-lockfile`, `pnpm-lock.yaml` → `pnpm install --frozen-lockfile`, `yarn.lock` → `yarn install --frozen-lockfile`, `package-lock.json` → `npm ci`, a `package.json` with no lockfile → `bun install --frozen-lockfile` (writes none), no `package.json` → nothing. A prep over a worktree whose slice changed a `package.json` and not bun's lockfile yet runs the plain `bun install`, which updates it; a command set here is used as given, without that. A base whose bun lockfile does not match its `package.json` fails the prep, which says what to do on the base. `[]` installs nothing |
 | `installTimeoutMinutes` | `number?` | minutes the install step may take before it is stopped with its child processes. At the prep it is then tried once more, and a second timeout fails the prep; after a rebase one timeout parks the slice, and in `azelf on-base` it ends the command. An install that fails by itself is not tried again. Default 10, `0` is no limit; time the Mac slept does not count. With a limit the install has no terminal to ask on (an ssh passphrase) |
@@ -1254,6 +1259,68 @@ commands leave them out:
 
     ./scripts/azelf run -y 41 42
 ```
+
+#### A check before a ticket starts
+
+azelf knows labels, blockers and `humanLabel`. A condition of your own goes into
+`startCheck`: a command that says whether a ticket may start. On consumer-b a ticket that
+touches another person's files needs a line in an approvals file first. A gate checked that
+at the end, so a ticket without the line was built halfway before anyone saw it.
+
+```ts
+startCheck: ["./scripts/may-start.sh"],
+```
+
+```sh
+#!/usr/bin/env bash
+# Every file under legal/ that the ticket names needs a line in approvals.txt.
+missing=$(grep -oE 'legal/[A-Za-z0-9_./-]+[A-Za-z0-9]' | sort -u |
+  while read -r file; do
+    grep -qxF -- "$file" approvals.txt || echo "$file needs a line in approvals.txt"
+  done)
+[ -z "$missing" ] && exit 0
+echo "$missing"
+exit 1
+```
+
+- **What it gets:** the ticket's id in `SLICE_TICKET`, and on stdin the text the session
+  would get as `.slice-ticket.md`: title, link, body and comments. It runs in the main
+  checkout. It should only read, because several tickets can be asked about at once.
+- **Exit 0:** the ticket may start.
+- **Exit 1:** it waits, and what the command printed is the reason.
+- **Anything else:** it waits too, and the run says that the check itself failed and how.
+  That is another exit code, a command that cannot be started, or no answer within a
+  minute, after which it is stopped with the processes it started. A broken check lets
+  nothing through and does not stop the run.
+
+```
+[round 1] #41 waits — startCheck: legal/terms.md needs a line in approvals.txt
+[round 6] #41 is in the run again — startCheck lets it start
+```
+
+A ticket is asked about when it could start otherwise: not while it is blocked, paused or
+a person's, or while the run drains, and not once it has a worktree. One that waits takes
+no slot, so the next ticket that can start does, and the tickets it blocks stay blocked. It
+is asked about again every round, and a line is printed only when the answer changes, so
+keep the time of day out of the reason.
+
+A run with nothing left but such tickets, and tickets they block, ends and exits 1, with the
+reasons and the command that picks it up:
+
+```
+── waiting on startCheck (1) ─────────────────────
+  #41  startCheck: legal/terms.md needs a line in approvals.txt — blocks #42
+
+  To pick the run up again:
+
+    ./scripts/azelf run -y 41 42
+```
+
+`azelf run --plan` asks about every open ticket that has no worktree, blocked ones too, and
+lists the ones that would wait, so you can see to them before a night's run.
+
+A session you start by hand (`./scripts/slice-session.sh <ticket>`) prints the reason and
+goes on: you decided.
 
 #### A claimed blocker stops the dispatch, and is never assumed
 
@@ -2903,6 +2970,7 @@ scripts/
   slice-lock.ts         the land and gate locks: taken whole, taken over from the dead, the land's keyed by the remote
   slice-hold.ts         holds: git's worktree lock on a worktree in use by hand
   slice-steer.ts        which runs are going in a repo, and the requests left for one (azelf drain, azelf first)
+  slice-start-check.ts  asks startCheck whether tickets may start, with a time limit
   slice-tracker.ts      the tracker contract and github()
   slice-overlap.ts      which live slices are editing the same files
   slice-launcher.ts     the launcher contract, manual/warp/tmux, autostart probe

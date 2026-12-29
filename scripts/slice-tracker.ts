@@ -369,6 +369,18 @@ export function ticketText(tracker: Tracker, id: TicketId): string {
   ].join("\n\n");
 }
 
+/**
+ * What goes in `.slice-ticket.md`, and what a `startCheck` reads before there is
+ * one: the title and the link, then `ticketText`. Without a last newline, which
+ * whoever writes it adds. Throws when the tracker cannot be read.
+ */
+export function ticketBrief(tracker: Tracker, id: TicketId): string {
+  const t = tracker.get(id);
+  return `# ${refFor(tracker.refTemplate, id)} — ${t.title}\n\n${
+    t.url
+  }\n\n---\n\n${ticketText(tracker, id)}`;
+}
+
 /** At most this many tickets in one `.slice-refs.md`, and this many bytes. */
 const REFS_MAX_TICKETS = 30;
 const REFS_MAX_BYTES = 256 * 1024;
