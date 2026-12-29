@@ -1615,6 +1615,8 @@ const lockWaitSeen: Seen = new Map();
  * quiet before.
  */
 const lockHeldSeen: Seen = new Map();
+/** What `idleOnLock` answered last, for `goingOn`. */
+let lockIdle: ReadonlySet<TicketId> = new Set();
 /** Told once per ticket that the lock it waits on is free, and its session stays. */
 const lockWaitTold = new Set<TicketId>();
 
@@ -1646,8 +1648,8 @@ function quietRounds(seen: Seen, n: TicketId): number {
  * waited for that land. Before it is quiet it may still be committing the part
  * that needs no lock, and one that starts to work again counts again.
  *
- * Only the slots ask this. What ends a run, or names the sessions still open at
- * its end, means every open session and asks `occupied`.
+ * What ends a run asks it too (`goingOn`): such a session goes on only when the
+ * lock's holder does.
  */
 function idleOnLock(tickets: Ticket[], holder: string): Set<TicketId> {
   const waiting =
@@ -2376,6 +2378,18 @@ function dbLockHolder(): string {
   return out.trim();
 }
 
+/**
+ * The open tickets of the run that hold the DB lock now: by the claim, or by what
+ * the scan found. Every line that names a holder has `(<branch>, ` in it
+ * (db-lock-check.sh).
+ */
+function lockHoldersIn(tickets: Ticket[]): Ticket[] {
+  const said = dbLockHolder().split("\n");
+  return tickets.filter(
+    (t) => t.open && said.some((l) => l.includes(` (${branchFor(t.id)}, `)),
+  );
+}
+
 /** `DB lock: free` / `held by ticket/44 since …` — one line, for the banner. */
 function dbLockStatusLine(): string {
   const { out } = run(
@@ -2726,28 +2740,51 @@ function noteDrain(tickets: Ticket[]): void {
 }
 
 /**
- * What a drain waits for: the open tickets with a worktree that can still get
- * somewhere in this run. One with a session does, whatever the session says, and
- * so does one a person holds: the run waits for those without a drain too. A
- * parked one does when a retry is due.
+ * The open tickets that can still get somewhere in this run. The run ends when
+ * there are none, and a drain says with it what it waits for. One with a session
+ * can, whatever the session says, and so can one a person holds. A parked one can
+ * when a retry is due.
  *
- * One with neither goes on when it can land or be relaunched, now or once a slice
- * that goes on itself has landed. Not when it waits for a person, another run, or
- * a ticket that a drain does not start: that wait would have no end.
+ * Any other can when it can land or be started, now or once a slice that goes on
+ * itself has landed. Not when it waits, however deep, for a parked ticket, a person
+ * or a ticket that is not started: that wait would have no end. While the run
+ * drains that is so for every ticket without a worktree, and what waits for another
+ * run or another repo is not waited for either.
+ *
+ * The DB lock is such a wait too, for the ones refused at its claim, also when the
+ * session is still open (`idleOnLock`). A holder that is not in this run may let go
+ * of it at any time.
  */
 function goingOn(tickets: Ticket[]): Ticket[] {
   const flying = exclusiveInFlight(tickets);
+  const onHuman = waitingOnHuman(tickets);
   const byId = new Map(tickets.map((t) => [t.id, t]));
   const memo = new Map<TicketId, boolean>();
+  let holders: Ticket[] | undefined;
+  const lockStays = (t: Ticket): boolean => {
+    if (!isWaitingOnLock(t.id)) return false;
+    holders ??= lockHoldersIn(tickets);
+    return holders.some((h) => !goes(h));
+  };
   const look = (t: Ticket): boolean => {
-    if (!t.open || !hasWorktree(t.id)) return false;
-    if (occupied(t.id) || handsOff(t.id)) return true;
+    if (!t.open || (draining && !hasWorktree(t.id))) return false;
+    const live = occupied(t.id);
+    if (live && !(lockIdle.has(t.id) && lockStays(t))) return true;
+    // Its release brings a ticket that waits on a person no further.
+    if (handsOff(t.id)) return draining || !onHuman.has(t.id);
+    if (live) return false;
     const p = parked.get(t.id);
     if (p) return retryDue(t.id, p) !== null;
     if (awaitingLand(t, () => false)) return true;
-    if (t.human || hasLandRecord(t.id) || t.foreignBlockers.length > 0) {
+    // From here on it needs a session.
+    if (startsGivenUp()) return false;
+    if (onHuman.has(t.id) || paused.has(t.id) || refused.has(t.id)) {
       return false;
     }
+    if (draining && (hasLandRecord(t.id) || t.foreignBlockers.length > 0)) {
+      return false;
+    }
+    if (lockStays(t)) return false;
     // Its group's one slot is taken until that one has landed.
     if (t.exclusive && flying && flying.id !== t.id && !goes(flying)) {
       return false;
@@ -2760,7 +2797,7 @@ function goingOn(tickets: Ticket[]): Ticket[] {
   const goes = (t: Ticket): boolean => {
     let known = memo.get(t.id);
     if (known === undefined) {
-      // Until it is known, so a circle of blockers ends as one that does not go on.
+      // Until it is known, so tickets that wait for each other do not go on.
       memo.set(t.id, false);
       known = look(t);
       memo.set(t.id, known);
@@ -2770,12 +2807,48 @@ function goingOn(tickets: Ticket[]): Ticket[] {
   return tickets.filter(goes);
 }
 
+/** The tickets that wait for this one, by what of it they wait for. */
+function waitingBehind(
+  t: Ticket,
+  tickets: Ticket[],
+): { blocked: Ticket[]; onSlot: Ticket[]; onLock: Ticket[] } {
+  const others = tickets.filter((o) => o.open && o.id !== t.id);
+  const blocked = others.filter((o) => blockersInRun(o, tickets).includes(t));
+  const onLock = others.filter((o) => isWaitingOnLock(o.id));
+  return {
+    blocked,
+    onSlot:
+      exclusiveInFlight(tickets)?.id === t.id
+        ? others.filter((o) => o.exclusive && !blocked.includes(o))
+        : [],
+    onLock:
+      onLock.length > 0 && lockHoldersIn(tickets).includes(t) ? onLock : [],
+  };
+}
+
+/** The same in words, each to follow the ticket: for the parked ones at the end. */
+function heldUpBy(t: Ticket, tickets: Ticket[]): string[] {
+  const { blocked, onSlot, onLock } = waitingBehind(t, tickets);
+  const names = (list: Ticket[]) => list.map((o) => ref(o.id)).join(", ");
+  const wait = (list: Ticket[]) => (list.length === 1 ? "waits" : "wait");
+  return [
+    ...(blocked.length ? [`blocks ${names(blocked)}`] : []),
+    ...(onSlot.length
+      ? [
+          `has the [${config.exclusiveLockLabel}] slot, and ${names(
+            onSlot,
+          )} ${wait(onSlot)} for it`,
+        ]
+      : []),
+    ...(onLock.length
+      ? [`holds the DB lock, and ${names(onLock)} ${wait(onLock)} for it`]
+      : []),
+  ];
+}
+
 // ─── first: a ticket to the front of the run ──────────────────────────────
 
-/**
- * The ticket that had the `exclusiveLockLabel` slot when the list last changed:
- * see `exclusiveInFlight`.
- */
+/** The ticket that had the `exclusiveLockLabel` slot last: see `exclusiveInFlight`. */
 let labelHolder: TicketId | undefined;
 
 /**
@@ -2846,7 +2919,8 @@ function moveFirst(ids: TicketId[], tickets: Ticket[]): void {
 
 /** `front` first, in its order, and the rest of the run's list as it was. */
 function putInFront(front: Set<Ticket>, tickets: Ticket[]): void {
-  labelHolder = exclusiveInFlight(tickets)?.id;
+  // Asked in the old order, so that the slot stays where it is.
+  exclusiveInFlight(tickets);
   const rest = tickets.filter((t) => !front.has(t));
   tickets.splice(0, tickets.length, ...front, ...rest);
 }
@@ -3043,6 +3117,9 @@ const leftOut = new Set<TicketId>();
  * a body that gains `## Parent` mid-run is missed until the next run. A child
  * held by another run, a parent itself, or with a blocker only its body names,
  * is said once and left out. A failed read is a look that found nothing.
+ *
+ * While the run drains no child joins to be started. It is asked at the end of the
+ * drain alone, so that a child labelled meanwhile is in the list of what is left.
  */
 function joinChildren(parent: TicketId): void {
   let ready: TicketId[];
@@ -3166,11 +3243,16 @@ function joinChildren(parent: TicketId): void {
   }
   for (const t of joined) {
     console.log(
-      `\n[round ${round}] ${ref(t.id)} joined — ready under ${ref(
-        parent,
-      )} since the run started (wave ${t.wave + 1})`,
+      draining
+        ? `\n[round ${round}] ${ref(t.id)} is ready under ${ref(
+            parent,
+          )} since the run started — not started, because the run drains`
+        : `\n[round ${round}] ${ref(t.id)} joined — ready under ${ref(
+            parent,
+          )} since the run started (wave ${t.wave + 1})`,
     );
   }
+  if (draining) return;
   askWhoWaits(joined);
   moveWaitedFor(tickets);
   printWaitedFor(joined, tickets);
@@ -3410,21 +3492,38 @@ function waitingOn(
  * migration is not on the base branch yet. A land removes the worktree and
  * closes the ticket, which is what frees the slot.
  *
+ * Not one that is parked because no session came up in it, with no commit and a
+ * clean tree. Nothing was done in it, and the others of the group would wait for it
+ * until someone looked. One with work in it keeps the slot.
+ *
  * Two can have a worktree, when one was prepped by hand or before the label was
- * set. The first in the list has the slot then, and it keeps it when `azelf
- * first` or a ticket in another repo puts the other one in front (`labelHolder`):
- * the slot would otherwise change hands, and the other would start beside a
- * session that still works.
+ * set, or is taken up again after such a park. The first in the list has the slot
+ * then, and whichever has it keeps it (`labelHolder`), also when `azelf first` or a
+ * ticket in another repo puts the other one in front: the slot would otherwise
+ * change hands, and the other would start beside a session that still works.
  *
  * The worktree is looked for first, because `occupied` clears a dead session's
  * marker, and the plan asks this too (`moveWaitedFor`): `--plan` only reads.
  */
 const exclusiveInFlight = (tickets: Ticket[]): Ticket | undefined => {
   const inFlight = tickets.filter(
-    (t) => t.exclusive && t.open && (hasWorktree(t.id) || occupied(t.id)),
+    (t) =>
+      t.exclusive &&
+      t.open &&
+      (hasWorktree(t.id) || occupied(t.id)) &&
+      !parkedUnworked(t.id),
   );
-  return inFlight.find((t) => t.id === labelHolder) ?? inFlight[0];
+  const holder = inFlight.find((t) => t.id === labelHolder) ?? inFlight[0];
+  labelHolder = holder?.id;
+  return holder;
 };
+
+/** Parked on its start, with nothing in its worktree that a session did. */
+const parkedUnworked = (n: TicketId): boolean =>
+  parked.get(n)?.kind === "start" &&
+  !occupied(n) &&
+  commitsAhead(n) === 0 &&
+  isClean(n);
 
 // ─── disk ─────────────────────────────────────────────────────────────────
 
@@ -3806,8 +3905,10 @@ const sessionFor = (n: TicketId): Session => ({
 function openSessions(ids: TicketId[]): void {
   const sessions = ids.map(sessionFor);
   let printed = launcher.name === "manual";
+  lastTryAt = Date.now();
   for (const id of ids) {
     launchedAt.set(id, Date.now());
+    upCounted.delete(id);
     forgetStart(worktreeFor(id));
   }
   let lines: string[];
@@ -3827,6 +3928,170 @@ function openSessions(ids: TicketId[]): void {
     else toPaste.delete(id);
   }
   for (const line of lines) console.log(`  ${line}`);
+}
+
+// ─── starts that fail whatever the ticket ─────────────────────────────────
+
+/**
+ * The tickets whose start failed since a session last came up, the longest ago
+ * first. With two of them it is the launcher, or something else every start needs,
+ * and not the tickets. Each used to be parked after three windows all the same, and
+ * the next ones after it: an outage of some minutes used up the plan.
+ *
+ * `before` is how many failed starts the ticket had when this row began, and
+ * `reason` the text for its park line, given the number of them.
+ */
+type FailedStart = {
+  before: number;
+  how: string;
+  reason: (count: number) => string;
+};
+const failedInARow = new Map<TicketId, FailedStart>();
+/**
+ * Since when there are two. Not since the first failed: that can be hours ago, with
+ * every slot taken in between, and then nothing would be tried at all.
+ */
+let failingStartsSince = 0;
+/** When a session was last seen to have come up, and which launches were counted. */
+let lastUpAt = 0;
+const upCounted = new Set<TicketId>();
+/** When a start was last tried, failed preps included. */
+let lastTryAt = 0;
+let saidNoneComesUp = false;
+let saidGivenUp = false;
+
+/**
+ * How long the run goes on trying. As long as for a tracker that does not answer.
+ * In seconds, so a test can make it short.
+ */
+const startOutageMs =
+  Number(process.env.SLICE_START_OUTAGE_SECONDS ?? 1800) * 1000;
+
+/** Do starts fail whatever the ticket is? None is parked for its start then. */
+const noneComesUp = (): boolean => failedInARow.size >= 2;
+
+/** Has that lasted too long? A sleep starts the time again: nothing was tried in it. */
+const startsGivenUp = (): boolean =>
+  noneComesUp() &&
+  Date.now() - Math.max(failingStartsSince, wokeAt) >= startOutageMs;
+
+/**
+ * Is it time for the next try? One per window of the launcher: a launch has its
+ * answer by then, and a prep that fails at once is not tried every round.
+ */
+const startsMayTry = (): boolean =>
+  !startsGivenUp() && Date.now() - lastTryAt >= launcher.startingGraceMs;
+
+/**
+ * Note a start that failed. `at` is when it was tried: while its window was open a
+ * session of another ticket may have come up, and then the launcher works.
+ *
+ * Not under `manual()`, where a session comes up when a person pastes its command,
+ * and says nothing about a prep that failed.
+ */
+function noteFailedStart(
+  id: TicketId,
+  at: number,
+  how: string,
+  reason: (count: number) => string,
+): void {
+  upCounted.delete(id);
+  if (launcher.name === "manual" || at <= lastUpAt) return;
+  const known = noneComesUp();
+  const before = failedInARow.get(id)?.before ?? failedStarts.get(id) ?? 0;
+  // To the end of the row, which is the order they are tried again in.
+  failedInARow.delete(id);
+  failedInARow.set(id, { before, how, reason });
+  if (!known && noneComesUp()) failingStartsSince = Date.now();
+}
+
+/** Say once that no session comes up, and take back the parks that this row made. */
+function sayNoneComesUp(): void {
+  if (!noneComesUp() || saidNoneComesUp) return;
+  saidNoneComesUp = true;
+  const ids = [...failedInARow.keys()];
+  console.log(
+    `\n[round ${round}] no session comes up at all — the starts of ${ids
+      .map(ref)
+      .join(
+        ", ",
+      )} failed one after the other, and none came up in between. That is not the tickets, so none is parked for it. Trying one ticket every ${duration(
+      launcher.startingGraceMs,
+    )} until one comes up, for ${duration(
+      startOutageMs,
+    )}:${failedStartLines()}`,
+  );
+  for (const id of ids) {
+    if (parked.get(id)?.kind !== "start") continue;
+    parked.delete(id);
+    console.log(`  ${ref(id)} is no longer parked`);
+  }
+}
+
+/** The tickets of the row with how each start failed, one indented line each. */
+const failedStartLines = (): string =>
+  [...failedInARow].map(([id, f]) => `\n    ${ref(id)}: ${f.how}`).join("");
+
+/**
+ * A session came up, so the launcher works. When it did not before, the starts that
+ * failed meanwhile count as one each. Their own fault or the outage's cannot be told
+ * apart, and a ticket that fails each time while others come up is parked in the end.
+ */
+function noteCameUp(t: Ticket): void {
+  lastUpAt = Date.now();
+  const outage = noneComesUp();
+  const row = [...failedInARow];
+  failedInARow.clear();
+  saidNoneComesUp = false;
+  saidGivenUp = false;
+  if (!outage) return;
+  console.log(
+    `\n[round ${round}] the session of ${ref(
+      t.id,
+    )} came up — starting tickets again as before`,
+  );
+  for (const [id, f] of row) {
+    const o = tickets.find((x) => x.id === id);
+    if (!o?.open || id === t.id || occupied(id)) continue;
+    const count = f.before + 1;
+    if (count >= MAX_FAILED_STARTS) parkUnstarted(o, f.reason(count));
+    else failedStarts.set(id, count);
+  }
+}
+
+/**
+ * Look for sessions that came up, once per launch: one whose agent has gone again
+ * stays in `launchedAt`. Also for a ticket of the row, which a person can have
+ * started by hand. Before the round's land too: a slice that was done within a round
+ * is landed before `noteStarts` looks, and its worktree says no more then.
+ */
+function noteUps(tickets: Ticket[]): void {
+  for (const t of tickets) {
+    if (!t.open || upCounted.has(t.id)) continue;
+    if (!launchedAt.has(t.id) && !failedInARow.has(t.id)) continue;
+    if (!cameUp(t.id)) continue;
+    upCounted.add(t.id);
+    failedStarts.delete(t.id);
+    noteCameUp(t);
+  }
+}
+
+/**
+ * While no session comes up, the order for the one try: a ticket whose start has
+ * not failed yet, until three have, and then the one that failed longest ago. Two
+ * tickets can each be broken in their own way, and only a third can show that. But
+ * each new one costs a worktree, and once more than two fail it does not matter
+ * which is tried. Where no new worktree can be made, those that have one.
+ */
+function inTryOrder(ready: Ticket[]): Ticket[] {
+  if (!noneComesUp()) return ready;
+  const again = [...failedInARow.keys()].flatMap((id) =>
+    ready.filter((t) => t.id === id),
+  );
+  const others = ready.filter((t) => !failedInARow.has(t.id));
+  return failedInARow.size < 3 && !diskHeld && !baseStale
+    ? [...others, ...again]
+    : [...again, ...others];
 }
 
 /**
@@ -3860,9 +4125,16 @@ function cameUp(n: TicketId): boolean {
  *
  * MAX_FAILED_STARTS in a row park the slice: the next one would end the same way,
  * and its slot is another ticket's. Not where the command was printed for a
- * person, who may not have pasted it yet.
+ * person, who may not have pasted it yet, and not while no session comes up at all
+ * (`noneComesUp`), which is asked once every start of the round has been read.
  */
 function noteStarts(tickets: Ticket[]): void {
+  lookForSleep();
+  for (const id of failedInARow.keys()) {
+    if (!tickets.some((t) => t.id === id && t.open)) failedInARow.delete(id);
+  }
+  if (!noneComesUp()) saidNoneComesUp = false;
+  noteUps(tickets);
   for (const t of tickets) {
     const kind = parked.get(t.id)?.kind;
     // `awaitingLand` asks it for the slices that have a worktree.
@@ -3883,8 +4155,12 @@ function noteStarts(tickets: Ticket[]): void {
   // `occupied` holds a launch until its window is over, and a slice-session.sh
   // still on its way to its marker for as long as it runs. A slice that was
   // marked done came up.
+  const failed: (() => void)[] = [];
   for (const t of idleWorktrees(tickets)) {
-    if (!launchedAt.delete(t.id) || cameUp(t.id)) continue;
+    const at = launchedAt.get(t.id);
+    if (at === undefined) continue;
+    launchedAt.delete(t.id);
+    if (cameUp(t.id)) continue;
     const start = lastStart(worktreeFor(t.id));
     const said = start?.state === "failed" ? start.said.map(printable) : [];
     const lines = said.map((l) => `\n       ${l}`).join("");
@@ -3899,21 +4175,25 @@ function noteStarts(tickets: Ticket[]): void {
       console.log(`${launched}${next}`);
       continue;
     }
-    const count = (failedStarts.get(t.id) ?? 0) + 1;
-    if (count >= MAX_FAILED_STARTS) {
-      parkUnstarted(
-        t,
-        `no session came up in ${count} starts in a row: ${how}. Look at its tab, or start it by hand, which shows the error: ${byHand(
-          t.id,
-        )}${lines}`,
+    const reason = (count: number) =>
+      `no session came up in ${count} starts in a row: ${how}. Look at its tab, or start it by hand, which shows the error: ${byHand(
+        t.id,
+      )}${lines}`;
+    noteFailedStart(t.id, at, `${how}${lines}`, reason);
+    failed.push(() => {
+      const count = (failedStarts.get(t.id) ?? 0) + 1;
+      if (count >= MAX_FAILED_STARTS) {
+        parkUnstarted(t, reason(count));
+        return;
+      }
+      failedStarts.set(t.id, count);
+      console.log(
+        `${launched} (start ${count} of ${MAX_FAILED_STARTS} before it is parked)${next}`,
       );
-      continue;
-    }
-    failedStarts.set(t.id, count);
-    console.log(
-      `${launched} (start ${count} of ${MAX_FAILED_STARTS} before it is parked)${next}`,
-    );
+    });
   }
+  if (noneComesUp()) sayNoneComesUp();
+  else for (const count of failed) count();
 }
 
 /**
@@ -4017,7 +4297,8 @@ const byHand = (n: TicketId): string =>
  * long as the run went on, because only launches were counted.
  *
  * Not while the tracker cannot be read: slice-session.sh asks it too, and an outage
- * the run waits out would park every ticket left.
+ * the run waits out would park every ticket left. Nor while no start works at all
+ * (`noneComesUp`), such as when no package can be downloaded.
  *
  * In a worktree from before, the record of the last start is an earlier session's,
  * and a prep writes none. Left there, its `open` would be read as the answer to the
@@ -4032,6 +4313,20 @@ function prepFailed(t: Ticket, status: number | null): void {
     console.log(failed);
     return;
   }
+  const how = `the last prep failed${
+    status === null ? "" : ` with exit code ${status}`
+  }`;
+  const lines = said.map((l) => `\n       ${l}`).join("");
+  const reason = (n: number) =>
+    `no session came up in ${n} starts in a row: ${how}. Start it by hand to see all of it: ${byHand(
+      t.id,
+    )}${lines}`;
+  noteFailedStart(t.id, Date.now(), `${how}${lines}`, reason);
+  if (noneComesUp()) {
+    console.log(failed);
+    sayNoneComesUp();
+    return;
+  }
   const count = (failedStarts.get(t.id) ?? 0) + 1;
   if (count < MAX_FAILED_STARTS) {
     failedStarts.set(t.id, count);
@@ -4041,14 +4336,7 @@ function prepFailed(t: Ticket, status: number | null): void {
     return;
   }
   console.log(failed);
-  parkUnstarted(
-    t,
-    `no session came up in ${count} starts in a row: the last prep failed${
-      status === null ? "" : ` with exit code ${status}`
-    }. Start it by hand to see all of it: ${byHand(t.id)}${said
-      .map((l) => `\n       ${l}`)
-      .join("")}`,
-  );
+  parkUnstarted(t, reason(count));
 }
 
 /**
@@ -11003,6 +11291,15 @@ try {
     if (round > 1 && parentId !== undefined && !draining) {
       joinChildren(parentId);
     }
+    // One labelled while the last slice landed. The run is not complete then.
+    if (
+      draining &&
+      parentId !== undefined &&
+      round > 1 &&
+      !tickets.some((t) => t.open)
+    ) {
+      joinChildren(parentId);
+    }
     notePaused(tickets);
     dropRefused(tickets);
 
@@ -11038,6 +11335,7 @@ try {
     lookAtLandedCi();
     if (stopForBase()) break;
     noteFirst(tickets);
+    noteUps(tickets);
     const finished = tickets.filter((t) => awaitingLand(t, isParked));
     let landTried = false;
     if (finished.length) {
@@ -11119,6 +11417,7 @@ try {
     // count again, beside those that started meanwhile. None is ended for that,
     // and nothing starts until enough of them are over.
     const onLock = idleOnLock(tickets, holder);
+    lockIdle = onLock;
     const free = maxParallel - up.filter((t) => !onLock.has(t.id)).length;
     // The land above can have taken long enough for someone to ask.
     noteDrain(tickets);
@@ -11128,7 +11427,11 @@ try {
     // every round, and with --max 1 the next ticket was never tried.
     const tried = new Set<TicketId>();
     const prepped: TicketId[] = [];
-    const slotsLeft = () => Math.max(0, free - prepped.length);
+    // While no session comes up at all, one try per window and not one per slot. Asked
+    // each time, because a prep that fails can be what shows it.
+    const slots = () =>
+      noneComesUp() ? Math.min(free, startsMayTry() ? 1 : 0) : free;
+    const slotsLeft = () => Math.max(0, slots() - prepped.length);
     const readSinceLand = new Set<TicketId>();
     // What `startCheck` was asked about this round, and what it could not be.
     const asked = new Set<TicketId>();
@@ -11169,7 +11472,7 @@ try {
     /** The same, before `startCheck` is asked about what is in it. */
     const notYetAsked = (): Ticket[] => {
       const left = () =>
-        runnable(tickets, holder !== "", tried).filter(
+        inTryOrder(runnable(tickets, holder !== "", tried)).filter(
           (t) => !unasked.has(t.id) && !nextRoundSays(t.id),
         );
       let ready = left();
@@ -11238,7 +11541,7 @@ try {
     // first, so a held one takes no slot from it. The first new one is checked
     // before the round's line, so a held round does not announce starts it will
     // not make.
-    const wanted = free > 0 ? ready.slice(0, free) : [];
+    const wanted = ready.slice(0, slotsLeft());
     const isNew = (t: Ticket) => !hasWorktree(t.id);
     const firstNew = wanted.find(isNew);
     let room = firstNew === undefined || roomToPrep(firstNew.id);
@@ -11296,6 +11599,7 @@ try {
           continue;
         }
         tried.add(t.id);
+        lastTryAt = Date.now();
         const madeBranch = !hasRef(`refs/heads/${branchFor(t.id)}`);
         console.log(`  prepping ${ref(t.id)} …`);
         const { ok, status } = run(
@@ -11491,130 +11795,197 @@ try {
     }
 
     /**
-     * Nothing running, nothing startable, and everything left is parked: the run
-     * cannot advance on its own, and every further round is a sleep that prints
-     * the same line. Stop and say what is holding it, rather than looking busy.
-     *
-     * This is only reachable because parking exists. The old code could not
-     * stall here — it retried the failing land forever instead, which looked
-     * like progress and cost a review call every round.
-     *
-     * Not while a parked slice is already due a retry. Its triggers are outside
-     * events, except one: this round's own land moved the base branch, and a
-     * `gates` park waiting on exactly that must get its next round.
-     *
-     * Nor while someone has a rebase or merge in progress in a parked slice's
-     * worktree: finishing it moves the branch, which retries the land, so this
-     * run still has something coming.
+     * The sessions that are open and can get somewhere. One that waits for the DB
+     * lock cannot, when what holds the lock does not go on either. `goingOn` reads
+     * the tracker for a slice parked on its review, so the cheap question first.
      */
-    if (
-      up.length === 0 &&
-      nothingToStart &&
-      remaining.length > 0 &&
-      remaining.every((t) => {
-        const p = parked.get(t.id);
-        return p !== undefined && !handsOff(t.id) && retryDue(t.id, p) === null;
-      })
-    ) {
-      console.log("\n  nothing can advance — every open slice is parked.");
-      break;
-    }
+    const working = (): boolean =>
+      up.some((t) => !onLock.has(t.id)) ||
+      (up.length > 0 && goingOn(tickets).some((t) => up.includes(t)));
 
     /**
-     * The same stop, when what holds the rest is a person: nothing running or
-     * startable, and every ticket left either waits on a `humanLabel` ticket
-     * or one that is paused or refused by `startCheck`, or is parked with nothing
-     * due. It does not wait for the person, who may be days: it names the tickets
-     * to close and the command that picks the run up after.
+     * No start works, whatever the ticket, and the run has tried for long enough. It
+     * waits for the sessions that are open, because it is what lands them. It starts
+     * nothing more, and ends when they are done.
      */
-    const waitsOnKeptBack = waitingOnKeptBack(tickets);
-    if (
-      up.length === 0 &&
-      nothingToStart &&
-      onHuman.length > 0 &&
-      remaining.every((t) => {
-        if (waiting.has(t.id) || waitsOnKeptBack.has(t.id)) return true;
-        const p = parked.get(t.id);
-        return p !== undefined && !handsOff(t.id) && retryDue(t.id, p) === null;
-      })
-    ) {
-      const gates = new Map<
-        TicketId,
-        { outside: boolean; blocks: TicketId[] }
-      >();
-      for (const t of openNow) {
-        if (t.human) gates.set(t.id, { outside: false, blocks: [] });
-      }
-      for (const t of openNow) {
-        for (const b of t.blockedBy) gates.get(b)?.blocks.push(t.id);
-        for (const b of t.foreignHuman) {
-          const g = gates.get(b) ?? { outside: true, blocks: [] };
-          g.blocks.push(t.id);
-          gates.set(b, g);
-        }
-      }
-      console.log("\n  nothing can advance — what is left waits on a human:");
-      for (const [id, g] of gates) {
+    if (startsGivenUp() && !once) {
+      const since = `no session has come up since ${clock(
+        failingStartsSince,
+      )}, whatever the ticket`;
+      const going = goingOn(tickets);
+      // Not the last try, which has its window yet.
+      const left = going
+        .filter((t) => !launchedAt.has(t.id) || hasSession(t.id))
+        .map((t) => ref(t.id));
+      if (left.length > 0 && !saidGivenUp) {
+        saidGivenUp = true;
         console.log(
-          `    ${ref(id)}  ${config.humanLabel}${
-            g.outside
-              ? isTicketId(id)
-                ? ", outside this set"
-                : ", in another repo"
-              : ""
-          }${
-            g.blocks.length ? ` — blocks ${g.blocks.map(ref).join(", ")}` : ""
-          }`,
+          `\n[round ${round}] ${since} — trying no more. The run ends when ${left.join(
+            ", ",
+          )} ${left.length === 1 ? "is" : "are"} done.`,
         );
       }
-      console.log(
-        `  Close ${
-          gates.size === 1 ? "it" : "them"
-        } when done, then pick the run up again:\n\n    ${resumeCommand()}`,
-      );
-      process.exitCode = 1;
-      break;
+      if (going.length === 0 && remaining.every((t) => t.open)) {
+        console.log(
+          `\n  nothing can advance — ${since}. How the last starts failed:${failedStartLines()}\n  Look at what ${
+            launcher.name
+          } opens, or start one by hand, which shows the error: ${byHand(
+            [...failedInARow.keys()].pop() as TicketId,
+          )}\n  Then pick the run up again:\n\n    ${resumeCommand()}`,
+        );
+        process.exitCode = 1;
+        break;
+      }
     }
 
     /**
-     * The same stop, when what holds the rest is a label someone took off. It
-     * may never come back, so the run does not wait for it; the list after the
-     * loop names the paused tickets and the command that starts them. So for a
-     * ticket `startCheck` refuses: what it wants may take a person until morning.
-     * One it fails for is waited for first, for `startCheckOutageMs`.
+     * Nothing running, nothing startable, and nothing left that can go on: every
+     * further round is a sleep that prints the same line. Stop and say what is
+     * holding it, rather than looking busy.
+     *
+     * Everything left is then parked with nothing due, waits on a person, is paused
+     * or refused by `startCheck`, or waits for one of those, however deep. For a while
+     * the last did not count for a parked one, and one blocked ticket kept a run
+     * going until the morning that had nothing left to do.
+     *
+     * Not while a parked slice is already due a retry (`goingOn`). Its triggers are
+     * outside events, except one: this round's own land moved the base branch, and a
+     * `gates` park waiting on exactly that must get its next round. Any land gets one,
+     * since under --parent a child may have joined meanwhile.
+     *
+     * Nor while someone has a rebase or merge in progress in a slice's worktree:
+     * finishing it moves the branch, which retries the land, so this run still has
+     * something coming.
+     *
+     * A drain has its own ending below, for the same tickets and those it left.
      */
     if (
-      up.length === 0 &&
+      !draining &&
       nothingToStart &&
       toLand.length === 0 &&
-      pausedNow.length + refusedNow.length > 0 &&
-      remaining.every((t) => {
-        if (waitsOnKeptBack.has(t.id) && !handsOff(t.id)) return true;
-        const p = parked.get(t.id);
-        return p !== undefined && !handsOff(t.id) && retryDue(t.id, p) === null;
-      })
+      remaining.every((t) => t.open) &&
+      !up.some((t) => !onLock.has(t.id)) &&
+      goingOn(tickets).length === 0
     ) {
-      const [left, onOne] =
-        refusedNow.length === 0
-          ? ["is paused", "waits on one that is"]
-          : pausedNow.length === 0
-            ? ["waits on startCheck", "is blocked by one that does"]
-            : [
-                "is paused or waits on startCheck",
-                "is blocked by one that is or does",
-              ];
-      console.log(
-        `\n  nothing can advance — every ticket left ${left}${
-          remaining.some(
-            (t) =>
-              waitsOnKeptBack.has(t.id) &&
-              !paused.has(t.id) &&
-              !refused.has(t.id),
-          )
-            ? `, or ${onOne}`
-            : ""
-        }${remaining.some((t) => parked.has(t.id)) ? ", or is parked" : ""}.`,
+      const waitsOnKeptBack = waitingOnKeptBack(tickets);
+      const isKeptBack = (t: Ticket) => paused.has(t.id) || refused.has(t.id);
+      // Left over once those are named: what waits for a parked one, by its edge, the
+      // DB lock or the slot of its group.
+      const behind = remaining.filter(
+        (t) =>
+          !parked.has(t.id) && !waiting.has(t.id) && !waitsOnKeptBack.has(t.id),
       );
+      if (remaining.every((t) => parked.has(t.id))) {
+        console.log("\n  nothing can advance — every open slice is parked.");
+        break;
+      }
+
+      /**
+       * When what holds the rest is a person: it does not wait for them, who may be
+       * days. It names the tickets to close and the command that picks the run up after.
+       */
+      if (openNow.some((t) => waiting.has(t.id) && !parked.has(t.id))) {
+        const gates = new Map<
+          TicketId,
+          { outside: boolean; blocks: TicketId[] }
+        >();
+        for (const t of openNow) {
+          if (t.human) gates.set(t.id, { outside: false, blocks: [] });
+        }
+        for (const t of openNow) {
+          for (const b of t.blockedBy) gates.get(b)?.blocks.push(t.id);
+          for (const b of t.foreignHuman) {
+            const g = gates.get(b) ?? { outside: true, blocks: [] };
+            g.blocks.push(t.id);
+            gates.set(b, g);
+          }
+        }
+        console.log("\n  nothing can advance — what is left waits on a human:");
+        for (const [id, g] of gates) {
+          console.log(
+            `    ${ref(id)}  ${config.humanLabel}${
+              g.outside
+                ? isTicketId(id)
+                  ? ", outside this set"
+                  : ", in another repo"
+                : ""
+            }${
+              g.blocks.length ? ` — blocks ${g.blocks.map(ref).join(", ")}` : ""
+            }`,
+          );
+        }
+        console.log(
+          `  Close ${
+            gates.size === 1 ? "it" : "them"
+          } when done, then pick the run up again:\n\n    ${resumeCommand()}`,
+        );
+        process.exitCode = 1;
+        break;
+      }
+
+      /**
+       * When it is a label someone took off. It may never come back, so the run does
+       * not wait for it; the list after the loop names the paused tickets and the
+       * command that starts them. So for a ticket `startCheck` refuses: what it wants
+       * may take a person until morning. One it fails for is waited for first, for
+       * `startCheckOutageMs`.
+       */
+      if (pausedNow.length + refusedNow.length > 0) {
+        const [left, onOne] =
+          refusedNow.length === 0
+            ? ["is paused", "waits on one that is"]
+            : pausedNow.length === 0
+              ? ["waits on startCheck", "is blocked by one that does"]
+              : [
+                  "is paused or waits on startCheck",
+                  "is blocked by one that is or does",
+                ];
+        console.log(
+          `\n  nothing can advance — every ticket left ${left}${
+            remaining.some((t) => waitsOnKeptBack.has(t.id) && !isKeptBack(t))
+              ? `, or ${onOne}`
+              : ""
+          }${remaining.some((t) => parked.has(t.id)) ? ", or is parked" : ""}${
+            behind.length ? ", or waits for one that is" : ""
+          }.`,
+        );
+        process.exitCode = 1;
+        break;
+      }
+
+      const forParked = new Set(
+        remaining
+          .filter((t) => parked.has(t.id))
+          .flatMap((t) => Object.values(waitingBehind(t, tickets)).flat()),
+      );
+      const others = behind.filter((t) => !forParked.has(t));
+      if (others.length === 0) {
+        console.log(
+          "\n  nothing can advance — every ticket left is parked, or waits for one that is.",
+        );
+        break;
+      }
+
+      // Tickets that wait for the DB lock and hold it themselves, or for each other.
+      console.log(
+        "\n  nothing can advance — what is left waits for something that does not come in this run:",
+      );
+      for (const t of others) {
+        const why = [
+          ...blockersInRun(t, tickets).map((b) => `waits for ${ref(b.id)}`),
+          ...whyHeldBack(t, tickets),
+        ];
+        console.log(`    ${ref(t.id)}  ${why.join(", and ")}`);
+      }
+      if (holder) {
+        console.log(
+          `  DB lock held by:\n    ${holder.replaceAll("\n", "\n    ")}`,
+        );
+      }
+      // The parked list has the command too.
+      if (parked.size === 0) {
+        console.log(`  To pick the run up again:\n\n    ${resumeCommand()}`);
+      }
       process.exitCode = 1;
       break;
     }
@@ -11627,7 +11998,8 @@ try {
      */
     if (
       heldOnDisk.length > 0 &&
-      up.length === 0 &&
+      !noneComesUp() &&
+      !working() &&
       prepped.length === 0 &&
       remaining.every((t) => {
         if (handsOff(t.id)) return false;
@@ -11660,7 +12032,8 @@ try {
      */
     if (
       baseStale &&
-      up.length === 0 &&
+      !noneComesUp() &&
+      !working() &&
       prepped.length === 0 &&
       remaining.every((t) => {
         if (handsOff(t.id) || nextRoundSays(t.id)) return false;
@@ -11691,9 +12064,13 @@ try {
      * What `azelf drain` asked for: nothing that has started can go on. Not when
      * the last of it was the last of the plan: the next round then says that every
      * ticket is closed, and the run ends as any other. Looked for once more
-     * first, so a drain taken back during this round does not end the run.
+     * first, so a drain taken back during this round does not end the run. Under
+     * --parent the children are read once more, for the list of what is left.
      */
     if (draining) noteDrain(tickets);
+    if (draining && parentId !== undefined && goingOn(tickets).length === 0) {
+      joinChildren(parentId);
+    }
     if (
       draining &&
       tickets.some((t) => t.open) &&
@@ -11896,6 +12273,10 @@ if (parked.size > 0) {
   for (const [id, p] of parked) {
     console.log(`  ${ref(id)}  ${p.reason}`);
     if (hasWorktree(id)) console.log(`     ${worktreeFor(id)}`);
+    const t = tickets.find((o) => o.id === id);
+    for (const line of t ? heldUpBy(t, tickets) : []) {
+      console.log(`     ${line}`);
+    }
   }
   // Nothing in these was judged, so there is nothing to fix in them: what
   // has to change is GitHub's side, which their lines above name.
@@ -12033,6 +12414,18 @@ if (waitingAtEnd.length > 0) {
   }
   console.log(
     "\n  Their sessions are still open in their tabs; this run no longer watches them.",
+  );
+}
+
+// Open, and with nothing to do until the lock frees. Not the ones listed above.
+const onLockAtEnd = tickets.filter(
+  (t) => t.open && lockIdle.has(t.id) && !waitingAtEnd.includes(t),
+);
+if (onLockAtEnd.length > 0) {
+  console.log(
+    `\n  still open in their tabs, waiting for the DB lock: ${onLockAtEnd
+      .map((t) => ref(t.id))
+      .join(", ")} — the next run goes on with them`,
   );
 }
 

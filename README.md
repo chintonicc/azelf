@@ -448,7 +448,7 @@ A tracker of your own can throw `TrackerUnavailable` (exported) to get the same.
 else thrown at that point is a bug, and keeps its stack.
 
 A run that stops with work left (everything parked, the disk below `minFreeDiskGb`,
-a [lockfile on the base](#a-lockfile-that-does-not-match) that does not match, the tracker gone, an error in a round, or [`azelf drain`](#azelf-drain-ticket---off)) ends
+a [lockfile on the base](#a-lockfile-that-does-not-match) that does not match, the tracker gone, [no session that comes up](#a-session-that-never-comes-up) for any ticket, an error in a round, or [`azelf drain`](#azelf-drain-ticket---off)) ends
 with the command that picks it up again: the same flags minus `--once`, and the tickets it left open. A restart adopts
 the sessions that are still running.
 
@@ -499,9 +499,12 @@ lists what has not started, and ends:
   crashed go on, and get a new session when they need one.
 - **The run waits for what it waits for without a drain**: an open session, a held worktree, a
   parked slice that is due a retry. A slice parked with nothing due is not waited for. It is in
-  the parked list, and the command names it too.
+  the parked list, and the command names it too. Nor is a slice that waits for the DB lock when
+  a slice that does not go on holds it, whether its session is still open or not.
 - **It is read** at the top of a round, again after a land, and before each new worktree.
-- **Under `--parent`** no new child joins while the run drains.
+- **Under `--parent`** no new child joins while the run drains. The children are read once more
+  when it is done. One that was labelled meanwhile is in the list of what has not started, and
+  the run ends as drained, not as complete.
 - **`--off`** takes it back while the run is still going. After that, the command does.
 - **Exit 1**, as for any run with work left, and then without the plan-level review. A run that
   has landed every ticket when it is done ends as it always does.
@@ -1972,7 +1975,9 @@ exclusiveLockLabel: "db"
 A ticket carrying that label is known to need the lock, so the dispatcher starts
 labelled tickets one at a time: while one has a worktree and has not landed, the
 others wait, and the plan marks them `[db]` and counts them as one slot in the widest
-wave. Without it, two such tickets in one wave both open a session, and one of them
+wave. A ticket that is [parked because no session came up](#a-session-that-never-comes-up)
+gives that turn to the next one, as long as there is no commit in its worktree and nothing
+uncommitted. One with work in it keeps it. Without the label, two such tickets in one wave both open a session, and one of them
 is refused at `claim` and exits having done nothing.
 
 **Set this to `[]` and the lock becomes a no-op, which is right almost everywhere.**
@@ -2564,6 +2569,23 @@ dispatcher again is the retry — a new run starts with nothing parked. It ends 
 naming every parked slice and exits non-zero, because "the run ended" and "the work
 is done" are different things.
 
+It stops the same way when the rest waits for a parked slice, however deep: it is blocked by
+one, it was refused the DB lock that one holds, or it is behind it in the `exclusiveLockLabel`
+group. Such a run used to go on until someone looked. The parked list says what each one holds up:
+
+```
+  nothing can advance — every ticket left is parked, or waits for one that is.
+
+── parked (1) ─────────────────────────────
+  #40  the gates are red
+     /…/repo-ticket-40
+     blocks #41, #42
+```
+
+A session that is still open and waits for that lock does not keep the run going either. It
+stays open in its tab, and the next run goes on with it. As long as something else is running,
+a parked slice can still be taken up again, by a land that moves the base or by you.
+
 ### A session that never comes up
 
 A start has the launcher's window to open its agent: two minutes under `warp()`, one under
@@ -2616,6 +2638,25 @@ itself, so what it said is in its tab, and the report has it only for a command 
 found and under `tmux()`. An agent that ended with 0 or by a signal, and one whose slice
 waits for the DB lock, was relaunched, landed, or said it was done, did come up. So did one
 that was open for longer, however it ended. That sets the count back to zero.
+
+**When it is not the ticket.** Two different tickets whose starts fail one after the other, with
+no session coming up in between, point to the launcher, or to something else that every start
+needs. The run says so once and parks none of them. If the first was parked already, as with
+`--max 1`, that is taken back:
+
+```
+[round 7] no session comes up at all — the starts of #40, #41 failed one after the other, and none came up in between. That is not the tickets, so none is parked for it. Trying one ticket every 2 minutes until one comes up, for 30 minutes:
+    #40: no session has started
+    #41: no session has started
+```
+
+It then tries one ticket per launcher window. A third ticket is among them, because two can each
+be broken in their own way. When a session comes up, tickets start as before, and the failed
+starts count as one for each ticket. A ticket that goes on failing while others come up is
+parked in the end. After 30 minutes without a session (`SLICE_START_OUTAGE_SECONDS` changes
+that; a sleep of the Mac starts them again) the run tries no more. It lands what is still
+running, and ends with that reason, how the last starts failed, and the command that picks it
+up again. A prep that fails counts here as well, except under `manual()`.
 
 Under `manual()`, and when
 a launcher failed and the command was printed for you, nobody may have pasted it yet: the

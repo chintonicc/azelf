@@ -199,9 +199,10 @@ BLOCK needs the code changed, or when a slice that said done needs a follow-up: 
 no longer has a marker and a retried land can start under it. Under `--auto`, editing the
 ticket after a BLOCK does this by itself.
 
-If every open slice is parked and nothing is running, the dispatcher says so and
-stops instead of sleeping in a circle. The run ends with a list of what is parked and
-why, and the command that picks the run up again, and exits non-zero. Every attempt's
+If nothing is running and every open slice is parked, or waits for one that is, the
+dispatcher says so and stops instead of sleeping in a circle. The run ends with a list of
+what is parked and why, what each one holds up, and the command that picks the run up again,
+and exits non-zero. Every attempt's
 review and resolution is kept in `.slice-reviews/`.
 
 **How a run exits.** 0: every ticket landed. 1: work is left (something is parked, the run
@@ -264,6 +265,12 @@ in the report. An agent that ends with an error within 30 seconds counts as well
 it said may be in its tab only. After three such starts in a row the slice is parked: fix what the lines
 name, then `azelf retry <ticket>`. Under `manual()` it is not parked, since nobody may have
 pasted the command yet. A prep that fails counts the same, and is parked under `manual()` too.
+
+**"no session comes up at all"** means that starts fail for different tickets in a row. It is
+the launcher, or something else every start needs, and not the tickets, so none is parked. The
+run tries one ticket at a time until a session comes up, and ends after 30 minutes without one.
+Do not relaunch or retry tickets for it. Look at what the lines under it say and at the
+launcher (is the terminal open, is the hook installed), and tell the user.
 
 **"bun.lock does not match package.json on main — starting nothing new until that is
 repaired."** A commit on the base changed `package.json` and not the lockfile. Slices that have
