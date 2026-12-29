@@ -160,6 +160,11 @@ export function makeConsumer(opts: {
    */
   resolve?: string[];
   review?: string[];
+  /**
+   * The config's `effort.default`. The fake agent then has an `effort(level)`,
+   * which gives `--effort <level>`, and a headless one gets the two words last.
+   */
+  effort?: string;
   /** One landing gate, as `exitCode(gate)`; none when absent. */
   gate?: string[];
   /** The gate's `retries`. */
@@ -273,8 +278,11 @@ export function makeConsumer(opts: {
     )} "$@"\n`,
     { mode: 0o755 },
   );
+  const headlessEffort = opts.effort
+    ? ', ...(o?.effort ? ["--effort", o.effort] : [])'
+    : "";
   const agent =
-    opts.agent || opts.resolve || opts.review
+    opts.agent || opts.resolve || opts.review || opts.effort
       ? `\n  agent: custom({ name: "fake", sessionCommand: ${JSON.stringify(
           opts.agent ?? ["true"],
         )}${
@@ -283,15 +291,16 @@ export function makeConsumer(opts: {
           opts.resolve
             ? `, resolve: (p, o) => [...${JSON.stringify(
                 opts.resolve,
-              )}, p, ...(o?.commands ?? [])]`
+              )}, p, ...(o?.commands ?? [])${headlessEffort}]`
             : ""
         }${
           opts.review
             ? `, review: (p, o) => [...${JSON.stringify(
                 opts.review,
-              )}, p, ...(o?.readDirs ?? [])]`
+              )}, p, ...(o?.readDirs ?? [])${headlessEffort}]`
             : ""
-        } }),`
+        }${opts.effort ? ', effort: (l) => ["--effort", l]' : ""} }),
+  ${opts.effort ? `effort: { default: ${JSON.stringify(opts.effort)} },` : ""}`
       : "";
   // Detached and unreferenced, so a `--once` dispatcher exits while the
   // session it started carries on, as it would in a terminal tab. Its pid is

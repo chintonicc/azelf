@@ -1,6 +1,6 @@
 # The effort level follows the ticket
 
-**Status:** agreed 2026-12-29, nothing built
+**Status:** Phase 1 built 2026-12-29; Phase 2 not built, `choose` is refused until it is
 **Written:** 2026-12-28
 
 Written so it can be picked up cold. Tick the boxes as they land and add the commit hash
@@ -79,18 +79,18 @@ effort: { default: "high", choose: true }
 
 ## Phase 1 — labels, one level up, and the record
 
-- [ ] The option and its checks, `effort(level)` on the agent, the labels.
-- [ ] `slice-session.sh --effort <level>`. It travels like the other flags, through `.slice-flags` for a
+- [x] The option and its checks, `effort(level)` on the agent, the labels.
+- [x] `slice-session.sh --effort <level>`. It travels like the other flags, through `.slice-flags` for a
       launcher whose hook starts the session.
-- [ ] The run says the level and where it comes from when it starts a slice, and `--plan` shows labels.
-- [ ] One level up after a BLOCK, through `azelf relaunch` and after an edited ticket. The same level in
+- [x] The run says the level and where it comes from when it starts a slice, and `--plan` shows labels.
+- [x] One level up after a BLOCK, through `azelf relaunch` and after an edited ticket. The same level in
       the other cases above.
-- [ ] Reviews and the resolver at the default.
-- [ ] The record: one line per landed or parked slice in `.slice-reviews/effort.tsv` of the main checkout.
+- [x] Reviews and the resolver at the default.
+- [x] The record: one line per landed or parked slice in `.slice-reviews/effort.tsv` of the main checkout.
       Date, ticket, level, where it came from, how often it was sent back, minutes, output and newly
       read input tokens of the sessions and of the reviews. The tokens come from the transcripts,
       which azelf reads already (`slice-transcript.ts`); without a transcript the columns are empty.
-- [ ] README, both copies of `agent/commands/azelf.md`, tests.
+- [x] README, both copies of `agent/commands/azelf.md`, tests.
 
 ## Phase 2 — let the model choose
 

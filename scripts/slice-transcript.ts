@@ -1,6 +1,7 @@
 /**
- * Did a session end its turn on an API error? Read from Claude Code's own
- * transcript, the JSONL file it writes per session under `~/.claude/projects/`.
+ * Did a session end its turn on an API error, did someone speak to it, and what
+ * did it use (`tokensIn`)? Read from Claude Code's own transcript, the JSONL file
+ * it writes per session under `~/.claude/projects/`.
  *
  * WHAT SUCH AN ENTRY LOOKS LIKE
  * -----------------------------
@@ -52,7 +53,9 @@ import {
   openSync,
   readFileSync,
   readSync,
+  readdirSync,
 } from "node:fs";
+import { join, sep } from "node:path";
 
 export type ApiError = {
   /** When it was written, in ms since the epoch. */
@@ -211,4 +214,130 @@ export function toldSince(path: string, since: number): boolean {
       return false;
     }
   });
+}
+
+/**
+ * How both of a land's reviews start (`standardsPrompt` and `specPrompt` in
+ * slice-run.ts). It is what tells a review's transcript from the resolver's:
+ * they are `claude -p` runs in the same worktree.
+ */
+export const REVIEW_OPENING = "You are reviewing a diff on ONE axis only";
+
+/** `input` is what was newly read: the cache's hits are not in it. */
+export type Tokens = { output: number; input: number };
+/** Null for what cannot be said: no transcript, or one that cannot be read. */
+export type TicketTokens = { sessions: Tokens | null; reviews: Tokens | null };
+
+type Used = Entry & {
+  entrypoint?: unknown;
+  message?: {
+    id?: unknown;
+    model?: unknown;
+    content?: unknown;
+    usage?: {
+      input_tokens?: number;
+      cache_creation_input_tokens?: number;
+      output_tokens?: number;
+    };
+  };
+};
+
+/**
+ * Every entry of a transcript, to `each`. False when one cannot be read. A last
+ * line without its newline is one being written, and is left out: a session often
+ * still sits at its prompt when its slice lands.
+ */
+function eachEntry(path: string, each: (e: Used) => void): boolean {
+  try {
+    const lines = readFileSync(path, "utf8").split("\n");
+    lines.pop();
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      const e = JSON.parse(line) as Used | null;
+      if (typeof e === "object" && e !== null) each(e);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * What the sessions of one worktree used, and the reviews of it, from `dir`,
+ * where Claude Code keeps the transcripts of everything started there.
+ *
+ * Read on 2026-12-29 in 821 transcripts of slice worktrees. One answer of the model
+ * is several lines, one per block, each with the same `message.id` and the usage
+ * of the whole answer, so an id counts once. A resumed session repeats lines of
+ * the one before in a file of its own, so it counts once over all of them. A
+ * subagent has a file under `<session>/subagents/`, and is part of what the
+ * session used. `entrypoint` is `cli` for a session and `sdk-cli` for `claude -p`.
+ *
+ * The resolver is in neither number: it is a cost of the conflict, not of the
+ * ticket's level.
+ */
+export function tokensIn(dir: string | null): TicketTokens {
+  type Kind = "sessions" | "reviews";
+  const answers = {
+    sessions: new Map<string, Tokens>(),
+    reviews: new Map<string, Tokens>(),
+  };
+  const unreadable = new Set<Kind>();
+  let names: string[] = [];
+  try {
+    names = dir
+      ? readdirSync(dir, { recursive: true, encoding: "utf8" }).filter((f) =>
+          f.endsWith(".jsonl"),
+        )
+      : [];
+  } catch {
+    // No directory: no transcript of either.
+  }
+  for (const name of names.filter((f) => !f.includes(sep))) {
+    const own = new Map<string, Tokens>();
+    let headless = false;
+    let opening: string | null = null;
+    const count = (e: Used) => {
+      if (e.entrypoint === "sdk-cli") headless = true;
+      if (opening === null && e.type === "user") {
+        const said = e.message?.content;
+        opening = Array.isArray(said)
+          ? said.map((c) => String(c?.text ?? "")).join("")
+          : String(said ?? "");
+      }
+      const { id, model, usage } = e.message ?? {};
+      if (e.type !== "assistant" || model === "<synthetic>" || !usage) return;
+      own.set(String(id), {
+        output: usage.output_tokens ?? 0,
+        input:
+          (usage.input_tokens ?? 0) + (usage.cache_creation_input_tokens ?? 0),
+      });
+    };
+    const under = join(name.slice(0, -".jsonl".length), "subagents") + sep;
+    let readable = eachEntry(join(dir as string, name), count);
+    for (const sub of names.filter((f) => f.startsWith(under))) {
+      if (!eachEntry(join(dir as string, sub), count)) readable = false;
+    }
+    const isReview = (opening ?? "").startsWith(REVIEW_OPENING);
+    if (!readable) {
+      // Whose it is may be in the part that could not be read.
+      if (opening === null || isReview) unreadable.add("reviews");
+      if (opening === null || !(isReview || headless)) {
+        unreadable.add("sessions");
+      }
+      continue;
+    }
+    if (headless && !isReview) continue;
+    const into = answers[isReview ? "reviews" : "sessions"];
+    for (const [id, used] of own) into.set(id, used);
+  }
+  const sum = (kind: Kind): Tokens | null => {
+    const all = [...answers[kind].values()];
+    if (unreadable.has(kind) || all.length === 0) return null;
+    return all.reduce((a, b) => ({
+      output: a.output + b.output,
+      input: a.input + b.input,
+    }));
+  };
+  return { sessions: sum("sessions"), reviews: sum("reviews") };
 }

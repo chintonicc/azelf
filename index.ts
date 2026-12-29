@@ -12,7 +12,7 @@
  * the config's types are in `scripts/slice-config-types.ts`.
  */
 
-export type { Agent, Which } from "./scripts/slice-agent";
+export type { Agent, Effort, Which } from "./scripts/slice-agent";
 export { claude, codex, custom } from "./scripts/slice-agent";
 
 export type {

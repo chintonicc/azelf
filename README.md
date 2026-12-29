@@ -31,7 +31,7 @@ session in each, and lands the finished ones — re-running the gates itself, be
 - [CLI reference](#cli-reference)
 - [Configuration reference](#configuration-reference)
 - [The five seams](#the-five-seams)
-  - [Gates](#gates) · [Tracker](#tracker) · [Launcher](#launcher) · [Agent](#agent) · [wrapCommand](#wrapcommand)
+  - [Gates](#gates) · [Tracker](#tracker) · [Launcher](#launcher) · [Agent](#agent) · [Effort per ticket](#effort-per-ticket) · [wrapCommand](#wrapcommand)
 - [Where tickets come from](#where-tickets-come-from)
 - [The exclusive lock](#the-exclusive-lock)
 - [When two slices touch the same file](#when-two-slices-touch-the-same-file)
@@ -612,7 +612,9 @@ follow-up to a slice that already said done:
 It removes what says the slice is finished, ends the session that said done if it is still
 sitting at its prompt, and marks the worktree as a crash does, so the ordinary relaunch
 path opens the session and rewrites `.slice-ticket.md`, which ends with a pointer to the
-finding. What the old session reported is
+finding. With [`effort`](#effort-per-ticket) in the config, a slice that goes back with a
+review's finding gets its next session one level up, and the line says which. What the old
+session reported is
 [kept for the ticket](#a-landed-ticket-carries-the-sessions-report). For a slice parked
 on red gates the finding is what the gate said, the file a slice
 [sent back by the run](#a-clean-rebase-that-turns-a-gate-red) gets too. Else it is
@@ -836,6 +838,7 @@ export default {
 | `tracker` | `Tracker` | where tickets and blocking edges live |
 | `launcher` | `Launcher?` | how a prepped worktree becomes an open session (default `manual()`) |
 | `agent` | `Agent?` | which agent runs sessions and reviews diffs (default `claude()`) |
+| `effort` | `{ default }?` | the effort level of sessions, reviews and the resolver: `low`, `medium`, `high`, `xhigh` or `max`. A label `effort:<level>` changes it for one ticket's sessions. Left out, nobody is passed a level. See [Effort per ticket](#effort-per-ticket) |
 | `wrapCommand` | `string[]?` | command the agent runs inside; `[]` by default |
 | `startPrompt` | `string` | opening instruction for a session; `{n}` is the ticket, `{parent}` the sentence naming `.slice-parent.md` when the worktree has one and nothing otherwise. A prompt without `{parent}` is told the no-spec case: see [Where tickets come from](#where-tickets-come-from) |
 | `startPromptParent` | `string?` | what `{parent}` becomes when the worktree has a `.slice-parent.md`, in your own words or language; `{n}` is the ticket. Left out, azelf's English sentence; empty is refused |
@@ -1609,7 +1612,7 @@ agent: custom({ name: "aider", sessionCommand: ["aider", "--message"] })
 | --- | --- |
 | `claude` | `bin`, `sessionFlags`, `which` |
 | `codex` | `bin`, `sessionFlags`, `headless`, `which` |
-| `custom` | `name`, `sessionCommand`, `review`, `resolve`, `which` |
+| `custom` | `name`, `sessionCommand`, `review`, `resolve`, `effort`, `which` |
 
 An agent has three capabilities and they are not the same one. A **session** is
 interactive: a terminal, an opening instruction, running until it is done. A
@@ -1672,6 +1675,64 @@ the `[a]` option below is never offered.
 A missing agent binary is fatal **before** anything is prepped. The alternative is N
 worktrees each opening a terminal that prints "command not found", which reads as
 "the sessions never came up" and sends you looking at the launcher.
+
+#### Effort per ticket
+
+```ts
+effort: { default: "high" }
+```
+
+Without this, every session runs at the level your own settings or `sessionFlags` give it,
+a typo in the docs like a new tax rule. With it, sessions, reviews and the resolver are
+started at `default`, and a label on the ticket changes the level of its sessions:
+`effort:low`, `effort:medium`, `effort:high`, `effort:xhigh`, `effort:max`. Of two such
+labels the higher one counts. One that names no level counts for nothing. The run says so
+in both cases, and `--plan` shows the level of each ticket that has a label:
+
+```
+      #41  Reword the empty state  [effort low]
+…
+  #41 runs at effort low (label)
+```
+
+- **After a BLOCK, one level up.** A slice that goes back to a session with a review's
+  finding, by `azelf relaunch` or because its ticket was edited, gets `medium` after `low`,
+  `high` after `medium` and `xhigh` after `high`. There it ends, and `max` stays `max`. A
+  label's level is raised too: it was a guess about the ticket, and the BLOCK is a fact.
+- **Otherwise the level stays.** A session started again after a crash, an API error, a wait
+  for the DB lock or red gates gets the level the last one had. It is kept with the
+  worktree, so another dispatcher knows it, and a label changed after the first start does
+  nothing.
+- **Reviews and the resolver never get the ticket's level.** They catch what a lower one
+  lets through.
+- **A session you start yourself** with `./scripts/slice-session.sh 41` gets the kept level,
+  or the ticket's label. `--effort <level>` sets another for that session.
+
+The agent says how a level becomes flags, with `effort(level)`. `claude()` returns
+`--effort <level>`; for a `custom()` agent you write it, and its `review` and `resolve` get
+the level as `effort` in their options. `codex()` has none, and `effort` in the config is
+refused with an agent that has none, as it is beside an `--effort` in `sessionFlags`: take
+that one out. When `CLAUDE_CODE_EFFORT_LEVEL` is set where the run starts, Claude Code
+takes it over the flag, and the run warns about it.
+
+**The record.** Each slice that lands or parks is one line in `.slice-reviews/effort.tsv` of
+the main checkout, so you can see whether a lower level saved anything or only came back
+more often. A slice that parks and lands later has one line, the last.
+
+| column | |
+| --- | --- |
+| `date`, `ticket`, `outcome` | the day it landed or parked, and `landed` or `parked` |
+| `first_level`, `last_level` | the level of its first session, and of its last |
+| `from` | where the first level came from: `default` or `label` |
+| `sent_back` | how many BLOCKs of a review sent it back to a session; red gates do not count |
+| `minutes` | from the start of its first session |
+| `session_output_tokens`, `session_input_tokens` | what its sessions used, their subagents included |
+| `review_output_tokens`, `review_input_tokens` | the same for its reviews |
+
+Input is what was read newly, without what came from the cache. The numbers come from Claude
+Code's transcripts. Where there is none, or one that cannot be read, the column is empty and
+the land goes on. The resolver's tokens are in neither column, and a slice you land by hand
+with `slice-land.sh` gets no line.
 
 ### wrapCommand
 
@@ -2840,6 +2901,7 @@ scripts/
   slice-overlap.ts      which live slices are editing the same files
   slice-launcher.ts     the launcher contract, manual/warp/tmux, autostart probe
   slice-agent.ts        the agent contract, claude/codex/custom
+  slice-effort.ts       which effort level a ticket's sessions get, and the record of what it cost
   slice-preset.ts       stack detection for init
   slice-init.ts         markers, shims, generated files, the rc hook
   *.sh                  the shell half: session, land, push-main, done, commit, lock, format, gates

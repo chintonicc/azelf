@@ -46,10 +46,24 @@
 import { spawnSync } from "node:child_process";
 
 /**
+ * How hard an agent works on something, lowest first. The words are Claude
+ * Code's `--effort`. azelf checks them itself, because Claude Code only warns
+ * about one it does not know and goes on at another level.
+ */
+export const EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
+export type Effort = (typeof EFFORTS)[number];
+export const isEffort = (word: unknown): word is Effort =>
+  EFFORTS.some((e) => e === word);
+
+/**
  * What a headless review may reach beyond the worktree it runs in: the
  * config's `reviewReadDirs`, already absolute. Empty is the worktree alone.
+ *
+ * `effort` is the config's `effort.default`, never the ticket's own level: a
+ * review catches what a lower level lets through. Not there without `effort`
+ * in the config.
  */
-export type ReviewOptions = { readDirs: string[] };
+export type ReviewOptions = { readDirs: string[]; effort?: Effort };
 
 /**
  * What a resolver may run: the config's `resolverCommands`, as command
@@ -57,8 +71,10 @@ export type ReviewOptions = { readDirs: string[] };
  * result afterwards — which is what every resolution was until this existed:
  * on consumer-b the resolver reported "every Python call in this session was
  * refused" and handed back resolutions it had not tested.
+ *
+ * `effort` as in `ReviewOptions`.
  */
-export type ResolveOptions = { commands: string[] };
+export type ResolveOptions = { commands: string[]; effort?: Effort };
 
 export type Agent = {
   /** Short, lowercase, for the shell bridge and error messages. */
@@ -119,6 +135,14 @@ export type Agent = {
    * the prompt still says what the checks are.
    */
   resolve?(prompt: string, opts?: ResolveOptions): string[] | null;
+
+  /**
+   * The flags that run a SESSION at this level: they follow `sessionCommand`,
+   * before the opening instruction. Optional; without it the config's `effort`
+   * is refused. A headless run gets the level in its options instead, because
+   * only the agent knows where in that argv a flag may stand.
+   */
+  effort?(level: Effort): string[];
 };
 
 /** Injected so tests never look for a real binary. */
@@ -181,13 +205,17 @@ export function claude(opts: ClaudeOptions = {}): Agent {
     commands.length
       ? ["--allowedTools", ...commands.map((c) => `Bash(${c}:*)`)]
       : [];
+  const effort = (level: Effort) => ["--effort", level];
+  const at = (level?: Effort) => (level ? effort(level) : []);
   return {
     name: "claude",
     problem: () => (which(bin) ? null : missing("claude", bin)),
     sessionCommand: [bin, ...(opts.sessionFlags ?? [])],
+    effort,
     review: (prompt, o) => [
       bin,
       ...reach(o?.readDirs),
+      ...at(o?.effort),
       "-p",
       "--strict-mcp-config",
       prompt,
@@ -195,6 +223,7 @@ export function claude(opts: ClaudeOptions = {}): Agent {
     resolve: (prompt, o) => [
       bin,
       ...allow(o?.commands),
+      ...at(o?.effort),
       "-p",
       "--strict-mcp-config",
       "--permission-mode",
@@ -267,6 +296,8 @@ export type CustomOptions = {
    * which is a complete answer: the `[a]` option is not offered.
    */
   resolve?: (prompt: string, opts?: ResolveOptions) => string[] | null;
+  /** How a level becomes flags. Left out, the config cannot set `effort`. */
+  effort?: (level: Effort) => string[];
   which?: Which;
 };
 
@@ -285,5 +316,7 @@ export function custom(opts: CustomOptions): Agent {
     // this one optional, and "absent" is what the dispatcher reads to decide
     // whether the `[a]` option exists at all.
     resolve: opts.resolve,
+    // The same: "absent" is what the config check reads.
+    effort: opts.effort,
   };
 }

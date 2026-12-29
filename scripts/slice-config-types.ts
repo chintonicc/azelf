@@ -11,7 +11,7 @@
  * tests/scripts/consumerTypes.test.ts checks it.
  */
 
-import type { Agent } from "./slice-agent";
+import type { Agent, Effort } from "./slice-agent";
 import type { Gate } from "./slice-gates";
 import type { Launcher } from "./slice-launcher";
 import type { Tracker } from "./slice-tracker";
@@ -314,6 +314,28 @@ export type SliceConfig = {
    * bridge — the review half is headless and belongs to the dispatcher.
    */
   agent?: Agent;
+  /**
+   * How hard a session works on its ticket: `low`, `medium`, `high`, `xhigh`
+   * or `max`. Optional; without it every run of the agent starts as it always
+   * did, `effort:` labels mean nothing, and no record is kept.
+   *
+   *   effort: { default: "high" }
+   *
+   * - A label `effort:<level>` on the ticket wins over `default`. With two, the
+   *   higher one counts.
+   * - The level is decided when the slice starts, and kept with its worktree.
+   *   A session that replaces one gets the same level, and one level more when
+   *   a review's BLOCK sent the slice back: up to `xhigh`; `max` stays.
+   * - Reviews and the conflict resolver run at `default`, whatever the ticket's
+   *   level: they catch what a lower one lets through.
+   * - Each slice that lands or is parked is a line in
+   *   `.slice-reviews/effort.tsv`, with its levels and what it used
+   *   (scripts/slice-effort.ts).
+   *
+   * The agent says how a level becomes flags (`effort(level)`); `claude()` does.
+   * Take an `--effort` out of `sessionFlags`: the two together are refused.
+   */
+  effort?: { default: Effort };
   /**
    * A command the agent's own command is run INSIDE, or `[]` — the default.
    *

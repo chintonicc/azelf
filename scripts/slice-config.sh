@@ -32,6 +32,8 @@
 #   SLICE_INSTALL_TIMEOUT_MINUTES (the limit of one install; `0` is none)
 #   SLICE_AFTER_LAND[] (slice-land.sh's last step; empty when none)
 #   SLICE_HAS_AT_COMMIT_GATES (`1` when a gate is `atCommit`, else empty)
+#   SLICE_EFFORT_DEFAULT (empty without `effort`; with it there is also
+#     slice_effort_flags <level>, which sets SLICE_EFFORT_FLAGS[])
 #
 # The tracker's METHODS are not exported — they are functions, like the gates.
 # The four slice_tracker_* helpers each spawn bun once and ask the loader to

@@ -94,6 +94,7 @@ import {
   branchFor,
   config,
   configPath,
+  defaultEffort,
   installTimeoutMinutes,
   isTicketId,
   launcher as configuredLauncher,
@@ -102,10 +103,25 @@ import {
   ref,
   repoRoot,
   reviewReadDirs,
+  terminalSafe,
   ticketFromBranch,
   tracker,
   worktreeFor,
 } from "./slice-config";
+// The effort level of a ticket's sessions, and the record of what each cost.
+import {
+  type Kept,
+  type Row,
+  addRow,
+  decideEffort,
+  effortRow,
+  effortWords,
+  freshlyKept,
+  raisedAfter,
+  readKept,
+  whence,
+  writeKept,
+} from "./slice-effort";
 // The gates themselves are in slice.config.ts too, as three shapes from
 // slice-gates.ts; this file only runs them. See that file for the read-only
 // contract every gate is held to.
@@ -212,8 +228,15 @@ import {
   parentFromBody,
   ticketText,
 } from "./slice-tracker";
-// Whether a session's transcript ends on an API error, and what identifies one.
-import { type ApiError, endedOnApiError, toldSince } from "./slice-transcript";
+// Whether a session's transcript ends on an API error, and what identifies one,
+// and what the sessions and reviews of a slice used.
+import {
+  type ApiError,
+  REVIEW_OPENING,
+  endedOnApiError,
+  tokensIn,
+  toldSince,
+} from "./slice-transcript";
 // Which azelf this is, read again every round: see the version check below.
 import { installedVersion, ownRoot } from "./slice-version";
 
@@ -468,6 +491,8 @@ type Ticket = {
   ready: boolean;
   /** The subset of `foreignBlockers` that carry `humanLabel`. */
   foreignHuman: TicketId[];
+  /** What its `effort:` labels say, as last read. Empty without `effort`. */
+  effort: string[];
 };
 
 /**
@@ -618,6 +643,9 @@ function readyUnder(
   );
 }
 
+const effortOn = (meta: TicketInfo): string[] =>
+  defaultEffort ? effortWords(meta.labels).map(terminalSafe) : [];
+
 const isHumanTicket = (meta: TicketInfo): boolean =>
   config.humanLabel !== undefined && meta.labels.includes(config.humanLabel);
 
@@ -683,6 +711,7 @@ function planTicket(
     exclusive: lockLabel !== undefined && meta.labels.includes(lockLabel),
     human,
     ready: meta.labels.includes(config.readyLabel),
+    effort: effortOn(meta),
     // Read only to say what the wait is for. One that cannot be read holds
     // all the same: it is still an open blocker.
     foreignHuman: foreignBlockers.filter((b) => {
@@ -1222,10 +1251,15 @@ function printTree(tickets: Ticket[]): number {
       const done = t.open ? "" : "  ✓ closed";
       const label = t.exclusive ? `  [${config.exclusiveLockLabel}]` : "";
       const human = t.human && t.open ? "  [waiting on a human]" : "";
+      let effort = "";
+      if (defaultEffort && t.effort.length) {
+        const { level, odd } = decideEffort(t.effort, defaultEffort);
+        effort = `  [effort ${level}${odd ? `: ${odd}` : ""}]`;
+      }
       console.log(
         `      ${ref(t.id)}  ${
           t.title
-        }${label}${human}${blockers}${foreign}${done}`,
+        }${label}${human}${effort}${blockers}${foreign}${done}`,
       );
     }
   }
@@ -2372,6 +2406,7 @@ function readAgain(t: Ticket): void {
   const meta = tracker.get(t.id);
   t.open = meta.state === "open";
   t.ready = meta.labels.includes(config.readyLabel);
+  t.effort = effortOn(meta);
 }
 
 // ─── paused: a ticket whose ready label was taken off ─────────────────────
@@ -3255,6 +3290,125 @@ function removeHalfPrepped(n: TicketId): void {
 const launcherProblem = configuredLauncher.problem();
 const launcher: Launcher = launcherProblem ? manual() : configuredLauncher;
 
+/** The `effort:` labels of a ticket of this run. */
+const effortLabels = (n: TicketId): string[] =>
+  tickets.find((t) => t.id === n)?.effort ?? [];
+
+/**
+ * The effort level the next session of this ticket runs at, or null without
+ * `effort` in the config. What is kept with the worktree, so a session that
+ * replaces one gets the same level from any dispatcher; without that, what the
+ * labels say now.
+ */
+function effortOf(n: TicketId): Kept | null {
+  if (!defaultEffort) return null;
+  return (
+    (hasWorktree(n) ? readKept(worktreeFor(n)) : null) ??
+    freshlyKept(decideEffort(effortLabels(n), defaultEffort))
+  );
+}
+
+/** Keep that level from now on, and say which one it is and why. */
+function startAtEffort(n: TicketId): void {
+  const effort = effortOf(n);
+  if (!effort || !defaultEffort) return;
+  const wt = worktreeFor(n);
+  const before = readKept(wt);
+  const odd = before ? null : decideEffort(effortLabels(n), defaultEffort).odd;
+  console.log(
+    `  ${ref(n)} runs at effort ${effort.level} (${whence(effort)})${
+      odd ? ` — ${odd}` : ""
+    }`,
+  );
+  if (!before) keepEffort(n, effort);
+}
+
+function keepEffort(n: TicketId, effort: Kept): void {
+  try {
+    writeKept(worktreeFor(n), effort);
+  } catch (e) {
+    console.log(
+      `  could not keep the effort level of ${ref(
+        n,
+      )}, so a session that replaces this one goes by the labels again: ${errorLine(
+        e,
+      )}`,
+    );
+  }
+}
+
+/**
+ * One level up for the session that gets this slice back after a BLOCK, and a
+ * sentence that says so. `block` is the review's attempt, whose first line is its
+ * number and time: it raises the level once, however often `azelf relaunch` runs
+ * before the session starts.
+ *
+ * `azelf relaunch` is a process of its own, without a plan, so the labels of a
+ * slice that has no level yet are read from the tracker here.
+ *
+ * The flags parked for the hook are corrected too, or a session started by hand
+ * in that worktree would read the old level from them.
+ */
+function raiseEffort(n: TicketId, block: string): string {
+  if (!defaultEffort) return "";
+  const wt = worktreeFor(n);
+  let was = readKept(wt);
+  if (!was) {
+    let words: string[] = [];
+    try {
+      words = effortWords(tracker.get(n).labels);
+    } catch {
+      // The default then, as for a ticket without a label.
+    }
+    was = freshlyKept(decideEffort(words, defaultEffort));
+  }
+  const now = raisedAfter(was, firstLine(block));
+  keepEffort(n, now);
+  const parkedFlags = join(wt, ".slice-flags");
+  try {
+    const flags = readFileSync(parkedFlags, "utf8");
+    writeFileSync(
+      parkedFlags,
+      flags.replace(/^--effort .*$/m, `--effort ${now.level}`),
+    );
+  } catch {
+    // Not a launcher that parks them.
+  }
+  return ` Its next session runs at effort ${now.level} (${whence(now)}).`;
+}
+
+/** The record of what each level cost: see slice-effort.ts. */
+const EFFORT_RECORD = join(".slice-reviews", "effort.tsv");
+
+/** This slice's line, or null without `effort`. Never throws: a land is waiting. */
+function effortLine(n: TicketId, outcome: Row["outcome"]): Row | null {
+  if (!defaultEffort) return null;
+  const wt = worktreeFor(n);
+  let used = { sessions: null, reviews: null } as ReturnType<typeof tokensIn>;
+  try {
+    used = tokensIn(transcriptDir(wt));
+  } catch {
+    // Empty columns.
+  }
+  return effortRow(n, outcome, wt, used);
+}
+
+function recordEffort(line: Row | null, finishing = false): void {
+  if (!line) return;
+  try {
+    addRow(join(repoRoot, EFFORT_RECORD), line, finishing);
+  } catch (e) {
+    console.log(
+      `  could not note ${ref(line.ticket)} in ${EFFORT_RECORD}: ${errorLine(
+        e,
+      )}`,
+    );
+  }
+}
+
+/** For the options of a review or a resolver: never the ticket's own level. */
+const atDefaultEffort = defaultEffort ? { effort: defaultEffort } : {};
+
 /**
  * Every launcher runs the ordinary `slice-session.sh <n> <flags>`: prep
  * already happened, so it reuses the worktree and goes almost straight to
@@ -3266,10 +3420,14 @@ const launcher: Launcher = launcherProblem ? manual() : configuredLauncher;
  * the plan said it runs because you named it, and the session's own label
  * check would otherwise refuse it at every prep.
  */
-const flagsFor = (n: TicketId): string[] => [
-  ...sessionFlags,
-  ...(unlabelled.includes(n) ? ["--named"] : []),
-];
+const flagsFor = (n: TicketId): string[] => {
+  const effort = effortOf(n);
+  return [
+    ...sessionFlags,
+    ...(unlabelled.includes(n) ? ["--named"] : []),
+    ...(effort ? ["--effort", effort.level] : []),
+  ];
+};
 const sessionFor = (n: TicketId): Session => ({
   id: n,
   ref: ref(n),
@@ -3581,6 +3739,7 @@ function askAgents(
   const calls = asks.flatMap((a, at) => {
     const argv = agent.review(argSafe(a.prompt), {
       readDirs: a.readDirs ?? [],
+      ...atDefaultEffort,
     });
     return argv ? [{ at, what: a.what, argv }] : [];
   });
@@ -3657,7 +3816,7 @@ function standardsPrompt(
   diff: string,
   gates?: GateRun,
 ): string {
-  return `You are reviewing a diff on ONE axis only: does it follow this repo's coding standards?
+  return `${REVIEW_OPENING}: does it follow this repo's coding standards?
 
 Read CLAUDE.md and any standards docs in the repo for the documented rules — a documented repo rule ALWAYS overrides the generic baseline below, and where the repo endorses something the baseline would flag, stay quiet.
 
@@ -3826,7 +3985,7 @@ function specPrompt(
   diff: string,
   context: SpecContext = {},
 ): string {
-  return `You are reviewing a diff on ONE axis only: does it faithfully implement the spec below?
+  return `${REVIEW_OPENING}: does it faithfully implement the spec below?
 
 Report only:
  (a) requirements the spec asked for that are MISSING or partial;
@@ -5695,7 +5854,7 @@ function resolveStops(t: Ticket, conflicted: string[]): boolean {
           replaying.ok ? replaying.out.trim() : "",
         ),
       ),
-      { commands: resolverCommands },
+      { commands: resolverCommands, ...atDefaultEffort },
     );
     if (!argv) return give("the agent declined the headless run");
     const { out } = run(argv, {
@@ -5921,6 +6080,7 @@ function renumber(t: Ticket, clashes: NumberClash[]): boolean {
   }
   const argv = argvFor(argSafe(renumberPrompt(t, clashes, editable)), {
     commands: resolverCommands,
+    ...atDefaultEffort,
   });
   if (!argv) return give("the agent declined the headless run");
   out = run(argv, {
@@ -6033,6 +6193,7 @@ function repairResolution(t: Ticket, failure: string): boolean {
 
   const argv = argvFor(argSafe(repairPrompt(t, editable, failure)), {
     commands: resolverCommands,
+    ...atDefaultEffort,
   });
   if (!argv) return give("the agent declined the headless run");
   out = run(argv, {
@@ -6435,6 +6596,8 @@ function markForRelaunch(id: TicketId): {
   source: string | null;
   /** It is what the gates said, not a review's finding. */
   gates: boolean;
+  /** After a BLOCK, the level of the next session, as a sentence; else empty. */
+  effort: string;
   ended: number | null;
   stuck: boolean;
 } {
@@ -6468,6 +6631,7 @@ function markForRelaunch(id: TicketId): {
       )}'s last session, so its ticket closes without it: ${errorLine(e)}`,
     );
   }
+  const effort = block && !gates ? raiseEffort(id, block) : "";
   writeFileSync(join(wt, INTERRUPTED_MARKER), `${RELAUNCH_MARK}\n`);
   dropLandBase(id);
   rmSync(ready, { force: true });
@@ -6485,6 +6649,7 @@ function markForRelaunch(id: TicketId): {
         : join(REVIEW_DIR, `ticket-${id}.md`)
       : null,
     gates,
+    effort,
     ended,
     stuck,
   };
@@ -6527,9 +6692,9 @@ function isParked(id: TicketId): boolean {
       console.log(
         `  ${ref(
           id,
-        )}: the ticket was edited since the BLOCK — sending it back to a session with the finding.${endedSaid(
-          r,
-        )}`,
+        )}: the ticket was edited since the BLOCK — sending it back to a session with the finding.${
+          r.effort
+        }${endedSaid(r)}`,
       );
     } else {
       console.log(`  ${due.line}`);
@@ -7594,6 +7759,8 @@ function tryLand(t: Ticket, opts: { force?: boolean } = {}): boolean {
     const landingAdded = addedFiles(t.id);
     // The slice is rebased, so this is where its commits start.
     const landedFrom = baseHead();
+    // Before the land too: what it is read from goes with the worktree.
+    const used = effortLine(t.id, "landed");
     // `--end-session` in every mode: ending its agent after the removal is
     // what lets the tab close. slice-land.sh ends only a session that DECLARED
     // done, and without --auto that declaration is the person running
@@ -7640,6 +7807,7 @@ function tryLand(t: Ticket, opts: { force?: boolean } = {}): boolean {
       );
     }
     if (status === LAND_AFTER_FAILED) afterLandFailed(t.id);
+    recordEffort(used);
     landedFiles.set(t.id, landing);
     landedAdded.set(t.id, landingAdded);
     closePending.set(t.id, { said: false });
@@ -7811,6 +7979,7 @@ function park(
   // tries again goes back through `tryLand`, whose next park reads it.
   retriesSpent.delete(t.id);
   parked.set(t.id, record);
+  recordEffort(effortLine(t.id, "parked"));
   return false;
 }
 
@@ -8635,7 +8804,7 @@ if (flag("--relaunch")) {
         : r.source
           ? `, but without ${said}: git does not ignore ${LAST_BLOCK_DIR}/ in its worktree (run azelf init in the main checkout). It is in ${r.source}`
           : " — its last review gave no BLOCK to pass on"
-    }.${endedSaid(r)}`,
+    }.${r.effort}${endedSaid(r)}`,
   );
   const holder = liveClaim(id);
   console.log(
@@ -9375,6 +9544,17 @@ if (!agent.review("probe")) {
 } else {
   console.log(`  agent: ${agent.name}`);
 }
+if (defaultEffort) {
+  console.log(
+    `  effort: ${defaultEffort}, also for reviews and the resolver; a label effort:<level> on a ticket wins, and a BLOCK raises it one level. Each slice is a line in ${EFFORT_RECORD}.`,
+  );
+  // Claude Code takes it over the flag, for every session and review.
+  if (process.env.CLAUDE_CODE_EFFORT_LEVEL) {
+    console.log(
+      `  ⚠ CLAUDE_CODE_EFFORT_LEVEL=${process.env.CLAUDE_CODE_EFFORT_LEVEL} is set in this environment, and Claude Code takes it over --effort: unset it, or the levels above change nothing.`,
+    );
+  }
+}
 if (config.wrapCommand?.length) {
   console.log(`  wrapCommand: ${config.wrapCommand.join(" ")}`);
 }
@@ -9573,6 +9753,7 @@ for (const file of readdirSync(commonDir())) {
   console.log(
     `\n  ${ref(id)}: its land was interrupted after the push — finishing it …`,
   );
+  const used = effortLine(id, "landed");
   const { ok, status } = run(["./scripts/slice-land.sh", id, "--end-session"], {
     inherit: true,
     allowFail: true,
@@ -9581,6 +9762,7 @@ for (const file of readdirSync(commonDir())) {
   // first round stops before landing anything else.
   const finished = ok || status === LAND_AFTER_FAILED;
   if (status === LAND_AFTER_FAILED) afterLandFailed(id);
+  if (finished) recordEffort(used, true);
   // No record left means the ticket closed. A record and a zero exit means the
   // close failed, and the dispatcher's own retry takes it from there. A
   // non-zero exit is a refusal (origin lacks what the record says landed): the
@@ -10263,6 +10445,7 @@ try {
           { inherit: true, allowFail: true },
         );
         if (ok) {
+          startAtEffort(t.id);
           prepped.push(t.id);
           continue;
         }

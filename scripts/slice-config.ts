@@ -48,8 +48,15 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
-import { type Agent, claude } from "./slice-agent";
+import { type Agent, EFFORTS, claude, isEffort } from "./slice-agent";
 import type { SliceConfig, TabTitleInfo } from "./slice-config-types";
+import {
+  decideEffort,
+  effortWords,
+  freshlyKept,
+  readKept,
+  writeKept,
+} from "./slice-effort";
 import { azelfFiles } from "./slice-files";
 import { installFor } from "./slice-install";
 import { type Launcher, manual } from "./slice-launcher";
@@ -408,6 +415,47 @@ function validate(c: SliceConfig): SliceConfig {
       );
     }
   }
+  if (c.effort !== undefined) {
+    const e: unknown = c.effort;
+    const levels = EFFORTS.join(", ");
+    if (typeof e !== "object" || e === null || !("default" in e)) {
+      bad(
+        `effort must be { default: <level> }, one of ${levels} — left out, sessions start as they always did`,
+      );
+    }
+    const { default: level, ...more } = c.effort as Record<string, unknown>;
+    if (!isEffort(level)) {
+      bad(
+        `effort.default is ${JSON.stringify(
+          level,
+        )}, which is no level — it must be one of ${levels}`,
+      );
+    }
+    if ("choose" in more) {
+      bad(
+        "effort.choose is not built yet: no model chooses a level — take it out, and label a ticket effort:<level> instead",
+      );
+    }
+    const a = c.agent ?? claude();
+    if (typeof a.effort !== "function") {
+      bad(
+        `effort is set, but the agent ${a.name} has no effort(level), so azelf cannot tell it one — take effort out, or give the agent effort: (level) => [its flags]`,
+      );
+    }
+    if (a.sessionCommand.some((w) => /^--effort(=|$)/.test(w))) {
+      bad(
+        "effort and an --effort in the agent's sessionFlags both set the level of a session — take --effort out of sessionFlags, and make it effort.default",
+      );
+    }
+    for (const l of EFFORTS) {
+      const flags: unknown = a.effort?.(l);
+      if (!Array.isArray(flags) || flags.some((w) => typeof w !== "string")) {
+        bad(
+          "agent.effort must return an array of strings, the flags of a level",
+        );
+      }
+    }
+  }
   if (
     c.tabTitle !== undefined &&
     c.tabTitle !== false &&
@@ -647,6 +695,9 @@ export const quietAfterMinutes: number = config.quietAfterMinutes ?? 30;
 /** Minutes one run of the install step may take, or 10; 0 is no limit. */
 export const installTimeoutMinutes: number = config.installTimeoutMinutes ?? 10;
 
+/** What a ticket without an `effort:` label runs at, or null without `effort`. */
+export const defaultEffort = config.effort?.default ?? null;
+
 /** Is this argument a ticket id, by the tracker's own definition? */
 export const isTicketId = (s: string): boolean =>
   new RegExp(tracker.idPattern).test(s);
@@ -746,6 +797,20 @@ export function shellAssignments(): string {
     // block, because it is the prep that knows the other worktrees.
     `SLICE_PORTS_FROM=${shq(String(config.ports?.from ?? ""))}`,
     `SLICE_PORTS_SIZE=${shq(String(config.ports?.size ?? 10))}`,
+    // Empty without `effort`, and then the function is not there either. A
+    // function, because the agent alone knows the flags of a level.
+    `SLICE_EFFORT_DEFAULT=${shq(defaultEffort ?? "")}`,
+    ...(defaultEffort
+      ? [
+          `slice_effort_flags() { case "$1" in ${EFFORTS.map(
+            (l) =>
+              `${l}) ${shArray(
+                "SLICE_EFFORT_FLAGS",
+                agent.effort?.(l) ?? [],
+              )};;`,
+          ).join(" ")} *) return 1;; esac; }`,
+        ]
+      : []),
   ].join("\n");
 }
 
@@ -761,13 +826,15 @@ export function shellAssignments(): string {
  *   parent <id>         the same for the ticket its body names under
  *                       `## Parent`; nothing, exit 0, when it names none
  *   tab-title <id>      the terminal tab's title, one line; empty when off
+ *   effort <id>         the level its session runs at, for one that a person
+ *                       starts by hand; decided and kept when nothing is yet
  *   close <id> <text>   close it, with that comment
  */
 function trackerCli(args: string[]): never {
   const [verb, id, ...rest] = args;
   const usage = (): never => {
     console.error(
-      "usage: slice-config.ts --tracker get|open-blockers|brief|parent|refs|tab-title <id> | close <id> <comment>",
+      "usage: slice-config.ts --tracker get|open-blockers|brief|parent|refs|tab-title|effort <id> | close <id> <comment>",
     );
     process.exit(64);
   };
@@ -846,6 +913,18 @@ function trackerCli(args: string[]): never {
             }),
           ),
         );
+        break;
+      }
+      case "effort": {
+        if (!defaultEffort) break;
+        const wt = worktreeFor(id);
+        let kept = readKept(wt);
+        if (!kept) {
+          const words = effortWords(tracker.get(id).labels);
+          kept = freshlyKept(decideEffort(words, defaultEffort));
+          writeKept(wt, kept);
+        }
+        console.log(kept.level);
         break;
       }
       case "close": {

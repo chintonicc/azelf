@@ -152,3 +152,38 @@ export const jsonl = (...lines: object[]): string =>
 /** A session cut off at `at`, and idle since. */
 export const cutOff = (at: number): string =>
   jsonl(line.answer(at - 1000, "Now the"), line.slept(at), ...line.idle(at));
+
+/**
+ * A whole transcript for `tokensIn`: how it was started, what it was first told,
+ * and per answer its id, the output tokens, the input it read newly and what
+ * came from the cache. Two lines per answer, as Claude Code writes one per block.
+ */
+export function usedTranscript(
+  entrypoint: "cli" | "sdk-cli",
+  opening: string,
+  answers: [id: string, output: number, input: number, cached: number][],
+): string {
+  const at = Date.parse("2026-12-28T19:35:00.000Z");
+  return jsonl(
+    { type: "mode", mode: "normal", sessionId: SESSION },
+    { ...line.user(at, opening), entrypoint },
+    ...answers.flatMap(([id, output, input, cached]) => {
+      const said = answer(at, "Done.");
+      const entry = {
+        ...said,
+        entrypoint,
+        message: {
+          ...said.message,
+          id,
+          usage: {
+            input_tokens: 2,
+            cache_creation_input_tokens: input - 2,
+            cache_read_input_tokens: cached,
+            output_tokens: output,
+          },
+        },
+      };
+      return [entry, entry];
+    }),
+  );
+}

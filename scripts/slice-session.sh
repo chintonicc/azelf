@@ -61,10 +61,11 @@ autostart=true
 self_land=false
 named=false
 provision=false
+effort=""
 ticket=""
 
 usage() {
-  echo "usage: ${AZELF_INVOKED_AS:-$0} <ticket-id> [--no-start] [--prep-only] [--self-land] [--provision]" >&2
+  echo "usage: ${AZELF_INVOKED_AS:-$0} <ticket-id> [--no-start] [--prep-only] [--self-land] [--effort <level>] [--provision]" >&2
   exit 64
 }
 
@@ -101,6 +102,16 @@ while [[ $# -gt 0 ]]; do
     # a ticket carrying humanLabel is refused with it all the same. Not in
     # the usage line, like --dispatched.
     --named) named=true; shift ;;
+    # The level the agent works at, under `effort` in slice.config.ts. From
+    # slice-run.ts, which decides it; started by hand without it, the session
+    # gets the level kept with the worktree, or the ticket's own.
+    --effort)
+      effort="${2:-}"
+      case "$effort" in
+        low | medium | high | xhigh | max) shift 2 ;;
+        *) echo "--effort takes low, medium, high, xhigh or max" >&2; usage ;;
+      esac
+      ;;
     # `azelf provision`: bring an existing worktree back to what a prep leaves,
     # and stop. For one re-added by hand with `git worktree add`, which has
     # none of the provisionCopy files, no node_modules and no ticket brief; on
@@ -695,6 +706,7 @@ if $prep_only; then
     if $self_land; then echo "--self-land" >>"$flags_file"; fi
     if $named; then echo "--named" >>"$flags_file"; fi
     if ! $autostart; then echo "--no-start" >>"$flags_file"; fi
+    if [[ -n "$effort" ]]; then echo "--effort $effort" >>"$flags_file"; fi
   else
     rm -f "$flags_file"
   fi
@@ -714,6 +726,7 @@ if [[ -f "$flags_file" ]]; then
     case "$parked" in
       --self-land) self_land=true ;;
       --no-start) autostart=false ;;
+      "--effort "*) if [[ -z "$effort" ]]; then effort="${parked#--effort }"; fi ;;
     esac
   done <"$flags_file"
 fi
@@ -913,6 +926,30 @@ if [[ ${#SLICE_AGENT_SESSION_CMD[@]} -eq 0 ]]; then
   exit 1
 fi
 
+# The level's flags, which the agent names (slice_effort_flags, from the bridge).
+# Without `effort` in the config there are none, whatever was asked for: a run
+# that started before it was taken out still passes a level.
+#
+# Nobody passed one when a person starts the session by hand: then it is the one
+# kept with the worktree, or what the ticket's label says. A tracker that cannot
+# answer costs the label, not the session.
+#
+# The start time is for the record (slice-effort.ts): the first session's, so it
+# is written once, in the worktree's git dir like azelf-base above.
+SLICE_EFFORT_FLAGS=()
+if [[ -n "${SLICE_EFFORT_DEFAULT:-}" ]]; then
+  if [[ -z "$effort" ]]; then
+    effort=$(bun "$SLICE_AZELF_DIR/scripts/slice-config.ts" --tracker effort "$ticket") || effort=""
+  fi
+  if ! slice_effort_flags "${effort:=$SLICE_EFFORT_DEFAULT}"; then
+    effort="$SLICE_EFFORT_DEFAULT"
+    slice_effort_flags "$effort"
+  fi
+  echo "   effort: $effort"
+  first_start="$(git rev-parse --path-format=absolute --git-path azelf-first-start)"
+  if [[ ! -s "$first_start" ]]; then date +%s >"$first_start" || true; fi
+fi
+
 launch() {
   if $autostart; then "$@" "$start_prompt"; else "$@"; fi
 }
@@ -954,7 +991,8 @@ fi
 
 agent_status=0
 launch ${SLICE_WRAP_COMMAND[@]+"${SLICE_WRAP_COMMAND[@]}"} \
-  "${SLICE_AGENT_SESSION_CMD[@]}" || agent_status=$?
+  "${SLICE_AGENT_SESSION_CMD[@]}" \
+  ${SLICE_EFFORT_FLAGS[@]+"${SLICE_EFFORT_FLAGS[@]}"} || agent_status=$?
 
 # ─── Closing the tab ────────────────────────────────────────────────────
 #
