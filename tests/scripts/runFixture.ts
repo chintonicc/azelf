@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { processStart } from "@/scripts/slice-lock";
 import { afterEach } from "vitest";
+import { WAIT_LIMIT_MS } from "../limits";
 import {
   type Consumer,
   type Dispatcher,
@@ -39,6 +40,36 @@ export function endAfterEach(forget: () => void): void {
     sessions.length = 0;
     forget();
   });
+}
+
+/** The last round whose own line, `[round 7] 1 running · …`, is out. */
+const lastRound = (d: Dispatcher) =>
+  Math.max(
+    0,
+    ...[...d.output().matchAll(/^\[round (\d+)\] \d+ running/gm)].map((m) =>
+      Number(m[1]),
+    ),
+  );
+
+/**
+ * Waits until the run is `n` rounds further. By the number of the round and not by
+ * its lines: a round prints several, and one that lands may not print its own.
+ * The round it is in now counts as the first, so only `n - 1` are whole ones.
+ */
+export async function moreRounds(d: Dispatcher, n: number): Promise<void> {
+  const want = lastRound(d) + n;
+  let over = false;
+  d.exited.then(() => {
+    over = true;
+  });
+  const end = Date.now() + WAIT_LIMIT_MS;
+  while (lastRound(d) < want) {
+    if (over) throw new Error(`exited before round ${want}:\n${d.output()}`);
+    if (Date.now() > end) {
+      throw new Error(`timed out waiting for round ${want}:\n${d.output()}`);
+    }
+    await new Promise((r) => setTimeout(r, 100));
+  }
 }
 
 /**

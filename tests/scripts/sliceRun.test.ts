@@ -33,7 +33,7 @@ import {
   startAzelf,
   startDispatcher,
 } from "./fixture";
-import { claimOf, endAfterEach, sessions } from "./runFixture";
+import { claimOf, endAfterEach, moreRounds, sessions } from "./runFixture";
 
 /**
  * The run itself: it lands what is done, says what it does, and ends or goes on
@@ -171,7 +171,7 @@ describe("what the run log says after a land", () => {
 
     // 41 was cut after 40 landed, so it contains a.txt's commit already.
     commitIn(c.wt(41), "a.txt", "a\nb\n", "feat: more a");
-    await d.until(/(\[round \d+\] 1 running[\s\S]*){4}/);
+    await moreRounds(d, 3);
     expect(d.output()).not.toContain("editing the same files");
   });
 
@@ -471,7 +471,7 @@ describe("azelf changing under a running dispatcher", () => {
       "azelf changed under this run: a3899a5 → 6383445. This dispatcher is still running a3899a5; the sessions and lands it starts run 6383445 from now on. Restart it (the same command) when nothing is landing.";
     await d.until(CHANGED);
     // Three more rounds, each of which reads the version again.
-    await d.until(/6383445 from now on[\s\S]*(\[round \d+\][\s\S]*){3}/);
+    await moreRounds(d, 3);
 
     expect(d.output().split(CHANGED).length - 1).toBe(1);
   });
@@ -508,7 +508,8 @@ describe("a config edited under a running dispatcher", () => {
     const said = () => (d?.output() ?? "").match(CHANGED)?.length ?? 0;
 
     touch(1);
-    await d.until(/after this run started[\s\S]*(\[round \d+\][\s\S]*){3}/);
+    await d.until("after this run started");
+    await moreRounds(d, 3);
     expect(said()).toBe(1);
 
     touch(2);
@@ -675,10 +676,7 @@ describe("a tracker that stops answering", () => {
     c.trackerDown(true);
     await d.until("couldn't read #40");
     writeFileSync(clock.path, "3600000");
-    const round = Number(
-      d.output().match(/\[round (\d+)\](?!.*\[round)/s)?.[1],
-    );
-    await d.until(`[round ${round + 3}]`);
+    await moreRounds(d, 3);
     expect(d.output()).not.toContain("the dispatcher stopped");
 
     // Awake for the half hour, in steps that are no sleep: it still ends.
@@ -799,7 +797,6 @@ describe("the run says when the Mac sleeps", () => {
   const BATTERY_LINE = "on battery: closing the lid puts this Mac to sleep";
   const ASLEEP = "this Mac was asleep";
   const count = (part: string) => (d?.output() ?? "").split(part).length - 1;
-  const rounds = () => (d?.output().match(/\[round \d+\]/g) ?? []).length;
   const waitFor = async (what: string, ok: () => boolean) => {
     const end = Date.now() + WAIT_LIMIT_MS;
     while (!ok()) {
@@ -809,11 +806,8 @@ describe("the run says when the Mac sleeps", () => {
       await new Promise((r) => setTimeout(r, 100));
     }
   };
-  /** Two more round lines than now: the state has been read again since. */
-  const twoMoreRounds = () => {
-    const now = rounds();
-    return waitFor("two more rounds", () => rounds() >= now + 2);
-  };
+  /** The state has been read again since. */
+  const twoMoreRounds = () => moreRounds(d as Dispatcher, 2);
   const running = (power: string) => {
     c = makeConsumer({ worktrees: [40], remote: true, agent: ["true"] });
     sessions.push(fakeSession(c, 40));

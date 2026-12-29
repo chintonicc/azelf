@@ -19,6 +19,7 @@ import {
   azelfRetry,
   endAfterEach,
   holdClaim,
+  moreRounds,
   sessions,
 } from "./runFixture";
 
@@ -53,13 +54,9 @@ describe("a parked slice", () => {
   };
 
   const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  /** `text` at least `n` times, then at least `rounds` more round lines. */
-  const seen = (text: string, n: number, rounds = 0) =>
-    new RegExp(
-      `(${esc(text)}[\\s\\S]*){${n}}${"\\[round \\d+\\][\\s\\S]*".repeat(
-        rounds,
-      )}`,
-    );
+  /** `text` at least `n` times. */
+  const seen = (text: string, n: number) =>
+    new RegExp(`(${esc(text)}[\\s\\S]*){${n}}`);
   const count = (out: string, text: string) => out.split(text).length - 1;
 
   const RED = "✗ #40 did not land — the gates are red";
@@ -136,7 +133,8 @@ git status --porcelain > ../status-seen`;
     await d.until(
       "parked (non-interactive) — retried when its branch moves, or now with: azelf retry 40; sent back to a session when the ticket is edited, or now with: azelf relaunch 40",
     );
-    await d.until(seen("parked (non-interactive)", 1, 3));
+    await d.until(seen("parked (non-interactive)", 1));
+    await moreRounds(d, 3);
     // An unchanged ticket is not reviewed again.
     expect(seenFile("events")).toBe("gate\nreview\nreview\n");
     // The ✗ line names the way back, and the review file right under it.
@@ -214,7 +212,7 @@ case "$1" in *CORRECTED*) echo "VERDICT: PASS" ;; *) echo "VERDICT: BLOCK" ;; es
     await d.until("sent back to a session when the ticket is edited");
 
     c.setTicket("40", { unreadable: true });
-    await d.until(seen("[round", 3));
+    await moreRounds(d, 3);
     expect(d.output()).not.toContain("the ticket was edited since the BLOCK");
   });
 
@@ -311,7 +309,8 @@ case "$1" in *CORRECTED*) echo "VERDICT: PASS" ;; *) echo "VERDICT: BLOCK" ;; es
     expect(r.code).toBe(0);
     await d.until("#40: retry requested — retrying the land.");
     // Consumed: parked again, and three round lines later no third attempt.
-    await d.until(seen(RED, 2, 3));
+    await d.until(seen(RED, 2));
+    await moreRounds(d, 3);
     expect(count(d.output(), RED)).toBe(2);
     expect(existsSync(join(c.wt(40), ".slice-retry"))).toBe(false);
 
@@ -359,7 +358,8 @@ case "$1" in *CORRECTED*) echo "VERDICT: PASS" ;; *) echo "VERDICT: BLOCK" ;; es
     );
 
     commitIn(fx.main, "m1.txt", "1\n", "main: 1");
-    await d.until(seen(CI_DOWN, 1, 3));
+    await d.until(seen(CI_DOWN, 1));
+    await moreRounds(d, 3);
     expect(d.output()).not.toContain("retrying (automatic retry");
     expect(d.output()).not.toContain("the gates are red");
     expect(count(d.output(), CI_DOWN)).toBe(1);
@@ -414,7 +414,8 @@ case "$1" in *CORRECTED*) echo "VERDICT: PASS" ;; *) echo "VERDICT: BLOCK" ;; es
     sessions.push(fakeSession(c, 41));
     d = startDispatcher(c, ["--auto", "-y", "--interval", "1", "40", "41"]);
     await d.until(RED);
-    await d.until(seen(RED, 1, 3));
+    await d.until(seen(RED, 1));
+    await moreRounds(d, 3);
 
     expect(d.output()).not.toContain("starting #40");
     expect(d.output()).not.toContain("prepping #40");
@@ -434,7 +435,8 @@ case "$1" in *CORRECTED*) echo "VERDICT: PASS" ;; *) echo "VERDICT: BLOCK" ;; es
       "parked (non-interactive) — retried when its branch moves, or now with: azelf retry 40",
     );
     commitIn(c.main, "m3.txt", "3\n", "main: 3");
-    await d.until(seen("staying parked", 1, 3));
+    await d.until(seen("staying parked", 1));
+    await moreRounds(d, 3);
 
     expect(d.output()).toContain(
       "main moved, and #40 has had its 2 automatic retries at this branch head — staying parked.",

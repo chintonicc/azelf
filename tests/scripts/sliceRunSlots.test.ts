@@ -16,7 +16,13 @@ import {
   sh,
   startDispatcher,
 } from "./fixture";
-import { claimOf, endAfterEach, holdClaim, sessions } from "./runFixture";
+import {
+  claimOf,
+  endAfterEach,
+  holdClaim,
+  moreRounds,
+  sessions,
+} from "./runFixture";
 
 /**
  * Who goes first: a free slot, the claim on a ticket, and the land reservation.
@@ -281,7 +287,7 @@ describe("the land reservation", () => {
     try {
       d = startDispatcher(fx, ["--auto", "-y", "--interval", "1", "40", "41"]);
       await d.until(WAITS);
-      await d.until(/waits for[\s\S]*\[round \d+\][\s\S]*\[round \d+\]/);
+      await moreRounds(d, 2);
       expect(d.output().split(WAITS).length - 1).toBe(1);
       expect(existsSync(join(fx.root, "gates"))).toBe(false);
       expect(git(fx.main, "log", "-1", "--format=%s")).toBe("init");

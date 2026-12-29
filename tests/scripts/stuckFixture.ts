@@ -41,11 +41,6 @@ export const landed = (fx: Consumer) =>
     .filter((l) => l.startsWith("feat: "))
     .sort();
 
-export const moreRounds = async (d: Dispatcher, n: number) => {
-  const want = count(d, " running · ") + n;
-  await d.until(new RegExp(`( running · [\\s\\S]*){${want}}`));
-};
-
 /** #n is done, and waits for its land. */
 export const done = (fx: Consumer, n: number) => {
   commitIn(fx.wt(n), `a${n}.txt`, "a\n", `feat: ${n}`);

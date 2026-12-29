@@ -1,14 +1,14 @@
 import { existsSync } from "node:fs";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { fakeSession, makeConsumer } from "./fixture";
-import { endAfterEach, sessions } from "./runFixture";
+import { fakeSession, makeConsumer, sleepingClock } from "./fixture";
+import { endAfterEach, moreRounds, sessions } from "./runFixture";
 import {
   breakLaunches,
   count,
   done,
   landed,
   make,
-  moreRounds,
   start,
 } from "./stuckFixture";
 
@@ -110,6 +110,27 @@ describe("a launcher that fails for every ticket", () => {
     );
     expect(count(d, "trying no more")).toBe(1);
     expect(out).not.toContain("── parked");
+  });
+
+  it("starts the time again after a sleep during a prep that fails", async () => {
+    // The third prep sleeps for an hour. By then it is known that none comes up.
+    // From the fifth on they go through.
+    const fx = make({
+      configExtra: `install: ${JSON.stringify([
+        "bash",
+        "-c",
+        "echo x >> ../preps; n=$(grep -c x ../preps); [ $n != 3 ] || echo 3600000 > ../slept-ms; [ $n -gt 4 ]",
+      ])},`,
+    });
+    const d = start(fx, ["--max", "2", "40", "41"], {
+      ...sleepingClock(fx).env,
+      SLICE_SLEEP_GAP_SECONDS: "600",
+    });
+
+    expect(await d.exited, d.output()).toBe(0);
+    expect(count(d, NONE)).toBe(1);
+    expect(existsSync(join(fx.root, "slept-ms"))).toBe(true);
+    expect(landed(fx)).toEqual(["feat: 40", "feat: 41"]);
   });
 
   it("does not keep the others back when it is two tickets that fail", async () => {

@@ -29,7 +29,7 @@ import {
   shResult,
   startDispatcher,
 } from "./fixture";
-import { endAfterEach, sessions } from "./runFixture";
+import { endAfterEach, moreRounds, sessions } from "./runFixture";
 
 /**
  * What the run makes of a session: finished, quiet, crashed, not started yet,
@@ -195,7 +195,7 @@ describe("a quiet session", () => {
     expect(d.output()).toMatch(
       /#40 has been quiet for 10 min — no changed file, no commit since \d\d:\d\d\n {2}its session may have stopped \(the Mac slept, an API error\), be waiting at its prompt, or still be thinking: look at its tab/,
     );
-    await d.until(/(\[round \d+\][^\n]*\n[\s\S]*){3}/);
+    await moreRounds(d, 2);
     expect(d.output().match(/has been quiet for/g)?.length).toBe(1);
 
     writeFileSync(join(c.wt(40), "b.txt"), "b\n");
@@ -400,9 +400,7 @@ describe("a session that crashed", () => {
       );
       // Past the launcher's 5s grace, so only the pid check keeps it running.
       await new Promise((r) => setTimeout(r, 6_000));
-      const rounds = () => d?.output().match(/\[round \d+\] 1 running/g) ?? [];
-      const seen = rounds().length;
-      await waitFor("two more rounds", () => rounds().length >= seen + 2);
+      await moreRounds(d, 2);
 
       expect(d.output()).not.toContain("ended without clearing");
       expect(existsSync(join(fx.wt(40), ".slice-live"))).toBe(true);

@@ -24,7 +24,7 @@ import {
   sh,
   startDispatcher,
 } from "./fixture";
-import { endAfterEach, sessions } from "./runFixture";
+import { endAfterEach, moreRounds, sessions } from "./runFixture";
 import { jsonl, line } from "./transcripts";
 
 /**
@@ -205,9 +205,7 @@ describe("a session waiting on a lock that frees", () => {
     sh(fx.main, "./scripts/azelf hold 40 --why 'I am working in it'");
     sh(fx.wt(44), "./scripts/db-lock.sh release");
     await d.until("DB lock free");
-    const rounds = () => d?.output().match(/\[round \d+\]/g)?.length ?? 0;
-    const seen = rounds();
-    await waitFor("four more rounds", () => rounds() >= seen + 4);
+    await moreRounds(d, 4);
 
     expect(d.output()).not.toContain("ending its session");
     expect(idling()).toBe(true);
@@ -229,11 +227,6 @@ describe("a session waiting on a lock that frees", () => {
       "-c",
       '[ -e ../first ] && grep -qx starting "$(git rev-parse --git-path azelf-start)" || exit 0; echo x >> ../installs; until [ -e ../go ]; do sleep 0.1; done',
     ])},`;
-    const rounds = () => d?.output().match(/\[round \d+\]/g)?.length ?? 0;
-    const moreRounds = async (n: number) => {
-      const seen = rounds();
-      await waitFor(`${n} more rounds`, () => rounds() >= seen + n);
-    };
     const count = (text: string) => (d?.output() ?? "").split(text).length - 1;
     const landed = (fx: Consumer) =>
       waitFor(
@@ -255,7 +248,7 @@ describe("a session waiting on a lock that frees", () => {
       sh(fx.wt(44), "./scripts/db-lock.sh release");
       await d.until(ENDING);
       await waitFor("the install", () => existsSync(join(fx.root, "installs")));
-      await moreRounds(6);
+      await moreRounds(d, 6);
       // The marker is what keeps the first session's commit from landing if
       // this start fails.
       expect(existsSync(join(fx.wt(40), ".slice-lock-wait"))).toBe(true);
@@ -292,7 +285,7 @@ describe("a session waiting on a lock that frees", () => {
       sh(fx.wt(44), "./scripts/db-lock.sh claim");
       fx.setTicket("41", { ready: true });
       await d.until(/DB lock free[\s\S]*DB lock held by:/);
-      await moreRounds(6);
+      await moreRounds(d, 6);
 
       const since = d
         .output()
@@ -379,9 +372,7 @@ ${real}`,
     it("is left alone when a person answered it, and named once", async () => {
       await handedOver((at) => line.user(at, "Take option B, and go on"));
       await d?.until(/#40 waits on the DB lock|ending its session/);
-      const rounds = () => d?.output().match(/\[round \d+\]/g)?.length ?? 0;
-      const seen = rounds();
-      await waitFor("four more rounds", () => rounds() >= seen + 4);
+      await moreRounds(d as Dispatcher, 4);
 
       expect(d?.output()).not.toContain("ending its session");
       expect(idling()).toBe(true);
@@ -422,9 +413,7 @@ ${real}`,
     await d.until(WAITING);
     sh(fx.wt(44), "./scripts/db-lock.sh release");
     await d.until("DB lock free");
-    const rounds = () => d?.output().match(/\[round \d+\]/g)?.length ?? 0;
-    const seen = rounds();
-    await waitFor("four more rounds", () => rounds() >= seen + 4);
+    await moreRounds(d, 4);
 
     expect(d.output()).not.toContain("ending its session");
     expect(idling()).toBe(true);
@@ -440,9 +429,7 @@ ${real}`,
     const TOLD =
       "#40 waits on the DB lock, which is free now — tell its session to go on, or end it and it is started again";
     await d.until(TOLD);
-    const rounds = () => d?.output().match(/\[round \d+\]/g)?.length ?? 0;
-    const seen = rounds();
-    await waitFor("four more rounds", () => rounds() >= seen + 4);
+    await moreRounds(d, 4);
 
     expect(d.output().split(TOLD).length - 1).toBe(1);
     expect(d.output()).not.toContain("ending its session");
@@ -484,15 +471,6 @@ describe("a slice that waits on a held DB lock", () => {
     [...(d?.output() ?? "").matchAll(/\[round \d+\] (\d+ running .*)/g)].map(
       (m) => m[1] as string,
     );
-  const moreRounds = async (n: number) => {
-    const want = roundLines().length + n;
-    const end = Date.now() + WAIT_LIMIT_MS;
-    while (roundLines().length < want) {
-      if (Date.now() > end)
-        throw new Error(`timed out waiting for ${n} rounds`);
-      await new Promise((r) => setTimeout(r, 100));
-    }
-  };
 
   it("lets the holder that was sent back start in the only slot, and is started after its land", async () => {
     // Round 1 lands #40, so #42 gets the slot while #41 is still done. Then
@@ -560,7 +538,7 @@ describe("a slice that waits on a held DB lock", () => {
       await d.until("DB lock free");
       // Two sessions in one slot: #41 is not ended for it, and #42 waits.
       await d.until("2 running · 1 queued · 0 blocked · 3 open");
-      await moreRounds(6);
+      await moreRounds(d, 6);
       expect(d.output()).not.toContain("starting #42");
     });
   }
@@ -571,7 +549,7 @@ describe("a slice that waits on a held DB lock", () => {
     sh(fx.wt(44), CLAIM);
     d = startDispatcher(fx, [...ONE_SLOT, "--interval", "1", "40", "41"]);
     await d.until("waiting for it: #40 — relaunched when it frees");
-    await moreRounds(6);
+    await moreRounds(d, 6);
     expect(d.output()).not.toContain("starting #41");
     expect(roundLines().at(-1)).toMatch(/^1 running · 1 queued · /);
 

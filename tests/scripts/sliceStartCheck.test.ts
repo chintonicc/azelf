@@ -13,7 +13,7 @@ import {
   startAzelf,
   startDispatcher,
 } from "./fixture";
-import { endAfterEach } from "./runFixture";
+import { endAfterEach, moreRounds } from "./runFixture";
 import {
   CHECK,
   CONFIG,
@@ -302,10 +302,7 @@ describe("a ticket startCheck refuses, in a run", () => {
     await d.until("#41 is paused");
     await d.until("1 running · 1 blocked · 1 paused · 2 open");
     const before = askedAbout(c).length;
-    const rounds = times("[round ");
-    while (times("[round ") < rounds + 3) {
-      await new Promise((r) => setTimeout(r, 200));
-    }
+    await moreRounds(d, 3);
     expect(askedAbout(c)).toHaveLength(before);
   });
 

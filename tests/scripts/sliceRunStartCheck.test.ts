@@ -9,7 +9,7 @@ import {
   sleepingClock,
   startDispatcher,
 } from "./fixture";
-import { endAfterEach } from "./runFixture";
+import { endAfterEach, moreRounds } from "./runFixture";
 import {
   CONFIG,
   NEEDS,
@@ -41,11 +41,6 @@ const failsFirst = (n: number) =>
 
 describe("a startCheck that fails, with nothing else to do", () => {
   const GOES_ON = "0 running · 0 blocked · 1 startCheck failing · 0 open";
-  /** Waits until `n` more rounds have been said. */
-  const rounds = async (n: number) => {
-    const last = d?.output().match(/\[round (\d+)\](?!.*\[round)/s)?.[1];
-    await d?.until(`[round ${Number(last) + n}]`);
-  };
 
   it("for a moment: the tickets start at the next answer, after a land too, and all land", async () => {
     c = makeConsumer({
@@ -93,7 +88,7 @@ describe("a startCheck that fails, with nothing else to do", () => {
     });
     await d.until(GOES_ON);
     writeFileSync(clock.path, String(28 * 60_000));
-    await rounds(3);
+    await moreRounds(d, 3);
     expect(d.output()).not.toContain("nothing can advance");
     writeFileSync(clock.path, String(31 * 60_000));
 
@@ -118,7 +113,7 @@ describe("a startCheck that fails, with nothing else to do", () => {
     });
     await d.until(GOES_ON);
     writeFileSync(clock.path, "3600000");
-    await rounds(3);
+    await moreRounds(d, 3);
     expect(d.output()).not.toContain("nothing can advance");
 
     refuse(c, "41", NEEDS);
@@ -154,7 +149,7 @@ describe("a startCheck that fails, with nothing else to do", () => {
     }
     sh(c.wt(40), "./scripts/slice-done.sh");
     await d.until(GOES_ON);
-    await rounds(2);
+    await moreRounds(d, 2);
     expect(d.output()).not.toContain("nothing can advance");
   });
 
@@ -166,7 +161,7 @@ describe("a startCheck that fails, with nothing else to do", () => {
     await d.until(
       "0 running · 0 blocked · 1 waiting on startCheck · 1 startCheck failing · 0 open",
     );
-    await rounds(2);
+    await moreRounds(d, 2);
     expect(d.output()).not.toContain("nothing can advance");
 
     refuse(c, "42", NEEDS);

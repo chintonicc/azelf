@@ -21,7 +21,7 @@ import {
   ownedBy,
   startDispatcher,
 } from "./fixture";
-import { endAfterEach, sessions } from "./runFixture";
+import { endAfterEach, moreRounds, sessions } from "./runFixture";
 
 /**
  * Under --auto, commits with a clean tree and no session read as a finished ticket.
@@ -52,13 +52,8 @@ async function until(what: string, ok: () => boolean) {
   }
 }
 
-/** Every round says its line, so that `rounds` can count them. */
+/** Every round says its line, so that `moreRounds` can count them. */
 const HEARTBEAT = { SLICE_HEARTBEAT_SECONDS: "0" };
-async function rounds(more: number) {
-  const seen = () => d?.output().match(/\[round \d+\] \d+ running/g) ?? [];
-  const before = seen().length;
-  await until(`${more} more rounds`, () => seen().length >= before + more);
-}
 
 /** A person starts #40 in a terminal of their own. */
 function byHand(fx: Consumer): ChildProcess {
@@ -192,7 +187,7 @@ until [ -e ../go ]; do sleep 0.1; done; ${PART(2)}; ./scripts/slice-done.sh`,
       existsSync(join(fx.root, "committed")),
     );
     expect(existsSync(join(fx.wt(40), ".slice-ready-to-land"))).toBe(false);
-    await rounds(3);
+    await moreRounds(d, 3);
     expect(isLive(fx, s)).toBe(true);
     expect(subjects(fx)).not.toContain("feat: part 1");
     expect(subjects(fx, "ticket/40")).toContain("feat: part 1");
@@ -211,7 +206,7 @@ until [ -e ../go ]; do sleep 0.1; done; ${PART(2)}; ./scripts/slice-done.sh`,
     d = startDispatcher(fx, [...ARGS, "--max", "2", "40", "41"], {
       env: HEARTBEAT,
     });
-    await rounds(3);
+    await moreRounds(d, 3);
 
     expect(d.output()).not.toContain("landing #40");
     expect(existsSync(join(fx.root, "gate"))).toBe(false);

@@ -20,7 +20,7 @@ import {
   push,
   subjects,
 } from "./lockfileFixture";
-import { endAfterEach, sessions } from "./runFixture";
+import { endAfterEach, moreRounds, sessions } from "./runFixture";
 
 /** The base has it all the same: see `baseStale` in slice-run.ts. */
 let d: Dispatcher | undefined;
@@ -78,15 +78,12 @@ describe("a base whose lockfile does not match", () => {
       sessions.push(fakeSession(fx, 40));
       d = startDispatcher(fx, [...ARGS, "--max", "3", "40", "41", "42"]);
       await d.until(HELD());
-      const rounds = Number(
-        d.output().match(/\[round (\d+)\](?!.*\[round)/s)?.[1],
-      );
-      await d.until(`[round ${rounds + 1}]`);
+      await moreRounds(d, 1);
 
       // A commit that changes neither file says nothing new.
       writeFileSync(join(fx.main, "other.txt"), "x\n");
       push(fx, "chore: other");
-      await d.until(`[round ${rounds + 4}]`);
+      await moreRounds(d, 3);
       expect(count(d.output(), "does not match package.json on main")).toBe(1);
 
       sh(fx.main, "bun install");

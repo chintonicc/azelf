@@ -2,7 +2,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { azelfCli, commitIn, fakeSession, git, sh } from "./fixture";
-import { azelfRetry, endAfterEach, sessions } from "./runFixture";
+import { azelfRetry, endAfterEach, moreRounds, sessions } from "./runFixture";
 import {
   WORKS,
   breakLaunches,
@@ -10,7 +10,6 @@ import {
   done,
   landed,
   make,
-  moreRounds,
   start,
 } from "./stuckFixture";
 
@@ -112,7 +111,7 @@ describe("a run with nothing left but parked tickets and what they block", () =>
   });
 });
 
-describe("a ticket of the exclusiveLockLabel group parked on its start", () => {
+describe("a parked ticket of the exclusiveLockLabel group", () => {
   const labelled = (opts: Parameters<typeof make>[0] = {}) => {
     const fx = make({
       lockPaths: ["db"],
@@ -162,6 +161,40 @@ describe("a ticket of the exclusiveLockLabel group parked on its start", () => {
     expect(d.output()).toContain(
       "\n     has the [db] slot, and #41 waits for it\n",
     );
+  });
+
+  /** #40's sessions do `first` and leave, which parks it after the second. */
+  const leaves = (first: string) =>
+    labelled({
+      agent: [
+        "bash",
+        "-c",
+        `[ \${PWD##*-} != 40 ] || { ${first}; exit 0; }; ${WORKS}`,
+        "agent",
+      ],
+    });
+  const LEFT =
+    "#40 is not started again — its session ended twice in a row without finishing";
+
+  it("leaves the slot to the next one when its sessions left without doing anything", async () => {
+    const fx = leaves("true");
+    const d = start(fx, ["40", "41"]);
+
+    expect(await d.exited).toBe(1);
+    const out = d.output();
+    expect(out).toContain(LEFT);
+    expect(out.indexOf("starting #41"), out).toBeGreaterThan(out.indexOf(LEFT));
+    expect(landed(fx)).toEqual(["feat: 41"]);
+  });
+
+  it("keeps the slot when its sessions left something uncommitted", async () => {
+    const fx = leaves("echo half > half.txt");
+    const d = start(fx, ["40", "41"]);
+
+    expect(await d.exited).toBe(1);
+    expect(d.output()).toContain(LEFT);
+    expect(d.output()).not.toContain("starting #41");
+    expect(d.output()).toContain(BEHIND_PARKED);
   });
 });
 

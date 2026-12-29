@@ -2190,6 +2190,16 @@ function lookForSleep(): void {
 }
 
 /**
+ * How long it is since `since`, for a limit that a sleep starts again: from the
+ * wake, when there was one after it. It looks for the sleep itself, because the
+ * caller may have come from something long that nothing looked during.
+ */
+function awakeSince(since: number): number {
+  lookForSleep();
+  return Date.now() - Math.max(since, wokeAt);
+}
+
+/**
  * Is this slice to be started again because an API error cut its session off?
  * The session to end and the error, or null.
  *
@@ -2218,13 +2228,8 @@ function cutOffToRestart(
   if (!error?.passing) return null;
   const at = lastActivity(t.id);
   if (at === null) return null;
-  const last = Math.max(
-    at,
-    error.at,
-    lastSubagentWrite(error.transcript),
-    wokeAt,
-  );
-  if (Date.now() - last < CUT_OFF_WAIT_MS) return null;
+  const last = Math.max(at, error.at, lastSubagentWrite(error.transcript));
+  if (awakeSince(last) < CUT_OFF_WAIT_MS) return null;
   const wt = worktreeFor(t.id);
   if (holdOf(repoRoot, wt) || handWork(wt)) return null;
   const pid = liveSession(t.id);
@@ -2559,9 +2564,8 @@ const startCheckOutageMs =
  * the wake often finds no network yet.
  */
 function awaitsStartCheck(): boolean {
-  lookForSleep();
   return [...failingSince.values()].some(
-    (since) => Date.now() - Math.max(since, wokeAt) < startCheckOutageMs,
+    (since) => awakeSince(since) < startCheckOutageMs,
   );
 }
 
@@ -3309,8 +3313,7 @@ function noteUnreadable(
   failed: { id: TicketId; error: string }[],
   allFailed: boolean,
 ): string | null {
-  lookForSleep();
-  outageSince = allFailed ? Math.max(outageSince ?? Date.now(), wokeAt) : null;
+  outageSince = allFailed ? outageSince ?? Date.now() : null;
   if (failed.length === 0) {
     if (unreadableRounds > 0) {
       console.log(
@@ -3341,7 +3344,7 @@ function noteUnreadable(
     );
     unreadableSaidAt = Date.now();
   }
-  if (outageSince !== null && Date.now() - outageSince >= trackerOutageMs) {
+  if (outageSince !== null && awakeSince(outageSince) >= trackerOutageMs) {
     return `${tracker.name} has not answered for ${duration(trackerOutageMs)}`;
   }
   return null;
@@ -3506,9 +3509,10 @@ function waitingOn(
  * migration is not on the base branch yet. A land removes the worktree and
  * closes the ticket, which is what frees the slot.
  *
- * Not one that is parked because no session came up in it, with no commit and a
- * clean tree. Nothing was done in it, and the others of the group would wait for it
- * until someone looked. One with work in it keeps the slot.
+ * Not one that is parked because no session came up in it, or because its sessions
+ * left without finishing, with no commit and a clean tree. Nothing was done in it,
+ * and the others of the group would wait for it until someone looked. One with work
+ * in it keeps the slot.
  *
  * Two can have a worktree, when one was prepped by hand or before the label was
  * set, or is taken up again after such a park. The first in the list has the slot
@@ -3532,12 +3536,17 @@ const exclusiveInFlight = (tickets: Ticket[]): Ticket | undefined => {
   return holder;
 };
 
-/** Parked on its start, with nothing in its worktree that a session did. */
-const parkedUnworked = (n: TicketId): boolean =>
-  parked.get(n)?.kind === "start" &&
-  !occupied(n) &&
-  commitsAhead(n) === 0 &&
-  isClean(n);
+/** Parked before there was anything to land, and no session did anything in it. */
+const parkedUnworked = (n: TicketId): boolean => {
+  const kind = parked.get(n)?.kind;
+  return (
+    kind !== undefined &&
+    startsAgain(kind) &&
+    !occupied(n) &&
+    commitsAhead(n) === 0 &&
+    isClean(n)
+  );
+};
 
 // ─── disk ─────────────────────────────────────────────────────────────────
 
@@ -3987,8 +3996,7 @@ const noneComesUp = (): boolean => failedInARow.size >= 2;
 
 /** Has that lasted too long? A sleep starts the time again: nothing was tried in it. */
 const startsGivenUp = (): boolean =>
-  noneComesUp() &&
-  Date.now() - Math.max(failingStartsSince, wokeAt) >= startOutageMs;
+  noneComesUp() && awakeSince(failingStartsSince) >= startOutageMs;
 
 /**
  * Is it time for the next try? One per window of the launcher: a launch has its
@@ -4144,7 +4152,6 @@ function cameUp(n: TicketId): boolean {
  * (`noneComesUp`), which is asked once every start of the round has been read.
  */
 function noteStarts(tickets: Ticket[]): void {
-  lookForSleep();
   for (const id of failedInARow.keys()) {
     if (!tickets.some((t) => t.id === id && t.open)) failedInARow.delete(id);
   }
@@ -10498,8 +10505,7 @@ function loadPlan(
         .split("\n")[0]
         ?.replace(/ failed:$/, "");
       const line = `tracker unreachable: ${said} (${errorLine(e)})`;
-      lookForSleep();
-      const waited = Date.now() - Math.max(since, wokeAt);
+      const waited = awakeSince(since);
       if (!assumeYes || waited >= trackerOutageMs) {
         console.error(`\n  ✗ ${line}`);
         process.exit(75);
@@ -11421,7 +11427,8 @@ try {
       lastLockBlock = "";
     }
     wakeLockWaiters(tickets, holder);
-    // The land above may have been slept through.
+    // The land above may have been slept through. Every limit looks for itself
+    // (`awakeSince`), but one that is asked hours later would take that for the wake.
     lookForSleep();
     restartCutOff(tickets);
     noteStarts(tickets);

@@ -38,6 +38,7 @@ import {
   startDispatcher,
   startScript,
 } from "./fixture";
+import { moreRounds } from "./runFixture";
 
 /**
  * Steering a run that is going, from another process. On consumer-b the only
@@ -184,14 +185,6 @@ const started = (d: Dispatcher) =>
   [...d.output().matchAll(/^ {2}prepping #(\d+)/gm)].map((m) => m[1]);
 const count = (d: Dispatcher, text: string) =>
   d.output().split(text).length - 1;
-const rounds = (d: Dispatcher) =>
-  d.output().match(/^\[round \d+\] \d+ running/gm)?.length ?? 0;
-const moreRounds = async (d: Dispatcher, n: number) => {
-  const want = rounds(d) + n;
-  await d.until(
-    new RegExp(`(^\\[round \\d+\\] \\d+ running[\\s\\S]*?){${want}}`, "m"),
-  );
-};
 const commit = (cwd: string, file: string) => {
   writeFileSync(join(cwd, file), `${file}\n`);
   git(cwd, "add", file);

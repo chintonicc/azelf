@@ -21,6 +21,7 @@ import {
   sleepingClock,
   startDispatcher,
 } from "./fixture";
+import { moreRounds } from "./runFixture";
 import { LIMIT, SLEPT, cutOff, jsonl, line } from "./transcripts";
 
 /**
@@ -50,12 +51,6 @@ const waitFor = async (what: string, ok: () => boolean) => {
     }
     await new Promise((r) => setTimeout(r, 100));
   }
-};
-const rounds = () =>
-  d?.output().match(/\[round \d+\] \d+ running/g)?.length ?? 0;
-const moreRounds = async (n: number) => {
-  const seen = rounds();
-  await waitFor(`${n} more rounds`, () => rounds() >= seen + n);
 };
 const transcripts = () =>
   join(
@@ -140,7 +135,7 @@ exec bash -c 'while :; do sleep 1; done' ${tag}`;
     run(AUTO);
     await d?.until("(3 of 3 in this run)");
     await d?.until(/#40 has been quiet for 10 min/);
-    await moreRounds(3);
+    await moreRounds(d as Dispatcher, 3);
 
     const out = d?.output() ?? "";
     expect(out.match(new RegExp(CUT, "g"))).toHaveLength(3);
@@ -240,7 +235,7 @@ describe("a session that stopped on an API error, and is left alone or not", () 
       },
     });
     await d.until("landing #41");
-    await moreRounds(3);
+    await moreRounds(d as Dispatcher, 3);
     expect(existsSync(clock.path)).toBe(true);
     expect(d.output()).not.toMatch(CUT);
     expect(s.alive()).toBe(true);
@@ -346,7 +341,7 @@ describe("a session that stopped on an API error, and is left alone or not", () 
     const s = setup();
     run(AUTO);
     await d?.until("[round 1]");
-    await moreRounds(3);
+    await moreRounds(d as Dispatcher, 3);
 
     expect(d?.output()).not.toMatch(CUT);
     expect(s.alive()).toBe(true);
@@ -373,7 +368,7 @@ describe("a session that stopped on an API error, and is left alone or not", () 
     const leftAlone = async (s: ReturnType<typeof cutOne>) => {
       run(AUTO);
       await d?.until("has been quiet for 10 min");
-      await moreRounds(3);
+      await moreRounds(d as Dispatcher, 3);
 
       expect(d?.output()).toMatch(
         new RegExp(
@@ -433,7 +428,7 @@ describe("a session that stopped on an API error, and is left alone or not", () 
         /#40: its session stopped at \d\d:\d\d on an error a new session would run into as well: /,
       );
       s.old(join(transcripts(), "s.jsonl"), 10);
-      await moreRounds(3);
+      await moreRounds(d as Dispatcher, 3);
 
       const out = d?.output() ?? "";
       expect(out.split(`run into as well: ${text}\n`)).toHaveLength(2);
@@ -446,7 +441,7 @@ describe("a session that stopped on an API error, and is left alone or not", () 
     const s = cutOne({ consumer: { configExtra: "quietAfterMinutes: 1," } });
     run([]);
     await d?.until("has been quiet for 10 min");
-    await moreRounds(3);
+    await moreRounds(d as Dispatcher, 3);
 
     const out = d?.output() ?? "";
     expect(out).toMatch(
