@@ -26,12 +26,13 @@ import {
  */
 const LOCK_PATH = "supabase/migrations";
 
+/** In English, for the test that reads what git itself said. */
 const commit = (cwd: string, msg: string, ...paths: string[]) =>
   shResult(
     cwd,
-    `./scripts/session-commit.sh -y -m ${JSON.stringify(msg)} ${paths
-      .map((p) => JSON.stringify(p))
-      .join(" ")}`,
+    `LANGUAGE=en ./scripts/session-commit.sh -y -m ${JSON.stringify(
+      msg,
+    )} ${paths.map((p) => JSON.stringify(p)).join(" ")}`,
   );
 
 describe("session-commit.sh under an exclusive path", () => {
