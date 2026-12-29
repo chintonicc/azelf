@@ -166,8 +166,11 @@ agent_open=false
 failed_by="failed"
 # The end of the agent's error output, where it is not in $said_dir.
 said=""
-# The seconds after which an agent that ends with an error had come up.
-readonly UP_AFTER=30
+# The seconds after which an agent that ends with an error had come up. A variable
+# so a test can make it short.
+readonly UP_AFTER="${SLICE_UP_AFTER_SECONDS:-30}"
+# From the launch until the agent has ended with 0. See `mark_unfinished`.
+unfinished=false
 claimed=false
 worktree_path=""
 # Until the config has named the worktree, it is the directory every launcher
@@ -233,6 +236,34 @@ errors_back() {
   tee_pid=""
 }
 
+# .slice-interrupted says that what is in this worktree is not a finished ticket:
+# without it, --auto lands a slice that has commits, a clean tree and no session
+# (`autoFinished` in slice-run.ts). One that is there stays, since its first line
+# says more: `relaunch`, or the pid of a session that handed its slice over.
+mark_interrupted() { # <first line>
+  if [[ -d "$worktree_path" && ! -e "$worktree_path/.slice-interrupted" ]]; then
+    printf '%s\n' "$1" 2>/dev/null >"$worktree_path/.slice-interrupted" || true
+  fi
+}
+# For an agent that did not end with 0, whenever that was: a crash, a kill, Ctrl-C,
+# a closed tab. The last two end this script as well, so it is done on its way out
+# and not after the launch. Its shell can also outlive the agent, and then
+# .slice-live goes in good order and says nothing of the crash.
+#
+# Not for an end that azelf caused, nor after the session was done. It has given
+# .slice-live away then: slice-done.sh and `azelf relaunch` delete it, a new session
+# writes its own, and a land removes the worktree. One that waits for the DB lock
+# has .slice-lock-wait, which keeps the slice from landing too.
+#
+# No command is run here, for the reason `record_start` gives.
+mark_unfinished() {
+  local live=""
+  if [[ -f "$live_marker" ]]; then read -r live 2>/dev/null <"$live_marker" || true; fi
+  if [[ "$live" == "$$" && ! -e "$worktree_path/.slice-lock-wait" ]]; then
+    mark_interrupted "$$"
+  fi
+}
+
 # The code can be 0 for a start that failed: bash 3.2 has forgotten it here
 # after an unbound variable. That the agent was not open is what counts.
 on_exit() {
@@ -246,6 +277,8 @@ on_exit() {
     tail -n 15 "$said_dir/said" >"$_slice_common/azelf-prep-$ticket" 2>/dev/null || true
   fi
   if [[ -n "$said_dir" ]]; then rm -rf "$said_dir"; fi
+  # Before .slice-live goes: a round between the two would see neither.
+  if $unfinished; then mark_unfinished; fi
   if $claimed; then remove_own_live_marker; fi
 }
 trap on_exit EXIT
@@ -555,6 +588,13 @@ fi
 if ! $claimed && ! $provision; then
   claim_slice
 fi
+# No agent has been open here since this prep, so commits that are on the branch
+# are not a finished ticket: the worktree was removed in the middle of one, or the
+# branch came from origin. Deleted right before the agent opens, so a start that
+# fails and a tab that never opens leave it. Not for a provision, which starts
+# nothing: a person who repairs a slice by hand gets the worktree back with it, and
+# their commits land.
+if ! $provision; then mark_interrupted prep; fi
 
 # ─── Provision ───────────────────────────────────────────────────────────
 # git worktree add never populates gitignored files (.env, node_modules) —
@@ -752,12 +792,12 @@ fi
 # Where git does not ignore .slice-reviews/, a file there would make the slice
 # dirty, so the copy stays beside the original.
 #
-# A session that starts here is after the one that wrote .slice-finished, which
-# is deleted below. Only for a start: after a prep the slice can still be marked
-# done as it is, with that report as its own.
+# A session that starts here is after the one that wrote .slice-finished or
+# .slice-ready-to-land, which are deleted below. Only for a start: after a prep the
+# slice can still be marked done as it is, with that report as its own.
 if ! $prep_only && ! $provision; then
-  bun "$SLICE_AZELF_DIR/scripts/slice-report.ts" keep "$worktree_path" .slice-finished ||
-    echo "warning: couldn't keep the report in .slice-finished — the ticket closes without it." >&2
+  bun "$SLICE_AZELF_DIR/scripts/slice-report.ts" keep "$worktree_path" .slice-ready-to-land .slice-finished ||
+    echo "warning: couldn't keep the last session's report — the ticket closes without it." >&2
 fi
 earlier_reports=""
 reports_store="$(git -C "$worktree_path" rev-parse --path-format=absolute --git-path azelf-reports)"
@@ -1201,19 +1241,25 @@ fi
 
 # Nothing of this script is left that could end the start.
 #
-# Two markers of the session before this one go here and not earlier: while
-# either is there, the dispatcher does not take a slice with commits and no
+# Three markers from before this session go here and not earlier. While either of
+# the last two is there, the dispatcher does not take a slice with commits and no
 # session for a finished one. Deleted before a start that then failed, they left
 # half a ticket that --auto would have landed.
+#
+# .slice-ready-to-land: the last session was done, its land parked, and a person has
+# started this one. Left there, the first commit of this session would try that land
+# again, and the land would remove the worktree under it. A start that fails before
+# this leaves the slice done, as it was.
 #
 # .slice-lock-wait: a session exited on a refused DB-lock claim, which parks the
 # ticket in the dispatcher while the lock is held. Whether this one still waits is
 # for its next `db-lock.sh claim` to say.
 #
-# .slice-interrupted: written by the dispatcher when the last session here died
-# without clearing .slice-live. This is the session that picks the work back up,
-# and it is written again below when its agent does not come up.
-rm -f "$worktree_path/.slice-lock-wait" "$worktree_path/.slice-interrupted"
+# .slice-interrupted: written by the prep, by a session whose agent did not end with
+# 0, and by the dispatcher when a session died without clearing .slice-live. This is
+# the session that picks the work up.
+rm -f "$worktree_path/.slice-ready-to-land" "$worktree_path/.slice-lock-wait" \
+  "$worktree_path/.slice-interrupted"
 
 agent_cmd=(${SLICE_WRAP_COMMAND[@]+"${SLICE_WRAP_COMMAND[@]}"}
   "${SLICE_AGENT_SESSION_CMD[@]}"
@@ -1236,7 +1282,9 @@ record_start "open $up_at"
 agent_open=true
 
 agent_status=0
+unfinished=true
 launch "${agent_cmd[@]}" || agent_status=$?
+if [[ $agent_status -eq 0 ]]; then unfinished=false; fi
 
 # ─── Did it come up? ────────────────────────────────────────────────────
 #
@@ -1244,6 +1292,9 @@ launch "${agent_cmd[@]}" || agent_status=$?
 # slice again and again for that, so it counts such a start and says why
 # (noteStarts in slice-run.ts). It is a rule about time because an exit code does
 # not tell a flag the agent does not know from a crash in the middle of its work.
+#
+# Whether the slice is finished is another question: `mark_unfinished` answers it for
+# every end but 0, one that came up included.
 #
 # These did come up, however soon they ended:
 #  - one that ended with 0, or that a signal ended: a person, a land, the
@@ -1276,9 +1327,6 @@ pane_said() {
 if came_up; then
   record_start open
 else
-  # Without it, a slice with commits and a clean tree reads as a finished one, and
-  # --auto would land it. Before .slice-live goes, which `on_exit` sees to.
-  printf '%s\n' "$$" >"$worktree_path/.slice-interrupted"
   agent_open=false
   failed_by="agent"
   if [[ -z "$said_dir" ]]; then said="$(pane_said || true)"; fi

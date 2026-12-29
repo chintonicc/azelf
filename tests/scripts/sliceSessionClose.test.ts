@@ -177,7 +177,38 @@ describe("a landed slice's session ends, so its tab closes", () => {
     expect(code).toBe(128 + 15);
     expect(s.output()).not.toContain("closing this tab");
     expect(existsSync(c.wt(40))).toBe(true);
+    expect(existsSync(join(c.wt(40), ".slice-interrupted"))).toBe(true);
   });
+
+  // The signal reaches the agent and slice-session.sh, and ends both.
+  it.each([
+    ["Ctrl-C", "SIGINT"],
+    ["a closed tab", "SIGHUP"],
+  ] as const)(
+    "%s leaves the slice marked as not finished",
+    async (_, signal) => {
+      const c = setup();
+      const child = ownedBy(
+        c,
+        spawn("./scripts/slice-session.sh", ["40", "--self-land"], {
+          cwd: c.main,
+          stdio: "ignore",
+          detached: true,
+        }),
+      );
+      const ended = new Promise((res) => child.on("close", res));
+      const live = join(c.wt(40), ".slice-live");
+      await until("the agent", () => existsSync(live) && agentRunning());
+      expect(existsSync(join(c.wt(40), ".slice-interrupted"))).toBe(false);
+
+      process.kill(-(child.pid as number), signal);
+      await ended;
+      expect(existsSync(live)).toBe(false);
+      expect(readFileSync(join(c.wt(40), ".slice-interrupted"), "utf8")).toBe(
+        `${child.pid}\n`,
+      );
+    },
+  );
 
   it("an agent ended while it waits on the DB lock closes the tab — the dispatcher starts it again", async () => {
     const c = setup();
@@ -195,6 +226,7 @@ describe("a landed slice's session ends, so its tab closes", () => {
       "── waiting on the DB lock — closing this tab; the dispatcher starts it again when the lock is free ─",
     );
     expect(existsSync(join(c.wt(40), ".slice-live"))).toBe(false);
+    expect(existsSync(join(c.wt(40), ".slice-interrupted"))).toBe(false);
   });
 
   it("without --self-land a lock wait keeps the tab, and the agent's status", async () => {

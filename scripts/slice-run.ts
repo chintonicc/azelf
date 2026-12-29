@@ -1366,10 +1366,10 @@ const isReadyToLand = (n: TicketId) =>
   existsSync(join(worktreeFor(n), READY_MARKER));
 
 /**
- * Written here when a `.slice-live` turns out to name a session that is gone,
- * and deleted by slice-session.sh when the next session starts. It is what
- * tells `autoFinished` that the commits in the worktree are part of a ticket,
- * not the whole of one.
+ * It tells `autoFinished` that the commits in the worktree are part of a ticket,
+ * not the whole of one. Written here when a `.slice-live` turns out to name a
+ * session that is gone. slice-session.sh writes it at each prep, and when an agent
+ * ended with anything but 0, and deletes it right before the next agent opens.
  */
 const INTERRUPTED_MARKER = ".slice-interrupted";
 const wasInterrupted = (n: TicketId) =>
@@ -3474,9 +3474,13 @@ function roomToPrep(n: TicketId): boolean {
  *
  * Only for a worktree this prep created: the caller checks it was not there
  * before. One that was is a reused worktree, and someone's work may be in it.
+ *
+ * Nor one with a live session. Someone started the ticket by hand while the prep was
+ * in `git worktree add`. That session claimed the new worktree, and the prep failed
+ * because it was refused.
  */
 function removeHalfPrepped(n: TicketId, madeBranch: boolean): void {
-  if (!hasWorktree(n)) return;
+  if (!hasWorktree(n) || liveSession(n) !== null) return;
   const { ok, out } = run(
     ["git", "worktree", "remove", "--force", worktreeFor(n)],
     { allowFail: true },
@@ -5270,18 +5274,18 @@ const isClean = (n: TicketId) =>
  * without this clause that exit, with those commits behind it, would read as
  * a finished ticket and land half of one.
  *
- * And not when its session crashed. On consumer-a a slice with one commit
+ * And not when its session crashed, or no session has worked on it since its
+ * prep. On consumer-a a slice with one commit
  * and five uncommitted files counted as finished once its stale marker was
  * cleared, and the land refused it for a dirty tree and parked it where no
  * session is ever relaunched. Both of these send such a slice to `runnable`
  * instead, which relaunches it:
- *  - `.slice-interrupted`, the direct evidence, written when `hasSession`
- *    finds the marker's session gone;
+ *  - `.slice-interrupted`, the direct evidence: see `INTERRUPTED_MARKER`;
  *  - a dirty tree, for the other ways a marker goes missing: a person deleted
  *    it by hand, or a dispatcher from before the check was running. A session
  *    that finished commits its work.
- * A crashed slice with a clean tree and no marker still reads as finished.
- * There, the review is what catches half a ticket.
+ * An agent that ended with 0 in the middle of its work still reads as finished,
+ * with a clean tree. There, the review is what catches half a ticket.
  *
  * Nor with a git operation in progress in its worktree: see `inProgress`.
  */
@@ -8375,6 +8379,17 @@ function tryLand(t: Ticket, opts: { force?: boolean } = {}): boolean {
       if (refused) return park(t, "review", refused);
     }
     reviewedOn = onBase;
+    // The gates and the review take their time, and a person may have started a
+    // session in it since. The land would remove the worktree under its agent.
+    const since = liveSession(t.id);
+    if (since !== null) {
+      console.log(
+        `  ${ref(
+          t.id,
+        )} not landed — a session was started in it meanwhile (pid ${since}). It lands when that one is done.`,
+      );
+      return false;
+    }
     console.log(`  landing ${ref(t.id)} …`);
     // Read the file set BEFORE landing, because afterwards there is nothing to
     // read it from: `slice-land.sh` deletes the branch, and even before that the
@@ -8480,6 +8495,11 @@ function tryLand(t: Ticket, opts: { force?: boolean } = {}): boolean {
  * The parked test is the caller's. The landing filter passes `isParked`,
  * which consumes a retry that is due; the round line only counts, and passes
  * a plain lookup.
+ *
+ * Not with a live session, done marker or not: slice-done.sh deletes `.slice-live`,
+ * so with both there the marker is from before that session. A person starts one in
+ * a slice whose land parked, and its first commit is the moved branch that ends the
+ * park. That is asked first, so the retry waits for the session too.
  */
 function awaitingLand(
   t: Ticket,
@@ -8495,6 +8515,7 @@ function awaitingLand(
     !handsOff(t.id) &&
     // Pushed already: the land is finished from its record, not repeated.
     !hasLandRecord(t.id) &&
+    !hasSession(t.id) &&
     // Parked slices are skipped until what they failed on changes. Without
     // this the same failing land is re-attempted every round for the life
     // of the run.
@@ -11161,6 +11182,18 @@ try {
         if (stoppedBy) {
           prepSaid(commonDir(), t.id);
           break;
+        }
+        // Refused because the ticket has a session: no failed start of its own.
+        const session = liveSession(t.id);
+        if (session !== null) {
+          prepSaid(commonDir(), t.id);
+          console.log(
+            `  ${ref(
+              t.id,
+            )} was started by hand meanwhile (pid ${session}) — leaving it to that session`,
+          );
+          giveOutAgain(starting);
+          continue;
         }
         // Running out of space is the usual way a prep fails partway, and says
         // so only in `bun install`'s output, which went straight to the

@@ -221,7 +221,9 @@ and the session goes on when the user tells it to in its tab.
 
 **A session that crashed is relaunched, not landed.** A restart or a killed tab leaves
 a `.slice-live` whose pid is no longer the session; the dispatcher notices, marks the
-worktree `.slice-interrupted`, and opens a new session there.
+worktree `.slice-interrupted`, and opens a new session there. An agent that ended with
+anything but 0 leaves that mark itself, and so does a prep until its agent opens: commits in
+such a worktree are not a finished ticket. Do not delete the mark to get them landed.
 
 **A session an API error cut off is started again**, under `--auto`: five minutes after
 the error, at most three times per slice and run, with its commits and uncommitted files.

@@ -128,6 +128,11 @@ function fit(text: string, room: number): string {
 function closeText(worktree: string, beside: number): string {
   const kept = existsSync(worktree) ? keptIn(storePath(worktree)) : [];
   const last = reportIn(worktree, DONE_MARKER);
+  // Kept by a start that failed before it deleted the marker.
+  const newest = kept.at(-1);
+  if (last && newest?.head === last.head && newest.text === last.text) {
+    kept.pop();
+  }
   const parts = kept.map((r) => ({
     heading: earlierHeading(r),
     text: r.text,

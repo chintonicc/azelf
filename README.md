@@ -2570,6 +2570,11 @@ ticket:
 `azelf relaunch 40` starts it again as well. So does the command in the message: once that
 session is up, the slice is no longer parked.
 
+A session started by hand in a slice that is marked done takes that mark away, and keeps
+its report for the ticket. The slice is not landed while the session is open. If a land was
+already running its gates, it stops before it pushes. A ticket started by hand while the run
+preps it keeps its worktree, and the run leaves it to that session.
+
 A prep that fails is such a start too. The run says so in the same round, and the ticket
 gives its slot to the next one:
 
@@ -3007,10 +3012,21 @@ longer its session, and relaunches it in the same worktree:
   #41: its session (pid 52220) ended without clearing .slice-live — a crash, a restart, or a killed tab. Relaunching it.
 ```
 
-It also writes `.slice-interrupted` there, which the next session deletes. While that
-marker is there, or the tree is dirty, `--auto` does not read a slice with commits and
-no session as finished, so a crashed slice goes back to a session and is never landed
-half-done.
+That is for a session that died with its `slice-session.sh`. When only the agent ended, and
+with anything but 0 (an error, a kill for lack of memory, Ctrl-C, a closed tab), that line
+does not appear, and the slice is started again all the same.
+
+Both leave `.slice-interrupted` in the worktree. While that marker is there, or the tree is
+dirty, `--auto` does not read a slice with commits and no session as finished, so the slice
+goes back to a session and its commits do not land as the ticket. A prep writes the marker
+too, because no session has worked there since: a branch with commits whose worktree was
+removed, or that came from origin, is not landed when its start fails or its tab never
+opens. It is deleted right before the next agent opens. An end that azelf causes itself (a
+land, a relaunch, the end of a wait for the DB lock) is no crash, and `slice-done.sh` lands
+the slice whatever marker is there.
+
+What `--auto` cannot tell from a finished ticket is an agent that ends with 0 in the middle
+of its work, with a clean tree. Those commits are landed if the gates and the review pass.
 
 **The run stops with "nothing can advance" and names the disk.**
 Free space where the worktrees go is below `minFreeDiskGb` (default 10 GB). Only new

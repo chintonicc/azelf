@@ -411,7 +411,8 @@ describe("the record of a start", () => {
     start(fx);
 
     expect(lastStart(fx.wt(40))).toEqual({ state: "open" });
-    expect(interrupted(fx)).toBe(what.includes("relaunch"));
+    // An end that azelf caused has its own mark, and one after slice-done.sh none.
+    expect(interrupted(fx)).toBe(/relaunch|TERM|finished/.test(what));
     expect(existsSync(join(fx.wt(40), ".slice-ready-to-land"))).toBe(
       what.includes("slice-done"),
     );
@@ -440,7 +441,8 @@ if [ "$*" = +%s ] && [ -e "${fx.root}/opened" ]; then echo $(($(/bin/date +%s) +
     );
     expect(r.status).toBe(1);
     expect(lastStart(fx.wt(40))).toEqual({ state: "open" });
-    expect(interrupted(fx)).toBe(false);
+    // It came up, and it did not finish.
+    expect(interrupted(fx)).toBe(true);
   });
 
   it("does not say so while the agent has only just been opened", () => {
