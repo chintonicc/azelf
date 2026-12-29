@@ -124,6 +124,96 @@ describe("slice-lock", () => {
     expect(gone).toHaveLength(1);
   });
 
+  /**
+   * `ps` prints a date in its caller's locale, so two processes with different
+   * ones read two texts for one start.
+   */
+  describe("between two locales", () => {
+    const DE = "de_DE.UTF-8";
+    const psStart = (env: NodeJS.ProcessEnv) =>
+      spawnSync("ps", ["-o", "lstart=", "-p", String(process.pid)], {
+        encoding: "utf8",
+        env,
+      }).stdout.trim();
+
+    /**
+     * This environment under `locale`. Where the machine has no German, a `ps`
+     * first on PATH stands in for one that does.
+     */
+    const under = (locale: string): NodeJS.ProcessEnv => {
+      const env = { ...process.env, LC_ALL: locale };
+      if (
+        psStart({ ...env, LC_ALL: DE }) !== psStart({ ...env, LC_ALL: "C" })
+      ) {
+        return env;
+      }
+      const bin = join(root, "bin");
+      if (!existsSync(bin)) {
+        const real = spawnSync("which", ["ps"], { encoding: "utf8" });
+        mkdirSync(bin);
+        writeFileSync(
+          join(bin, "ps"),
+          `#!/bin/sh
+[ "$LC_ALL" = "${DE}" ] && printf 'de: '
+exec ${real.stdout.trim()} "$@"
+`,
+          { mode: 0o755 },
+        );
+      }
+      return { ...env, PATH: `${bin}:${process.env.PATH}` };
+    };
+
+    /** Takes the lock for this process, from one that runs under `locale`. */
+    const takeUnder = (locale: string) => {
+      const r = spawnSync(
+        "bun",
+        [
+          ...[LOCK_CLI, "acquire", dir, "--pid", String(process.pid)],
+          ...["--label", "#31", "--what", "land"],
+        ],
+        { encoding: "utf8", env: under(locale) },
+      );
+      expect(r.status, r.stderr).toBe(0);
+    };
+
+    /** What `isRunning` says of the lock's holder, asked under `locale`. */
+    const runningUnder = (locale: string) => {
+      const r = spawnSync(
+        "bun",
+        [
+          "-e",
+          `import { isRunning, readOwner } from ${JSON.stringify(LOCK_CLI)};
+console.log(isRunning(readOwner(${JSON.stringify(dir)})));`,
+        ],
+        { encoding: "utf8", env: under(locale) },
+      );
+      expect(r.status, r.stderr).toBe(0);
+      return r.stdout.trim();
+    };
+
+    it.each([
+      [DE, "C"],
+      ["C", DE],
+    ])("a lock taken under %s is alive when asked under %s", (taken, asked) => {
+      takeUnder(taken);
+      expect(runningUnder(asked)).toBe("true");
+    });
+
+    it("a lock from before the locale was fixed stays alive for its own", () => {
+      const env = under(DE);
+      const started = psStart(env);
+      expect(started).not.toBe(psStart({ ...env, LC_ALL: "C" }));
+      plant({ pid: process.pid, started });
+      expect(runningUnder(DE)).toBe("true");
+    });
+
+    it("a reused pid is still seen as dead", () => {
+      plant({ pid: process.pid, started: "Mon Jan  1 00:00:00 2001" });
+      expect(runningUnder(DE)).toBe("false");
+      expect(runningUnder("C")).toBe("false");
+    });
+  });
+
   it("takes over a lock with no owner file", () => {
     mkdirSync(dir);
     const r = acquire(dir, { pid: process.pid, label: "#40" });

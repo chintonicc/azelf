@@ -121,7 +121,7 @@ export const nextLandDir = (checkout: string): string =>
 
 export type Owner = {
   pid: number;
-  /** `ps -o lstart=` for `pid` when the lock was taken; empty if ps could not say. */
+  /** `processStart(pid)` when the lock was taken; empty if ps could not say. */
   started: string;
   /** Who holds it, in the caller's words: `ticket/41`, `#31`. */
   label: string;
@@ -134,14 +134,25 @@ export type Owner = {
   reads?: string[];
 };
 
-/** When `pid` started, as `ps` prints it, or null when it is not running. */
-export function processStart(pid: number): string | null {
+/** `ps -o lstart=` for `pid` under `env`, or null when it is not running. */
+function lstart(pid: number, env: NodeJS.ProcessEnv): string | null {
   const r = spawnSync("ps", ["-o", "lstart=", "-p", String(pid)], {
     encoding: "utf8",
+    env,
   });
   const out = (r.stdout ?? "").trim();
   return r.status === 0 && out ? out : null;
 }
+
+/**
+ * When `pid` started, as `ps` prints it, or null when it is not running.
+ *
+ * In a fixed locale: `ps` writes the date in its caller's (`Mon Dec 28` or
+ * `Mo. 28 Dez.`), and the text is compared by processes that need not share
+ * one. `C` prints what `en_US` does.
+ */
+export const processStart = (pid: number): string | null =>
+  lstart(pid, { ...process.env, LC_ALL: "C" });
 
 /**
  * Is the process that took the lock still the one running under its pid?
@@ -156,7 +167,10 @@ export function isRunning(o: Owner): boolean {
   }
   if (!o.started) return true;
   const now = processStart(o.pid);
-  return now === null || now === o.started;
+  if (now === null || now === o.started) return true;
+  // A lock from before the locale was fixed has the text of its holder's. If
+  // that is this process's locale too, the lock was alive, and still is.
+  return lstart(o.pid, process.env) === o.started;
 }
 
 /**
