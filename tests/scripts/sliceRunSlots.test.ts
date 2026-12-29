@@ -152,6 +152,79 @@ describe("the slots", () => {
 });
 
 /**
+ * A session that finishes in the middle of a round, after the round has looked for
+ * lands. Its slot went to the next ticket that could start, ahead of the one that
+ * the finished slice blocks. Here it finishes while #40's land is at its gate, so
+ * it is always in between.
+ */
+describe("the slot of a slice that finishes in the middle of a round", () => {
+  const GATE = "until [ -e ../gate-go ]; do sleep 0.1; done";
+  /** #43 waits for #42, and stands before the tickets that wait for nothing. */
+  const IDS = ["40", "42", "43", "44", "45"];
+  const started = (run: Dispatcher) =>
+    [...run.output().matchAll(/^ {2}prepping #(\d+)/gm)].map((m) => m[1]);
+
+  /**
+   * Starts a run with `args`, and finishes #42 inside its first round. The wait
+   * between two rounds is ten minutes, so a second one here came without it.
+   */
+  const finishInRound1 = async (args: string[]): Promise<Dispatcher> => {
+    const fx = makeConsumer({
+      worktrees: [40, 42],
+      remote: true,
+      launch: true,
+      startingGraceMs: 1_000,
+      gate: ["bash", "-c", GATE],
+      agent: ["bash", "-c", "while :; do sleep 0.2; done", "agent"],
+    });
+    c = fx;
+    for (const id of IDS) fx.setTicket(id, {});
+    fx.setTicket("43", { blockedBy: ["42"] });
+    commitIn(fx.wt(40), "a.txt", "a\n", "feat: a");
+    sh(fx.wt(40), "./scripts/slice-done.sh");
+    const session = fakeSession(fx, 42);
+    sessions.push(session);
+    const run = startDispatcher(fx, [
+      ...["-y", "--no-review", "--interval", "600"],
+      ...[...args, ...IDS],
+    ]);
+    d = run;
+    await run.until("[round 1] 1 marked done — landing one");
+    commitIn(fx.wt(42), "b.txt", "b\n", "feat: b");
+    sh(fx.wt(42), "./scripts/slice-done.sh");
+    await session.stop();
+    writeFileSync(join(fx.root, "gate-go"), "");
+    return run;
+  };
+
+  it("waits for its land, which comes at once, and goes to the ticket it blocked", async () => {
+    const run = await finishInRound1(["--auto", "--max", "1"]);
+    await run.until(/^ {2}prepping #\d+/m);
+
+    expect(started(run)).toEqual(["43"]);
+    expect(run.output()).toMatch(
+      /\[round 2\] 1 marked done — landing one[\s\S]*\[round 2\] starting #43\n/,
+    );
+  });
+
+  it("is the only one that waits: a slot that was free before is filled in the same round", async () => {
+    const run = await finishInRound1(["--auto", "--max", "2"]);
+    await run.until("[round 2] starting");
+    await run.until(/\[round 2\] \d+ running/);
+
+    expect(run.output()).toContain("[round 1] starting #44\n");
+    expect(started(run)).toEqual(["44", "43"]);
+  });
+
+  it("is given away at once without --auto, as before", async () => {
+    const run = await finishInRound1(["--max", "1"]);
+    await run.until(/\[round 1\] \d+ running/);
+
+    expect(started(run)).toEqual(["44"]);
+  });
+});
+
+/**
  * One dispatcher per ticket: a second run over a ticket another running
  * dispatcher holds refuses before `proceed?`, and names that run.
  */

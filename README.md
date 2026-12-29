@@ -334,6 +334,10 @@ When the lock frees, or when its worktree changes again, such a slice is `runnin
 and takes a slot. More sessions than `--max` can be open then. None is ended for that, and
 nothing new starts until fewer than `--max` count.
 
+With `--auto`, a slice that finishes in the middle of a round, after the round has looked for
+lands, keeps its slot until the next one. That round comes at once and looks for lands first,
+so the slot can go to a ticket that waited for just this land.
+
 `N waiting on a human` appears the same way, for tickets held by a `humanLabel`
 ticket (see [Epics are excluded from the plan](#epics-are-excluded-from-the-plan)).
 So does `N paused`, for tickets whose ready label was taken off (see

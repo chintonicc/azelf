@@ -1,7 +1,13 @@
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { fakeSession, makeConsumer, sleepingClock } from "./fixture";
+import {
+  type Consumer,
+  fakeSession,
+  git,
+  makeConsumer,
+  sleepingClock,
+} from "./fixture";
 import { endAfterEach, moreRounds, sessions } from "./runFixture";
 import {
   breakLaunches,
@@ -18,6 +24,71 @@ import {
  */
 
 endAfterEach(() => {});
+
+/**
+ * Lets the session of #42 come up and finish between a round's look for sessions
+ * that came up and its look for lands. Its launch waits, and the dispatcher lets it
+ * go in the middle of its look for lands, and stands still until #42 is done.
+ *
+ * It knows that place by #39, which is first in the plan and has a worktree with no
+ * commit: the first time a round asks for the commits there is that look. The round
+ * is known by its fetch, and the one after the launch is where it happens. Give the
+ * environment to the dispatcher.
+ */
+const finishesBetweenTheLooks = (fx: Consumer): Record<string, string> => {
+  const file = (name: string) => join(fx.root, name);
+  const wrapper = join(fx.main, "scripts", "slice-session.sh");
+  writeFileSync(
+    wrapper,
+    readFileSync(wrapper, "utf8").replace(
+      "\n",
+      `
+if [[ "$1" == 42 && " $* " != *" --prep-only "* ]]; then
+  touch "${file("waits")}"
+  until [[ -e "${file("go")}" ]]; do sleep 0.05; done
+fi
+`,
+    ),
+  );
+  git(fx.main, "commit", "-qam", "hold the launch of 42");
+  const preload = file("between-the-looks.ts");
+  writeFileSync(
+    preload,
+    `import cp from "node:child_process";
+import { existsSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+const real = cp.spawnSync;
+const until = (is) => {
+  for (let i = 0; i < 1200 && !is(); i += 1) Bun.sleepSync(50);
+};
+let armed = false;
+cp.spawnSync = (bin, args, opts) => {
+  const cmd = [bin, ...(Array.isArray(args) ? args : [])].join(" ");
+  if (cmd.startsWith("git fetch ")) {
+    armed = existsSync(${JSON.stringify(fx.wt(42))});
+    if (armed) until(() => existsSync(${JSON.stringify(file("waits"))}));
+  }
+  if (
+    armed &&
+    cmd.startsWith("git log --oneline ") &&
+    opts?.cwd === ${JSON.stringify(fx.wt(39))} &&
+    !existsSync(${JSON.stringify(file("go"))})
+  ) {
+    writeFileSync(${JSON.stringify(file("go"))}, "");
+    // slice-done.sh writes the first and then deletes the second.
+    until(
+      () =>
+        existsSync(${JSON.stringify(join(fx.wt(42), ".slice-ready-to-land"))}) &&
+        !existsSync(${JSON.stringify(join(fx.wt(42), ".slice-live"))}),
+    );
+  }
+  return real(bin, args, opts);
+};
+if (process.argv[1]?.endsWith("slice-run.ts")) syncBuiltinESMExports();
+`,
+  );
+  return { BUN_OPTIONS: `--preload=${preload}` };
+};
 
 describe("a launcher that fails for every ticket", () => {
   const FIVE = ["40", "41", "42", "43", "44"];
@@ -143,6 +214,26 @@ describe("a launcher that fails for every ticket", () => {
     // By then the two may have been parked, for failing while others came up.
     await d.until(/(landing #4[234][\s\S]*){3}2 open/);
     expect(landed(fx)).toEqual(["feat: 42", "feat: 43", "feat: 44"]);
+  });
+
+  it("notes a session that came up and finished between the two looks of a round", async () => {
+    const fx = make({ worktrees: [39] });
+    // Not in this run, so #39 stays where it is and is not started.
+    fx.setTicket("38", {});
+    fx.setTicket("39", { blockedBy: ["38"] });
+    for (const id of FIVE) fx.setTicket(id, {});
+    breakLaunches(fx, "40\n41");
+    const env = finishesBetweenTheLooks(fx);
+    const d = start(fx, ["--max", "2", "39", ...FIVE], env);
+    await d.until(NONE);
+    await d.until("landing #42");
+    await d.until(/landing #42[\s\S]*\] starting #/);
+
+    expect(existsSync(join(fx.root, "go"))).toBe(true);
+    // Noted before the land, and then every free slot is filled in that round.
+    expect(d.output()).toMatch(
+      /the session of #42 came up — starting tickets again as before\n[\s\S]*landing #42[\s\S]*\] starting #4\d, #4\d\n/,
+    );
   });
 
   it("changes nothing under manual(), where only a failed prep counts", async () => {

@@ -4107,7 +4107,8 @@ function noteCameUp(t: Ticket): void {
  * Look for sessions that came up, once per launch: one whose agent has gone again
  * stays in `launchedAt`. Also for a ticket of the row, which a person can have
  * started by hand. Before the round's land too: a slice that was done within a round
- * is landed before `noteStarts` looks, and its worktree says no more then.
+ * is landed before `noteStarts` looks, and its worktree says no more then. And once
+ * more for the slice that is about to land, which can have done all of it since.
  */
 function noteUps(tickets: Ticket[]): void {
   for (const t of tickets) {
@@ -11497,13 +11498,13 @@ function noteBattery(): void {
 noteBattery();
 
 /**
- * Say that the wait from `from` to `to` held a sleep, when it did. A sleeping
+ * Say that the wait from `from` to `to`, meant to last `pause`, held a sleep, when it did. A sleeping
  * Mac pauses the run and every session in it, and nothing said so: on
  * consumer-b a night of DarkWakes left a log that read as a run doing
  * nothing. One line per wake, which for such a night is the evidence.
  */
-function noteSleep(from: number, to: number): void {
-  const gap = to - from - intervalMs;
+function noteSleep(from: number, to: number, pause: number): void {
+  const gap = to - from - pause;
   if (gap < sleepGapMs) return;
   wokeAt = to;
   console.log(
@@ -11588,7 +11589,27 @@ try {
     noteFirst(tickets);
     noteUps(tickets);
     noteLasting(tickets);
+    // Who has a slot is read before who is finished: one that finishes between the
+    // two is in both, and none is in neither.
+    const inSlot = tickets.filter(
+      (t) =>
+        t.open && hasWorktree(t.id) && !lockIdle.has(t.id) && occupied(t.id),
+    );
     const finished = tickets.filter((t) => awaitingLand(t, isParked));
+    /**
+     * The slices that had a slot then and have finished since. This round does not
+     * land them, and used to give their slots away: to the next ticket that could
+     * start, ahead of one that waited for just that land. So the slot waits, and the
+     * next round comes at once. That one finds the slice in `finished`, and whatever
+     * becomes of the land, its slot is free then.
+     */
+    const finishedSince = (): Ticket[] =>
+      autoLand && !once
+        ? inSlot.filter(
+            (t) =>
+              !finished.includes(t) && awaitingLand(t, (id) => parked.has(id)),
+          )
+        : [];
     let landTried = false;
     if (finished.length) {
       const next = landOrder(finished)[0] as Ticket;
@@ -11600,6 +11621,12 @@ try {
         );
         retriedFor.delete(next.id);
         landTried = true;
+        // Again, for a session that came up and finished after the look above: the
+        // land takes the worktree, and with it what says so.
+        if (autoLand) {
+          noteUps([next]);
+          noteLasting([next]);
+        }
         try {
           tryLand(next);
         } finally {
@@ -11672,7 +11699,11 @@ try {
     // and nothing starts until enough of them are over.
     const onLock = idleOnLock(tickets, holder);
     lockIdle = onLock;
-    const free = maxParallel - up.filter((t) => !onLock.has(t.id)).length;
+    const toLandFirst = finishedSince().filter((t) => !up.includes(t));
+    const free =
+      maxParallel -
+      up.filter((t) => !onLock.has(t.id)).length -
+      toLandFirst.length;
     // The land above can have taken long enough for someone to ask.
     noteDrain(tickets);
     noteFirst(tickets);
@@ -12365,16 +12396,17 @@ try {
     }
 
     const waitFrom = Date.now();
+    const pause = finishedSince().length > 0 ? 0 : intervalMs;
     await new Promise<void>((r) => {
       if (stoppedBy) return r();
-      const timer = setTimeout(r, intervalMs);
+      const timer = setTimeout(r, pause);
       wakeFromSleep = () => {
         clearTimeout(timer);
         r();
       };
     });
     wakeFromSleep = null;
-    noteSleep(waitFrom, Date.now());
+    noteSleep(waitFrom, Date.now(), pause);
   }
 } catch (e) {
   stopOnError(errorLine(e));
