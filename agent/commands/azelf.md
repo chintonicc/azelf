@@ -250,7 +250,8 @@ names it as flaky.
 again. The report names the launcher, because that is the thing to look at when it has no
 reason: `warp` starts sessions through a shell hook and a marker file, everything else
 carries the command itself. When `slice-session.sh` ended with an error, its last lines are
-in the report. After three such starts in a row the slice is parked: fix what the lines
+in the report. An agent that ends with an error within 30 seconds counts as well, and what
+it said may be in its tab only. After three such starts in a row the slice is parked: fix what the lines
 name, then `azelf retry <ticket>`. Under `manual()` it is not parked, since nobody may have
 pasted the command yet.
 

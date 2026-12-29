@@ -92,7 +92,7 @@ async function stop(child: ChildProcess): Promise<void> {
 }
 
 /** Its output as it goes to a terminal: no escape sequences, no blank ends. */
-const printable = (s: string): string =>
+export const printable = (s: string): string =>
   s
     // biome-ignore lint/suspicious/noControlCharactersInRegex: stripping them is the point
     .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "")

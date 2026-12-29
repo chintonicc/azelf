@@ -19,13 +19,27 @@ const RECORD = "azelf-start";
 export type Start =
   /** It has claimed the slice, and its agent is not open yet. */
   | { state: "starting" }
-  /** Its agent was started, whatever became of it. */
+  /** Its agent was opened a moment ago, and may still turn out not to run. */
+  | { state: "opening" }
+  /** Its agent came up, whatever became of it. */
   | { state: "open" }
   /**
-   * It ended before that. `code` is null when the script could not tell, and
-   * `said` is the end of its error output, one entry per line.
+   * It ended before that, `by` an error of slice-session.sh or of an agent that
+   * did not stay open. `code` is null when the script could not tell, and `said`
+   * is the end of its error output, one entry per line.
    */
-  | { state: "failed"; code: number | null; said: string[] };
+  | {
+      state: "failed";
+      by: "script" | "agent";
+      code: number | null;
+      said: string[];
+    };
+
+/**
+ * How long after the time in an `open <time>` record it counts. An agent that
+ * ended with an error just before it is still being written down then.
+ */
+const SETTLE_MS = 5_000;
 
 /**
  * The record of the last start, or null: none since `forgetStart`, or one by a
@@ -42,12 +56,18 @@ export function lastStart(worktree: string): Start | null {
   }
   const [first = "", ...rest] = text.split("\n");
   if (first === "starting" || first === "open") return { state: first };
-  const failed = /^failed ([0-9]+)$/.exec(first);
+  const opened = /^open ([0-9]+)$/.exec(first);
+  if (opened) {
+    const upAt = Number(opened[1]) * 1000 + SETTLE_MS;
+    return { state: Date.now() < upAt ? "opening" : "open" };
+  }
+  const failed = /^(failed|agent) ([0-9]+)$/.exec(first);
   if (!failed) return null;
   return {
     state: "failed",
+    by: failed[1] === "agent" ? "agent" : "script",
     // bash 3.2 has lost the code after an unbound variable, and says 0.
-    code: Number(failed[1]) || null,
+    code: Number(failed[2]) || null,
     said: rest.filter((l) => l.trim()),
   };
 }
@@ -60,6 +80,12 @@ export function forgetStart(worktree: string): void {
 
 /** How a start that did not come up ended, to follow "launched … ago, and ". */
 export function howItEnded(start: Start | null): string {
+  if (start?.state === "failed" && start.by === "agent") {
+    // What a shell says for a command it cannot execute, or cannot find.
+    return start.code === 126 || start.code === 127
+      ? `its agent's command could not be run (exit code ${start.code})`
+      : `its agent ended with exit code ${start.code} as soon as it was opened`;
+  }
   if (start?.state === "failed") {
     return `slice-session.sh ended ${
       start.code === null ? "with an error" : `with exit code ${start.code}`

@@ -138,9 +138,16 @@ done
 # A start that ended before its agent was open used to say why in its tab and
 # nowhere else, and the dispatcher opened the next tab two minutes later, for as
 # long as the run went on. So a start keeps a record that scripts/slice-start.ts
-# reads: `starting` from the claim on, `open` once nothing is left to do but run
-# the agent, and `failed <exit code>` with the last lines of its error output
-# when it ends before that. A refusal made on purpose is one of those too.
+# reads: `starting` from the claim on, and `failed <exit code>` with the last lines
+# of its error output when it ends before its agent is open. A refusal made on
+# purpose is one of those too.
+#
+# An agent that ends with an error as soon as it is opened did not come up either:
+# a command that is not there, a flag it does not know. So the record is
+# `open <time>` while the agent runs, and only from that time on does it say that
+# the agent came up. `agent <exit code>`, with its error output, is one that ended
+# with an error before then, and `open` alone one that ended otherwise. See
+# "Did it come up?" at the end.
 #
 # .slice-live cannot say it: it is there from the claim on, so a start that is
 # about to fail looks like a session until it does.
@@ -150,20 +157,33 @@ done
 records=true
 if $prep_only || $provision; then records=false; fi
 agent_open=false
+# Who ended the start, as the record says it: this script, or the agent.
+failed_by="failed"
+# The end of the agent's error output, where it is not in $said_dir.
+said=""
+# The seconds after which an agent that ends with an error had come up.
+readonly UP_AFTER=30
 claimed=false
 worktree_path=""
 # Until the config has named the worktree, it is the directory every launcher
 # starts this in.
 started_in="$PWD"
 
-record_start() { # <starting | open | failed <code>>, then the error output
-  local dir="${worktree_path:-$started_in}" record live
+# The record's path is asked for once. After the agent this runs no command at all:
+# whoever ended the agent has signalled every child of this script.
+record=""
+record_of=""
+record_start() { # <the record's first line>, then the error output
+  local dir="${worktree_path:-$started_in}" live=""
   $records && [[ -d "$dir" ]] || return 0
-  record="$(git -C "$dir" rev-parse --path-format=absolute --git-path azelf-start 2>/dev/null)" || return 0
+  if [[ "$record_of" != "$dir" ]]; then
+    record="$(git -C "$dir" rev-parse --path-format=absolute --git-path azelf-start 2>/dev/null)" || return 0
+    record_of="$dir"
+  fi
   # Started by hand in the main checkout, with a config that does not load.
   [[ "$record" == */worktrees/*/azelf-start ]] || return 0
   # Another session has the slice, and the record is that one's.
-  live="$(head -n 1 "$dir/.slice-live" 2>/dev/null | tr -d '[:space:]' || true)"
+  if [[ -f "$dir/.slice-live" ]]; then read -r live <"$dir/.slice-live" || true; fi
   [[ -z "$live" || "$live" == "$$" ]] || return 0
   printf '%s\n' "$@" >"$record" 2>/dev/null || true
 }
@@ -172,6 +192,11 @@ record_start() { # <starting | open | failed <code>>, then the error output
 # fifo with a job on it and not `2> >(tee …)`, because bash 3.2 does not say
 # which process that is, and its last lines have to be in the file before they
 # are read. Opened for both ways first: neither end then waits for the other.
+#
+# Not a child of this script: a land, a relaunch and the dispatcher end an agent by
+# a signal to every child of its session. Without `tee` at the other end, bash's
+# own word on the agent that was ended would then end this script as well.
+#
 # Without a place for the file the start goes on, and its record has no text.
 said_dir=""
 tee_pid=""
@@ -182,32 +207,35 @@ keep_errors() {
     said_dir=""
     return 0
   fi
-  exec 8>&2 9<>"$said_dir/fifo"
-  tee "$said_dir/said" <"$said_dir/fifo" >&8 2>/dev/null 8>&- 9>&- &
-  tee_pid=$!
-  exec 2>"$said_dir/fifo" 9>&-
+  exec 8>&2 9<>"$said_dir/fifo" 7<"$said_dir/fifo"
+  tee_pid="$(tee -a "$said_dir/said" <&7 >&8 2>/dev/null 7<&- 8>&- 9>&- & echo $!)"
+  exec 2>"$said_dir/fifo" 7<&- 9>&-
 }
-# Gives the tab its error output back. The wait has an end, because something an
-# install left running can hold the fifo open.
+# Gives the tab its error output back, and waits until the last of it is written.
+# The wait has an end, because something an install left running can hold the fifo
+# open. None once an agent came up: nobody reads the file then, and whoever ends
+# the children of this script would end the wait, and the script with it.
 errors_back() {
   local i
   [[ -n "$tee_pid" ]] || return 0
   exec 2>&8 8>&-
-  for ((i = 0; i < 20; i++)); do
-    kill -0 "$tee_pid" 2>/dev/null || break
-    sleep 0.05
-  done
+  if ! $agent_open; then
+    for ((i = 0; i < 20; i++)); do
+      kill -0 "$tee_pid" 2>/dev/null || break
+      sleep 0.05
+    done
+  fi
   tee_pid=""
 }
 
 # The code can be 0 for a start that failed: bash 3.2 has forgotten it here
 # after an unbound variable. That the agent was not open is what counts.
 on_exit() {
-  local code=$? said=""
+  local code=$?
   errors_back
   if $records && ! $agent_open; then
     if [[ -n "$said_dir" ]]; then said="$(tail -n 15 "$said_dir/said" 2>/dev/null || true)"; fi
-    record_start "failed $code" "$said"
+    record_start "$failed_by $code" "$said"
   fi
   if [[ -n "$said_dir" ]]; then rm -rf "$said_dir"; fi
   if $claimed; then remove_own_live_marker; fi
@@ -1127,7 +1155,7 @@ if [[ -n "$tab_title" ]]; then
   export CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1
 fi
 
-# Nothing is left that could end this start, so the agent is as good as open.
+# Nothing of this script is left that could end the start.
 #
 # Two markers of the session before this one go here and not earlier: while
 # either is there, the dispatcher does not take a slice with commits and no
@@ -1139,20 +1167,79 @@ fi
 # for its next `db-lock.sh claim` to say.
 #
 # .slice-interrupted: written by the dispatcher when the last session here died
-# without clearing .slice-live. This is the session that picks the work back up.
+# without clearing .slice-live. This is the session that picks the work back up,
+# and it is written again below when its agent does not come up.
 rm -f "$worktree_path/.slice-lock-wait" "$worktree_path/.slice-interrupted"
-errors_back
-if [[ -n "$said_dir" ]]; then
+
+agent_cmd=(${SLICE_WRAP_COMMAND[@]+"${SLICE_WRAP_COMMAND[@]}"}
+  "${SLICE_AGENT_SESSION_CMD[@]}"
+  ${SLICE_EFFORT_FLAGS[@]+"${SLICE_EFFORT_FLAGS[@]}"})
+
+# An agent gets the terminal itself for its error output, since it may draw there
+# or ask whether it is one. The copy goes on only where that takes nothing away:
+# there is no terminal, or no command to give it to, and what comes is bash's own
+# "command not found".
+if [[ -n "$said_dir" && -t 8 ]] && type -P "${agent_cmd[0]}" >/dev/null; then
+  errors_back
   rm -rf "$said_dir"
   said_dir=""
+elif [[ -n "$said_dir" ]]; then
+  # What this script said until here is not the agent's error.
+  : >"$said_dir/said"
 fi
-record_start open
+up_at=$(($(date +%s) + UP_AFTER))
+record_start "open $up_at"
 agent_open=true
 
 agent_status=0
-launch ${SLICE_WRAP_COMMAND[@]+"${SLICE_WRAP_COMMAND[@]}"} \
-  "${SLICE_AGENT_SESSION_CMD[@]}" \
-  ${SLICE_EFFORT_FLAGS[@]+"${SLICE_EFFORT_FLAGS[@]}"} || agent_status=$?
+launch "${agent_cmd[@]}" || agent_status=$?
+
+# ─── Did it come up? ────────────────────────────────────────────────────
+#
+# Not when it ended with an error before $up_at. The dispatcher would start the
+# slice again and again for that, so it counts such a start and says why
+# (noteStarts in slice-run.ts). It is a rule about time because an exit code does
+# not tell a flag the agent does not know from a crash in the middle of its work.
+#
+# These did come up, however soon they ended:
+#  - one that ended with 0, or that a signal ended: a person, a land, the
+#    dispatcher, a closed tab. `kill -l` knows which codes over 128 are signals.
+#  - one that no longer has the slice. It is marked done, landed, or taken by a new
+#    session: .slice-live is gone or names another.
+#  - one that got as far as saying something: that it waits for the DB lock, that
+#    its turn is over, that it is handed over or relaunched (.slice-interrupted,
+#    which was deleted right before the launch).
+came_up() {
+  [[ $agent_status -ne 0 ]] || return 0
+  if [[ $agent_status -gt 128 ]] && kill -l "$agent_status" >/dev/null 2>&1; then return 0; fi
+  [[ $(date +%s) -lt $up_at ]] || return 0
+  [[ "$(head -n 1 "$live_marker" 2>/dev/null | tr -d '[:space:]' || true)" == "$$" ]] || return 0
+  [[ -e "$worktree_path/.slice-lock-wait" || -e "$worktree_path/.slice-finished" ||
+    -e "$worktree_path/.slice-interrupted" ]]
+}
+
+# The end of what stands in this tmux pane since the launch. The agent had the
+# terminal, so its error is only there, and the window closes when this script
+# ends. TMUX_PANE can be inherited by a terminal that is not that pane.
+pane_said() {
+  [[ -n "${TMUX_PANE:-}" ]] || return 0
+  [[ "$(tmux display-message -p -t "$TMUX_PANE" '#{pane_tty}' 2>/dev/null)" == "$(tty)" ]] || return 0
+  tmux capture-pane -p -t "$TMUX_PANE" 2>/dev/null |
+    awk '/^── launching /{ s = ""; next } NF { s = s $0 "\n" } END { printf "%s", s }' |
+    tail -n 15
+}
+
+if came_up; then
+  record_start open
+else
+  # Without it, a slice with commits and a clean tree reads as a finished one, and
+  # --auto would land it. Before .slice-live goes, which `on_exit` sees to.
+  printf '%s\n' "$$" >"$worktree_path/.slice-interrupted"
+  agent_open=false
+  failed_by="agent"
+  if [[ -z "$said_dir" ]]; then said="$(pane_said || true)"; fi
+  exit "$agent_status"
+fi
 
 # ─── Closing the tab ────────────────────────────────────────────────────
 #

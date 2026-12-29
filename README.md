@@ -2532,8 +2532,18 @@ ticket:
 ```
 
 `azelf relaunch 40` starts it again as well. So does the command in the message: once that
-session is up, the slice is no longer parked. A session whose agent was open is not a
-failed start, however it ended, and sets the count back to zero. Under `manual()`, and when
+session is up, the slice is no longer parked.
+
+An agent that ends with an error within 30 seconds did not come up either: a `wrapCommand`
+that does not exist, an agent that is not on the tab's PATH, a flag it does not know. The
+report then says `its agent's command could not be run (exit code 127)` or `its agent ended
+with exit code 1 as soon as it was opened`. In a terminal the agent has its error output to
+itself, so what it said is in its tab, and the report has it only for a command that was not
+found and under `tmux()`. An agent that ended with 0 or by a signal, and one whose slice
+waits for the DB lock, was relaunched, landed, or said it was done, did come up. So did one
+that was open for longer, however it ended. That sets the count back to zero.
+
+Under `manual()`, and when
 a launcher failed and the command was printed for you, nobody may have pasted it yet: the
 run prints it again after the window, and does not park the slice for it.
 

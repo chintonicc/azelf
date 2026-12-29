@@ -239,6 +239,70 @@ describe("a session that never comes up", () => {
   });
 });
 
+describe("an agent that ends with an error as soon as it is opened", () => {
+  const PARK = "✗ #40 is not started again — no session came up in 3 starts";
+
+  it("is reported with what it said, and parked, and the next ticket gets its slot", async () => {
+    c = makeConsumer({
+      remote: true,
+      launch: true,
+      startingGraceMs: 1_000,
+      // #40's alone fails, and is open long enough for a round to see its
+      // session: that does not make it one that came up.
+      agent: [
+        "bash",
+        "-c",
+        `[ "\${PWD##*-}" != 40 ] || { echo x >> ../launches; echo "error: unknown option '--efort'" >&2; sleep 1.5; exit 1; }; ${COMMIT}`,
+        "agent",
+      ],
+    });
+    const fx = c;
+    d = startDispatcher(fx, [...ARGS, "--max", "1", "40", "41"]);
+    await d.until("nothing can advance — every open slice is parked.");
+    expect(await d.exited).toBe(1);
+
+    const out = d.output();
+    const how = "its agent ended with exit code 1 as soon as it was opened";
+    const text = "\n       error: unknown option '--efort'\n";
+    const first = out.indexOf("started #40");
+    const said = out.indexOf(`${how} (start 1 of 3`);
+    const second = out.indexOf("started #40", first + 1);
+    expect(said, out).toBeGreaterThan(first);
+    expect(second, out).toBeGreaterThan(said);
+    expect(out.slice(said, second)).toContain(text);
+    const parked = out.indexOf(`${PARK} in a row: ${how}.`);
+    expect(parked, out).toBeGreaterThan(out.indexOf("start 2 of 3"));
+    expect(out.slice(parked)).toContain(text);
+    expect(launches(fx)).toBe(3);
+    expect(git(fx.main, "log", "-1", "--format=%s")).toBe("feat: 41");
+  });
+
+  it("is the same for a wrapCommand that does not exist, and does not land the commits that are there", async () => {
+    c = makeConsumer({
+      worktrees: [40],
+      remote: true,
+      launch: true,
+      startingGraceMs: 500,
+      agent: ["bash", "-c", COMMIT, "agent"],
+      configExtra: 'wrapCommand: ["no-such-wrapper", "--"],',
+    });
+    const fx = c;
+    commitIn(fx.wt(40), "half.txt", "half\n", "feat: half");
+    writeFileSync(join(fx.wt(40), ".slice-interrupted"), "relaunch\n");
+    const before = git(fx.main, "log", "-1", "--format=%s");
+    d = startDispatcher(fx, [...ARGS, "40"]);
+    expect(await d.exited).toBe(1);
+
+    const out = d.output();
+    const how = "its agent's command could not be run (exit code 127)";
+    expect(out).toContain(`${how} (start 1 of 3`);
+    expect(out).toContain(`${PARK} in a row: ${how}.`);
+    expect(out).toMatch(/is not started again[^\n]*\n {7}.*no-such-wrapper/);
+    expect(out).not.toContain("landing #40");
+    expect(git(fx.main, "log", "-1", "--format=%s")).toBe(before);
+  });
+});
+
 /** What slice-session.sh leaves for the dispatcher, without one. */
 describe("the record of a start", () => {
   const start = (fx: Consumer, bash = "bash") =>
@@ -257,6 +321,7 @@ describe("the record of a start", () => {
     expect(r.stderr).toContain("error: #40 is closed, not open.\n");
     expect(lastStart(c.wt(40))).toEqual({
       state: "failed",
+      by: "script",
       code: 1,
       said: ["error: #40 is closed, not open."],
     });
@@ -287,6 +352,7 @@ describe("the record of a start", () => {
       expect(start(c, "/bin/bash").status).toBe(1);
       expect(lastStart(c.wt(40))).toEqual({
         state: "failed",
+        by: "script",
         code: 1,
         said: ["error: #40 is closed, not open."],
       });
@@ -301,5 +367,151 @@ describe("the record of a start", () => {
 
     expect(r.stderr).toContain("a session is running in");
     expect(lastStart(c.wt(40))).toEqual({ state: "open" });
+  });
+
+  const withAgent = (what: string, configExtra = "") => {
+    c = makeConsumer({
+      worktrees: [40],
+      agent: ["bash", "-c", what, "agent"],
+      configExtra,
+    });
+    return c;
+  };
+  const interrupted = (fx: Consumer) =>
+    existsSync(join(fx.wt(40), ".slice-interrupted"));
+
+  it.runIf(existsSync("/bin/bash"))(
+    "has the error of an agent that did not stay open, from the system's bash too",
+    () => {
+      const fx = withAgent("echo no such flag >&2; exit 255");
+      expect(start(fx, "/bin/bash").status).toBe(255);
+      expect(lastStart(fx.wt(40))).toEqual({
+        state: "failed",
+        by: "agent",
+        code: 255,
+        said: ["no such flag"],
+      });
+      expect(interrupted(fx)).toBe(true);
+      expect(existsSync(join(fx.wt(40), ".slice-live"))).toBe(false);
+    },
+  );
+
+  it.each([
+    ["ended with 0", "exit 0"],
+    ["was ended by a signal", "kill -TERM $$"],
+    ["waits for the DB lock", "touch .slice-lock-wait; exit 1"],
+    ["was relaunched", "echo relaunch > .slice-interrupted; exit 1"],
+    ["said that its turn is over", "touch .slice-finished; exit 1"],
+    [
+      "is marked done",
+      "git commit -q --allow-empty -m x; ./scripts/slice-done.sh; exit 1",
+    ],
+  ])("says that an agent came up that %s", (_, what) => {
+    const fx = withAgent(what);
+    start(fx);
+
+    expect(lastStart(fx.wt(40))).toEqual({ state: "open" });
+    expect(interrupted(fx)).toBe(what.includes("relaunch"));
+    expect(existsSync(join(fx.wt(40), ".slice-ready-to-land"))).toBe(
+      what.includes("slice-done"),
+    );
+  });
+
+  it("says that an agent came up that was open for long enough", () => {
+    const fx = withAgent("touch ../opened; exit 1");
+    const bin = join(fx.root, "bin");
+    mkdirSync(bin);
+    // A minute goes by while the agent is open.
+    writeFileSync(
+      join(bin, "date"),
+      `#!/bin/bash
+if [ "$*" = +%s ] && [ -e "${fx.root}/opened" ]; then echo $(($(/bin/date +%s) + 60)); else exec /bin/date "$@"; fi
+`,
+      { mode: 0o755 },
+    );
+    const r = spawnSync(
+      "bash",
+      [join(AZELF, "scripts", "slice-session.sh"), "40", "--self-land"],
+      {
+        cwd: fx.wt(40),
+        encoding: "utf8",
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+      },
+    );
+    expect(r.status).toBe(1);
+    expect(lastStart(fx.wt(40))).toEqual({ state: "open" });
+    expect(interrupted(fx)).toBe(false);
+  });
+
+  it("does not say so while the agent has only just been opened", () => {
+    const fx = withAgent(
+      "cp $(git rev-parse --git-path azelf-start) ../record",
+    );
+    start(fx);
+    const record = git(
+      fx.wt(40),
+      "rev-parse",
+      "--path-format=absolute",
+      "--git-path",
+      "azelf-start",
+    );
+    writeFileSync(record, readFileSync(join(fx.root, "record"), "utf8"));
+    expect(lastStart(fx.wt(40))).toEqual({ state: "opening" });
+    writeFileSync(record, `open ${Math.floor(Date.now() / 1000) - 6}\n`);
+    expect(lastStart(fx.wt(40))).toEqual({ state: "open" });
+  });
+
+  // In a terminal the agent has its error output there itself, so what it said
+  // can only be read off a tmux pane. macOS's `script` makes the terminal.
+  it.runIf(process.platform === "darwin").each([
+    ["reads the agent's error off its tmux pane", "[ -t 2 ] && exit 3", "", 3],
+    [
+      "has bash's error for a command that is not there",
+      "exit 0",
+      'wrapCommand: ["no-such-wrapper"],',
+      127,
+    ],
+  ])("in a terminal, %s", (_, what, extra, code) => {
+    const fx = withAgent(what, extra);
+    const bin = join(fx.root, "bin");
+    mkdirSync(bin);
+    writeFileSync(
+      join(bin, "tmux"),
+      `#!/bin/bash
+case "$1" in
+  display-message) echo "/dev/$(ps -o tty= -p $$ | tr -d ' ')" ;;
+  capture-pane) printf 'old\\n── launching fake ──\\n\\nno such flag\\n\\n' ;;
+esac
+`,
+      { mode: 0o755 },
+    );
+    spawnSync(
+      "script",
+      [
+        "-q",
+        "/dev/null",
+        "bash",
+        join(AZELF, "scripts", "slice-session.sh"),
+        "40",
+        "--self-land",
+      ],
+      {
+        cwd: fx.wt(40),
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+        env: {
+          ...process.env,
+          PATH: `${bin}:${process.env.PATH}`,
+          TMUX_PANE: "%1",
+        },
+      },
+    );
+    const record = lastStart(fx.wt(40));
+    expect(record).toMatchObject({ state: "failed", by: "agent", code });
+    expect(record?.state === "failed" && record.said).toEqual([
+      code === 127
+        ? expect.stringContaining("no-such-wrapper: command not found")
+        : "no such flag",
+    ]);
   });
 });

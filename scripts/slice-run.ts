@@ -203,11 +203,12 @@ import {
 // can print it where there is no slice.config.ts for this file to load.
 import { USAGE, VALUE_FLAGS, unknownFlag, wantsHelp } from "./slice-run-usage";
 // How far the last start of a slice's session got; see noteStarts.
-import { type Start, forgetStart, howItEnded, lastStart } from "./slice-start";
+import { forgetStart, howItEnded, lastStart } from "./slice-start";
 // What a project's own `startCheck` answered; the asking is a process of its own.
 import {
   type StartAnswer,
   type StartRefusal,
+  printable,
   refusalLine,
   refusalRest,
   startCheckTimeoutMs,
@@ -1668,12 +1669,19 @@ function endAgentUnder(pid: number): boolean {
   const wait = (ms: number) =>
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
   run(["pkill", "-TERM", "-P", String(pid)], { allowFail: true });
-  for (let waited = 0; kids() && waited < 10; waited += 1) wait(500);
-  if (kids()) {
+  // Not asked again once the answer was no: what the shell itself runs on its way
+  // out (`git`, `rm`) would be taken for an agent that is still there, and killed.
+  let left = kids();
+  for (let waited = 0; left && waited < 10; waited += 1) {
+    wait(500);
+    left = kids();
+  }
+  if (left) {
     run(["pkill", "-KILL", "-P", String(pid)], { allowFail: true });
     wait(500);
+    left = kids();
   }
-  return !kids();
+  return !left;
 }
 
 /**
@@ -3660,6 +3668,24 @@ function openSessions(ids: TicketId[]): void {
 }
 
 /**
+ * Did the last start of this slice come up? Its own record says so
+ * (slice-start.ts). `.slice-live` is there from the claim on, so a round can see
+ * a session in a start that is about to fail. Without a record, from a
+ * slice-session.sh older than it, the marker is all there is.
+ *
+ * One that was still `opening` and has no session now was killed with its tab, or
+ * it would have written how it ended. That is no failed start. The session is
+ * asked first, because a start that fails writes its record before it lets go of
+ * `.slice-live`.
+ */
+function cameUp(n: TicketId): boolean {
+  const live = hasSession(n);
+  const start = lastStart(worktreeFor(n));
+  if (start === null) return live;
+  return start.state === "open" || (start.state === "opening" && !live);
+}
+
+/**
  * The launches that have an answer by now: a session that came up, or a window
  * that ran out without one. Called each round before anything is started. It used
  * to be read after the starts, and with a free slot the slice had been started
@@ -3667,13 +3693,8 @@ function openSessions(ids: TicketId[]): void {
  * 2026-12-29 a slice-session.sh that ended with an error got a new tab every two
  * minutes, and the run said nothing about it.
  *
- * A session has come up when its agent was open, which its own record says
- * (slice-start.ts). `.slice-live` is there from the claim on, so a round can see
- * a session in a start that is about to fail. Without a record, from a
- * slice-session.sh older than it, the marker is all there is.
- *
- * An agent that was open and has gone by the time a round looks is no failed
- * start either. Its launch keeps the slice until the window is over, as before.
+ * An agent that came up and has gone by the time a round looks is no failed start.
+ * Its launch keeps the slice until the window is over, as before.
  *
  * MAX_FAILED_STARTS in a row park the slice: the next one would end the same way,
  * and its slot is another ticket's. Not where the command was printed for a
@@ -3683,59 +3704,61 @@ function noteStarts(tickets: Ticket[]): void {
   for (const t of tickets) {
     const byStart = parked.get(t.id)?.kind === "start";
     if (!t.open || !(launchedAt.has(t.id) || byStart)) continue;
-    const start = lastStart(worktreeFor(t.id));
-    const live = hasSession(t.id);
-    if (live ? start === null || start.state === "open" : isOpened(start)) {
-      failedStarts.delete(t.id);
-      if (live) launchedAt.delete(t.id);
-      // Started by hand, as the park line says.
-      if (live && byStart) {
-        parked.delete(t.id);
-        console.log(`  ${ref(t.id)}: its session is up — no longer parked`);
-      }
+    if (!cameUp(t.id)) continue;
+    failedStarts.delete(t.id);
+    if (hasSession(t.id)) launchedAt.delete(t.id);
+    // Started by hand, as the park line says.
+    if (byStart) {
+      parked.delete(t.id);
+      console.log(`  ${ref(t.id)}: its session came up — no longer parked`);
     }
   }
   // `occupied` holds a launch until its window is over, and a slice-session.sh
   // still on its way to its marker for as long as it runs. A slice that was
   // marked done came up.
   for (const t of idleWorktrees(tickets)) {
-    if (!launchedAt.delete(t.id)) continue;
+    if (!launchedAt.delete(t.id) || cameUp(t.id)) continue;
     const start = lastStart(worktreeFor(t.id));
-    if (isOpened(start)) continue;
-    const said = start?.state === "failed" ? start.said.map(plainLine) : [];
+    const said = start?.state === "failed" ? start.said.map(printable) : [];
     const lines = said.map((l) => `\n       ${l}`).join("");
     const how = howItEnded(start);
-    const count = (failedStarts.get(t.id) ?? 0) + 1;
-    if (!toPaste.has(t.id)) {
-      if (count >= MAX_FAILED_STARTS) {
-        parkUnstarted(
-          t,
-          `no session came up in ${count} starts in a row: ${how}. Look at its tab, or start it by hand, which shows the error: ${byHand(
-            t.id,
-          )}${lines}`,
-        );
-        continue;
-      }
-      failedStarts.set(t.id, count);
+    const launched = `[round ${round}] never came up: ${ref(
+      t.id,
+    )} — launched via ${launcher.name} over ${Math.round(
+      launcher.startingGraceMs / 1000,
+    )}s ago and ${how}`;
+    const next = `. Check where it should have opened; it will be relaunched.${lines}`;
+    if (toPaste.has(t.id)) {
+      console.log(`${launched}${next}`);
+      continue;
     }
+    const count = (failedStarts.get(t.id) ?? 0) + 1;
+    if (count >= MAX_FAILED_STARTS) {
+      parkUnstarted(
+        t,
+        `no session came up in ${count} starts in a row: ${how}. Look at its tab, or start it by hand, which shows the error: ${byHand(
+          t.id,
+        )}${lines}`,
+      );
+      continue;
+    }
+    failedStarts.set(t.id, count);
     console.log(
-      `[round ${round}] never came up: ${ref(t.id)} — launched via ${
-        launcher.name
-      } over ${Math.round(launcher.startingGraceMs / 1000)}s ago and ${how}${
-        toPaste.has(t.id)
-          ? ""
-          : ` (start ${count} of ${MAX_FAILED_STARTS} before it is parked)`
-      }. Check where it should have opened; it will be relaunched.${lines}`,
+      `${launched} (start ${count} of ${MAX_FAILED_STARTS} before it is parked)${next}`,
     );
   }
 }
 
-const isOpened = (start: Start | null) => start?.state === "open";
-
-/** A line of a session's output, without its colours. */
-const plainLine = (l: string) =>
-  // biome-ignore lint/suspicious/noControlCharactersInRegex: that is what a colour is
-  terminalSafe(l.replace(/\x1b\[[0-9;]*[A-Za-z]/g, ""));
+/**
+ * What only the next round can say of this slice, because it changed in the middle
+ * of this one:
+ *  - the window of its launch ran out after `noteStarts` looked. Started again now,
+ *    that launch would never be reported or counted.
+ *  - under --auto its session ended, finished, after this round looked for lands. It
+ *    is to land, not to be started again.
+ */
+const nextRoundSays = (n: TicketId) =>
+  hasWorktree(n) && (launchedAt.has(n) || (autoLand && autoFinished(n)));
 
 /**
  * What a person types to see a start fail: what the launcher ran. The autostart
@@ -10700,7 +10723,7 @@ try {
     const notYetAsked = (): Ticket[] => {
       const left = () =>
         runnable(tickets, holder !== "").filter(
-          (t) => !tried.has(t.id) && !unasked.has(t.id),
+          (t) => !tried.has(t.id) && !unasked.has(t.id) && !nextRoundSays(t.id),
         );
       let ready = left();
       // A land takes as long as its gates and its review do, so the labels read

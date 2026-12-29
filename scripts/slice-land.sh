@@ -599,17 +599,22 @@ fi
 # the KILL fallback covers one that does not forward it. Never fatal — the
 # land is pushed by now, and the worst case is the tab you close by hand.
 end_agent_under() {
-  local session=$1 waited=0
+  local session=$1 waited=0 left=true
   pkill -TERM -P "$session" 2>/dev/null || true
-  while pgrep -P "$session" >/dev/null 2>&1 && [[ $waited -lt 10 ]]; do
+  # Not asked again once the answer was no: what that shell itself runs on its way
+  # out (`git`, `rm`) would be taken for an agent that is still there, and killed.
+  pgrep -P "$session" >/dev/null 2>&1 || left=false
+  while $left && [[ $waited -lt 10 ]]; do
     sleep 0.5
     waited=$((waited + 1))
+    pgrep -P "$session" >/dev/null 2>&1 || left=false
   done
-  if pgrep -P "$session" >/dev/null 2>&1; then
+  if $left; then
     pkill -KILL -P "$session" 2>/dev/null || true
     sleep 0.5
+    pgrep -P "$session" >/dev/null 2>&1 || left=false
   fi
-  if pgrep -P "$session" >/dev/null 2>&1; then
+  if $left; then
     echo "    could not end the agent under pid $session — close that tab yourself."
   else
     echo "    ended the agent in that tab — the session exits and the tab closes."
