@@ -120,4 +120,43 @@ describe("a prep that fails for a reason of the ticket's own", () => {
     await d.until("✗ #40 is not started again");
     expect(await d.exited).toBe(1);
   });
+
+  it("gives its slot to a ticket the tracker does answer for", async () => {
+    const fx = consumer();
+    fx.setTicket("41", { blockedBy: ["42"] });
+    d = startDispatcher(fx, [...ARGS, "--max", "1", "40", "41"]);
+    await d.until("start 1 of 3");
+    fx.trackerDown("40");
+    await d.until("couldn't read #40");
+    fx.setTicket("42", { state: "closed" });
+    await d.until("started #41");
+
+    expect(d.output()).toMatch(
+      /#40 failed to prep — skipping this round\n\[round \d+\] starting #41 next\n/,
+    );
+    expect(d.output()).not.toContain("is not started again");
+  });
+
+  // The record of the session before said that it came up. Read after the park, it
+  // took the ticket up again, and the run went on for good.
+  it("stays parked in a worktree whose earlier session came up", async () => {
+    c = makeConsumer({
+      remote: true,
+      launch: true,
+      startingGraceMs: 1_000,
+      agent: ["bash", "-c", "touch ../broken", "agent"],
+      configExtra:
+        'install: ["bash", "-c", "[ ! -e ../broken ] || { echo no such package; exit 7; }"],',
+    });
+    d = startDispatcher(c, [...ARGS, "40"]);
+    await d.until("✗ #40 is not started again");
+    await d.until("nothing can advance — every open slice is parked.");
+
+    expect(await d.exited).toBe(1);
+    const out = d.output();
+    expect(count(out, "started #40")).toBe(1);
+    expect(count(out, "failed to prep")).toBe(3);
+    expect(out).not.toContain("its session came up");
+    expect(existsSync(c.wt(40))).toBe(true);
+  });
 });

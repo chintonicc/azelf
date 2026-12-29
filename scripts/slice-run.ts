@@ -3909,8 +3909,14 @@ const byHand = (n: TicketId): string =>
  *
  * Not while the tracker cannot be read: slice-session.sh asks it too, and an outage
  * the run waits out would park every ticket left.
+ *
+ * In a worktree from before, the record of the last start is an earlier session's,
+ * and a prep writes none. Left there, its `open` would be read as the answer to the
+ * park, and `noteStarts` would take the slice up again in the next round, for as
+ * long as the run goes on.
  */
 function prepFailed(t: Ticket, status: number | null): void {
+  if (hasWorktree(t.id)) forgetStart(worktreeFor(t.id));
   const said = prepSaid(commonDir(), t.id).map(printable);
   const failed = `  ! ${ref(t.id)} failed to prep — skipping this round`;
   if (unreadable.has(t.id)) {
@@ -6792,8 +6798,10 @@ function repairResolution(t: Ticket, failure: string): boolean {
  * #246 it was an account out of Actions minutes, read as red gates.
  *
  * `start` is the one that is not about a land: a slice whose session did not come
- * up (`noteStarts`), or whose prep failed (`prepFailed`). What un-parks it starts a session again. No base trigger: the
- * worktree the start failed in stays as it is when the base moves.
+ * up (`noteStarts`), or whose prep failed (`prepFailed`). What un-parks it starts a
+ * session again. No base trigger: a worktree the start failed in stays as it is when
+ * the base moves, and a base that fails every prep holds the starts instead of
+ * parking a ticket (`baseStale`).
  */
 type ParkKind = "rebase" | "gates" | "review" | "land" | "ci" | "start";
 type Parked = {
@@ -11084,8 +11092,9 @@ try {
       (t) => !heldOnDisk.includes(t) && !(heldOnBase && isNew(t)),
     );
     /** Gives the free slots out again, and says so when that changes who is next. */
-    const giveOutAgain = (before: Ticket[]) => {
+    const giveOutAgain = (before: Ticket[], onlyRead = false) => {
       starting = startable()
+        .filter((o) => !onlyRead || !unreadable.has(o.id) || before.includes(o))
         .slice(0, slotsLeft())
         .filter((o) => !isNew(o) || (room && !baseHoldsStarts()));
       if (starting.some((o, i) => o !== before[i])) {
@@ -11168,11 +11177,11 @@ try {
           noteBaseStale();
         } else {
           prepFailed(t, status);
-          // In an outage the next one would fail the same way, after its own wait
-          // for the tracker.
-          if (unreadable.has(t.id)) continue;
         }
-        giveOutAgain(starting);
+        // Of a ticket the tracker does not answer for, the slot goes to one it does
+        // answer for. The next one in the same outage would fail the same way, after
+        // its own wait for the tracker.
+        giveOutAgain(starting, unreadable.has(t.id));
       }
       if (prepped.length) {
         openSessions(prepped);

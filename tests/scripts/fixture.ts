@@ -39,9 +39,10 @@ import { WAIT_LIMIT_MS } from "../limits";
  *
  * Two switches stand in for a network that comes and goes, each a file in
  * the fixture root: while `tracker-down` exists, `get` and `body` throw as
- * the GitHub adapter does; while `close-fails` exists, `close` throws. A
- * third stands in for a machine that sleeps mid-call: while `tracker-held`
- * exists, `get` and `body` wait (only the one it names, when it names one).
+ * the GitHub adapter does (only for the ticket it names, when it names one);
+ * while `close-fails` exists, `close` throws. A third stands in for a machine
+ * that sleeps mid-call: while `tracker-held` exists, `get` and `body` wait
+ * (only the one it names, when it names one).
  */
 export const AZELF = resolve(__dirname, "..", "..");
 
@@ -108,8 +109,8 @@ export type Consumer = {
   ticketsFile: string;
   /** Change what the fake tracker answers for one ticket from now on. */
   setTicket: (id: string, patch: FakeTicket) => void;
-  /** Make the fake tracker's reads throw, or answer again. */
-  trackerDown: (down: boolean) => void;
+  /** Make the fake tracker's reads throw (only those of the ticket named), or answer again. */
+  trackerDown: (down: boolean | string) => void;
   /** Make the fake tracker's `close` throw, or work again. */
   closeFails: (fails: boolean) => void;
   /** Make the fake tracker's reads wait until released (only `get` or only `body` when named), or release them. */
@@ -338,6 +339,13 @@ const TICKETS = ${JSON.stringify(ticketsFile)};
 const DOWN = ${JSON.stringify(join(root, "tracker-down"))};
 const CLOSE_FAILS = ${JSON.stringify(join(root, "close-fails"))};
 const HELD = ${JSON.stringify(join(root, "tracker-held"))};
+const down = (id: string) => {
+  try {
+    return ["", id].includes(readFileSync(DOWN, "utf8"));
+  } catch {
+    return false;
+  }
+};
 const held = (call: string) => {
   try {
     const only = readFileSync(HELD, "utf8");
@@ -373,7 +381,7 @@ const tracker: Tracker = {
     }),
   get: (id) => {
     waitWhileHeld("get");
-    if (existsSync(DOWN)) unreachable(\`issue view \${id}\`);
+    if (down(id)) unreachable(\`issue view \${id}\`);
     const t = ticket(id);
     return {
       id,
@@ -404,7 +412,7 @@ ${
   },
   body: (id) => {
     waitWhileHeld("body");
-    if (existsSync(DOWN)) unreachable(\`issue view \${id}\`);
+    if (down(id)) unreachable(\`issue view \${id}\`);
     return ticket(id).body;
   },
   children: (id) => ticket(id).children ?? [],${
@@ -496,7 +504,10 @@ export default {
     closeFile,
     ticketsFile,
     setTicket,
-    trackerDown: toggle("tracker-down"),
+    trackerDown: (on: boolean | string) => {
+      if (on === false) rmSync(join(root, "tracker-down"), { force: true });
+      else writeFileSync(join(root, "tracker-down"), on === true ? "" : on);
+    },
     closeFails: toggle("close-fails"),
     trackerHeld: (on: boolean | "get" | "body") => {
       if (on === false) rmSync(join(root, "tracker-held"), { force: true });
