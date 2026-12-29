@@ -1,11 +1,17 @@
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { type Consumer, fakeSession, startDispatcher } from "./fixture";
+import {
+  type Consumer,
+  fakeSession,
+  sleepingClock,
+  startDispatcher,
+} from "./fixture";
 import {
   azelfRelaunch,
   azelfRetry,
   endAfterEach,
+  moreRounds,
   sessions,
 } from "./runFixture";
 import { WORKS, count, done, landed, make, start } from "./stuckFixture";
@@ -177,6 +183,31 @@ describe("agents that crash for every ticket", () => {
       /the session of #\d+ did not crash — starting tickets again as before/,
     );
     expect(d.output()).not.toContain("is not started again");
+  });
+
+  it("does not take a sleep for time in which a session stayed open", async () => {
+    // The session that finds `../nap` holds the tracker's answer until the Mac has
+    // slept for an hour, so the sleep falls inside a round. It crashes a second later.
+    const { fx } = crashing(
+      "*",
+      {},
+      `if rm ../nap 2>/dev/null; then
+  printf get > ../tracker-held; sleep 1.5
+  echo 3600000 > ../slept-ms; rm ../tracker-held; sleep 1; touch ../napped
+fi; kill -KILL $$`,
+    );
+    const d = start(fx, ["--max", "2", "40", "41", "42"], {
+      ...sleepingClock(fx).env,
+      SLICE_SLEEP_GAP_SECONDS: "600",
+    });
+    await d.until(ALL);
+    writeFileSync(join(fx.root, "nap"), "");
+    while (!existsSync(join(fx.root, "napped"))) {
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    await moreRounds(d, 3);
+    expect(d.output()).not.toContain("did not crash");
+    expect(count(d, ALL)).toBe(1);
   });
 
   it("takes back the park of the ticket that had the only slot, and ends the run after the time", async () => {

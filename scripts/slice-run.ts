@@ -3522,9 +3522,9 @@ function waitingOn(
  * closes the ticket, which is what frees the slot.
  *
  * Not one that is parked because no session came up in it, or because its sessions
- * left without finishing, with no commit and a clean tree. Nothing was done in it,
- * and the others of the group would wait for it until someone looked. One with work
- * in it keeps the slot.
+ * left without finishing or crashed, with no commit and a clean tree. Nothing was
+ * done in it, and the others of the group would wait for it until someone looked.
+ * One with work in it keeps the slot.
  *
  * Two can have a worktree, when one was prepped by hand or before the label was
  * set, or is taken up again after such a park. The first in the list has the slot
@@ -4013,9 +4013,11 @@ const noneLasts = (): boolean => crashedInARow.size >= 2;
 const startsFail = (): boolean => noneComesUp() || noneLasts();
 
 /** Has that lasted too long? A sleep starts the time again: nothing was tried in it. */
-const startsGivenUp = (): boolean =>
-  (noneComesUp() && awakeSince(failingStartsSince) >= startOutageMs) ||
-  (noneLasts() && awakeSince(crashingSince) >= startOutageMs);
+const noneCameUpInTime = (): boolean =>
+  noneComesUp() && awakeSince(failingStartsSince) >= startOutageMs;
+const noneLastedInTime = (): boolean =>
+  noneLasts() && awakeSince(crashingSince) >= startOutageMs;
+const startsGivenUp = (): boolean => noneCameUpInTime() || noneLastedInTime();
 
 /**
  * Is it time for the next try? One per window of the launcher: a launch has its
@@ -4289,8 +4291,7 @@ function lastedAt(n: TicketId): number | null {
     const longest =
       Math.max(...[...crashedInARow.values()].map((c) => c.last.lastedMs)) +
       1000;
-    const open = Date.now() - Math.max(since, wokeAt);
-    if (open >= Math.max(2 * longest, launcher.startingGraceMs)) {
+    if (awakeSince(since) >= Math.max(2 * longest, launcher.startingGraceMs)) {
       times.push(since);
     }
   }
@@ -12064,7 +12065,8 @@ try {
      * nothing more, and ends when they are done.
      */
     if (startsGivenUp() && !once) {
-      const comesUp = !noneComesUp();
+      // By the one whose time is over: the other may have begun just now.
+      const comesUp = !noneCameUpInTime();
       const since = comesUp
         ? `every agent has crashed since ${clock(
             crashingSince,

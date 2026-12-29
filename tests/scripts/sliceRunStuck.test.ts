@@ -163,7 +163,7 @@ describe("a parked ticket of the exclusiveLockLabel group", () => {
     );
   });
 
-  /** #40's sessions do `first` and leave, which parks it after the second. */
+  /** #40's sessions do `first` and leave, which parks it. */
   const leaves = (first: string) =>
     labelled({
       agent: [
@@ -184,6 +184,20 @@ describe("a parked ticket of the exclusiveLockLabel group", () => {
     const out = d.output();
     expect(out).toContain(LEFT);
     expect(out.indexOf("starting #41"), out).toBeGreaterThan(out.indexOf(LEFT));
+    expect(landed(fx)).toEqual(["feat: 41"]);
+  });
+
+  it("leaves the slot to the next one when its agent crashed without doing anything", async () => {
+    const fx = leaves("kill -KILL $$");
+    const d = start(fx, ["40", "41"]);
+
+    expect(await d.exited).toBe(1);
+    const out = d.output();
+    const parked = out.indexOf(
+      "#40 is not started again — its agent crashed 3 times in a row",
+    );
+    expect(parked, out).toBeGreaterThanOrEqual(0);
+    expect(out.indexOf("starting #41"), out).toBeGreaterThan(parked);
     expect(landed(fx)).toEqual(["feat: 41"]);
   });
 

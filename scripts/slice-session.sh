@@ -181,7 +181,7 @@ started_in="$PWD"
 # whoever ended the agent has signalled every child of this script.
 record=""
 record_of=""
-record_start() { # <the record's first line>, then the error output
+record_start() { # <the record's first line>, then the error output, or the exit code after `open`
   local dir="${worktree_path:-$started_in}" live=""
   $records && [[ -d "$dir" ]] || return 0
   if [[ "$record_of" != "$dir" ]]; then

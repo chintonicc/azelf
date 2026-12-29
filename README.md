@@ -1980,10 +1980,10 @@ A ticket carrying that label is known to need the lock, so the dispatcher starts
 labelled tickets one at a time: while one has a worktree and has not landed, the
 others wait, and the plan marks them `[db]` and counts them as one slot in the widest
 wave. A ticket that is parked because [no session came up](#a-session-that-never-comes-up),
-or because [its sessions left without finishing](#a-session-that-leaves-without-finishing),
-gives that turn to the next one, as long as there is no commit in its worktree and nothing
-uncommitted. One with work in it keeps it. Without the label, two such tickets in one wave both open a session, and one of them
-is refused at `claim` and exits having done nothing.
+or because its sessions [left without finishing](#a-session-that-leaves-without-finishing) or
+[crashed](#troubleshooting), gives that turn to the next one, as long as there is no commit
+in its worktree and nothing uncommitted. One with work in it keeps it. Without the label, two
+such tickets in one wave both open a session, and one of them is refused at `claim` and exits having done nothing.
 
 **Set this to `[]` and the lock becomes a no-op, which is right almost everywhere.**
 It earns its place only when you have one live shared resource with no
