@@ -44,13 +44,19 @@
  * What is left of the plain form is `unfrozen`, for a prep only. It may run over
  * a worktree whose session has changed package.json and not the lockfile yet.
  * The frozen form exits 1 there, and the ticket could not be started again.
- * slice-session.sh falls back to `unfrozen` in that case and in no other. When
- * the base's own lockfile does not match, the prep fails and says what to do on
- * the base, as every reinstall there would.
+ * slice-session.sh falls back to `unfrozen` in that case and in no other.
+ *
+ * WHEN THE LOCKFILE DOES NOT MATCH
+ * --------------------------------
+ * A slice that changed package.json and not the lockfile is stopped at its land
+ * (`lockfileRed` in slice-run.ts). On a base that is broken all the same, a prep
+ * of a new worktree fails with PREP_BASE_STALE, and the dispatcher starts nothing
+ * new until the base has moved. A worktree that is there already is installed
+ * with `unsaved` (`frozenBun`), so that its slice can go on and land.
  */
 
 import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 
 export type InstallPhase = "prep" | "reinstall";
 
@@ -135,6 +141,49 @@ export function installFor(
   }
   return detectInstall(dir, phase);
 }
+
+/** What bun says when a frozen install finds a lockfile that does not match. */
+const FROZEN_REFUSAL = "lockfile is frozen";
+export const saysLockfileIsStale = (out: string): boolean =>
+  out.includes(FROZEN_REFUSAL);
+
+/**
+ * For an install that is bun's frozen form, the default's or a configured one:
+ * the lockfile it holds `dir` to, and the form that installs what package.json
+ * says and writes no lockfile. Null for every other install, and without a
+ * lockfile: neither can fail over one of bun's that does not match.
+ */
+export function frozenBun(
+  argv: string[],
+  dir: string,
+): { lockfile: string; unsaved: string[] } | null {
+  const [bin = "", verb = "", ...rest] = argv;
+  if (basename(bin) !== "bun") return null;
+  const install = verb === "install" || verb === "i";
+  if (verb !== "ci" && !(install && rest.includes("--frozen-lockfile"))) {
+    return null;
+  }
+  const lockfile = ["bun.lock", "bun.lockb"].find((f) =>
+    existsSync(join(dir, f)),
+  );
+  if (!lockfile) return null;
+  return {
+    lockfile,
+    unsaved: [
+      bin,
+      "install",
+      ...rest.filter((a) => a !== "--frozen-lockfile"),
+      "--no-save",
+    ],
+  };
+}
+
+/**
+ * What slice-session.sh exits with when it could not install a new worktree
+ * because the lockfile on the base does not match, and still does not on the
+ * newest base there is. Written by hand there: change both together.
+ */
+export const PREP_BASE_STALE = 78;
 
 /** `npm ci`, for a message. */
 export const installName = (argv: string[]): string => argv.join(" ");

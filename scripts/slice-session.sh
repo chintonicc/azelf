@@ -156,6 +156,11 @@ done
 # provision: the dispatcher sees how those end.
 records=true
 if $prep_only || $provision; then records=false; fi
+# A prep of the dispatcher's says why it failed too, in a file in the common git
+# dir: its worktree goes, and the git dir of that with it. slice-start.ts reads it
+# (`prepSaid`).
+prep_says=false
+if $prep_only && $dispatched; then prep_says=true; fi
 agent_open=false
 # Who ended the start, as the record says it: this script, or the agent.
 failed_by="failed"
@@ -237,11 +242,14 @@ on_exit() {
     if [[ -n "$said_dir" ]]; then said="$(tail -n 15 "$said_dir/said" 2>/dev/null || true)"; fi
     record_start "$failed_by $code" "$said"
   fi
+  if $prep_says && [[ $code -ne 0 && -n "$said_dir" && -n "${_slice_common:-}" ]]; then
+    tail -n 15 "$said_dir/said" >"$_slice_common/azelf-prep-$ticket" 2>/dev/null || true
+  fi
   if [[ -n "$said_dir" ]]; then rm -rf "$said_dir"; fi
   if $claimed; then remove_own_live_marker; fi
 }
 trap on_exit EXIT
-if $records; then keep_errors; fi
+if $records || $prep_says; then keep_errors; fi
 
 # The CONSUMER repo's root — not this package's.
 #
@@ -493,7 +501,10 @@ fi
 # ─── Create the worktree ────────────────────────────────────────────────
 # Whether this run made the branch from the base, so nothing is on it yet.
 cut_new=false
+# Whether the worktree was there before this run.
+reused=false
 if git worktree list --porcelain | grep -qx "worktree $worktree_path"; then
+  reused=true
   echo "✓ worktree already exists at $worktree_path — reusing it"
 elif git show-ref --verify --quiet "refs/heads/$branch"; then
   git worktree add "$worktree_path" "$branch"
@@ -601,12 +612,19 @@ fi
 # SLICE_INSTALL_UNFROZEN is the way back from bun's frozen form, empty for every
 # other step. A session that has changed a package.json and not the lockfile yet
 # can be started again only with the plain form, which brings the lockfile up to
-# date. Any other lockfile that does not match is not this prep's to rewrite.
+# date. Any other lockfile that does not match is not this prep's to rewrite: on
+# the base's, a slice that has a worktree goes on with SLICE_INSTALL_UNSAVED, which
+# writes none, and a new worktree is not made.
 run_install() { # <attempts> <command…>
   local attempts="$1"
   shift
   (cd "$SLICE_AZELF_DIR" && bun scripts/slice-install-run.ts \
     "$worktree_path" "$SLICE_INSTALL_TIMEOUT_MINUTES" "$attempts" "$@")
+}
+# The same, for the dispatcher with all it prints in the error output, which is
+# what is kept of a prep that fails: pnpm reports its errors on stdout.
+install_with() { # <command…>
+  if $prep_says; then run_install 2 "$@" >&2; else run_install 2 "$@"; fi
 }
 # The base commit the branch sits on. Asked of both bases at once, which answers
 # with the newer one: a worktree is cut from origin's when the local base is
@@ -623,6 +641,16 @@ slice_changed() { # <merge-base> <pathspec>
   ! git -C "$worktree_path" diff --quiet "$1" -- "$2" ||
     [[ -n "$(git -C "$worktree_path" ls-files --others --exclude-standard -- "$2")" ]]
 }
+# Whether the base as a new worktree would be cut from it now has the package.json
+# and lockfile files of <commit>. A branch from before can sit on an older base.
+base_still_has() { # <commit>
+  local tip="refs/heads/$SLICE_BASE_BRANCH" origin="refs/remotes/origin/$SLICE_BASE_BRANCH"
+  if git show-ref --verify --quiet "$origin" &&
+    { ! git show-ref --verify --quiet "$tip" || git merge-base --is-ancestor "$tip" "$origin"; }; then
+    tip="$origin"
+  fi
+  git diff --quiet "$1" "$tip" -- ':(glob)**/package.json' bun.lock bun.lockb bunfig.toml
+}
 # Whether the install failed over the lockfile, and not over the network or a
 # postinstall: bun exits 1 for all of them. Asked again as a dry run, which
 # writes nothing, because the install's own output went straight to the terminal.
@@ -634,32 +662,48 @@ lockfile_is_stale() {
 if [[ ${#SLICE_INSTALL[@]} -gt 0 ]]; then
   installed=("${SLICE_INSTALL[@]}")
   install_code=0
-  run_install 2 "${installed[@]}" || install_code=$?
+  install_with "${installed[@]}" || install_code=$?
   base_is_stale=false
-  if [[ $install_code -eq 1 && ${#SLICE_INSTALL_UNFROZEN[@]} -gt 0 ]] &&
+  # Empty from a bridge that predates it.
+  lockfile="${SLICE_INSTALL_LOCKFILE:-}"
+  if [[ $install_code -eq 1 && -n "$lockfile" ]] &&
     lockfile_is_stale && cut_at="$(slice_merge_base)"; then
     if slice_changed "$cut_at" ':(glob)**/package.json'; then
-      installed=("${SLICE_INSTALL_UNFROZEN[@]}")
-      echo "  this slice changed package.json and $SLICE_INSTALL_WHY does not have it yet — running '${installed[*]}', which updates $SLICE_INSTALL_WHY"
-      install_code=0
-      run_install 2 "${installed[@]}" || install_code=$?
-    elif ! slice_changed "$cut_at" "$SLICE_INSTALL_WHY"; then
-      base_is_stale=true
+      if [[ ${#SLICE_INSTALL_UNFROZEN[@]} -gt 0 ]]; then
+        installed=("${SLICE_INSTALL_UNFROZEN[@]}")
+        echo "  this slice changed package.json and $lockfile does not have it yet — running '${installed[*]}', which updates $lockfile"
+        install_code=0
+        install_with "${installed[@]}" || install_code=$?
+      fi
+    elif ! slice_changed "$cut_at" "$lockfile"; then
+      if $reused; then
+        installed=("${SLICE_INSTALL_UNSAVED[@]}")
+        echo "  $lockfile does not match package.json on $SLICE_BASE_BRANCH, and this slice changed neither — running '${installed[*]}', which leaves $lockfile as it is"
+        install_code=0
+        install_with "${installed[@]}" || install_code=$?
+      else
+        base_is_stale=true
+      fi
     fi
   fi
   if [[ $install_code -ne 0 ]]; then
     echo "error: '${installed[*]}' failed in the new worktree." >&2
+    failed_with=1
     if $base_is_stale; then
-      then_do="start $ticket_ref again"
-      if ! $cut_new; then then_do="rebase $branch onto it, and $then_do"; fi
-      echo "error: $SLICE_INSTALL_WHY does not match package.json on $SLICE_BASE_BRANCH, where this slice was cut: run '${SLICE_INSTALL_UNFROZEN[*]}' on $SLICE_BASE_BRANCH, commit $SLICE_INSTALL_WHY, then $then_do." >&2
+      # PREP_BASE_STALE in slice-install.ts. The dispatcher says the rest, once.
+      if base_still_has "$cut_at"; then failed_with=78; fi
+      if ! $dispatched || [[ $failed_with -eq 1 ]]; then
+        then_do="start $ticket_ref again"
+        if ! $cut_new; then then_do="rebase $branch onto it, and $then_do"; fi
+        echo "error: $lockfile does not match package.json on $SLICE_BASE_BRANCH, where this slice was cut: run 'bun install' on $SLICE_BASE_BRANCH, commit $lockfile, then $then_do." >&2
+      fi
       # A branch left here would keep the old base: the next start checks it out
       # again, and would fail on the same lockfile after the base is repaired.
       if $cut_new && git worktree remove --force "$worktree_path" && git branch -q -D "$branch"; then
         echo "       removed the new worktree and its branch, so the next start is cut from the repaired $SLICE_BASE_BRANCH." >&2
       fi
     fi
-    exit 1
+    exit "$failed_with"
   fi
   echo "✓ dependencies installed (${installed[*]})"
 else

@@ -517,7 +517,7 @@ describe("the disk floor and a failed prep", () => {
     expect(existsSync(c.wt(40))).toBe(false);
   });
 
-  it("removes a worktree its failed prep created, every time, and keeps the branch", async () => {
+  it("removes a worktree its failed prep created, every time, with the branch it made", async () => {
     c = makeConsumer({
       remote: true,
       agent: ["true"],
@@ -531,9 +531,23 @@ describe("the disk floor and a failed prep", () => {
     await d.until(new RegExp(`(${REMOVED}[\\s\\S]*){2}\\[round`));
 
     expect(d.output()).toContain("! #40 failed to prep — skipping this round");
-    expect(d.output()).toContain("on existing local branch ticket/40");
+    expect(d.output()).not.toContain("on existing local branch ticket/40");
     expect(existsSync(c.wt(40))).toBe(false);
     expect(git(c.main, "worktree", "list")).not.toContain("ticket-40");
+    expect(git(c.main, "branch", "--list", "ticket/40")).toBe("");
+  });
+
+  it("keeps a branch that was there before the prep", () => {
+    c = makeConsumer({ remote: true, agent: ["true"] });
+    writeFileSync(join(c.main, "package.json"), BAD_PACKAGE);
+    git(c.main, "commit", "-qam", "chore: a dependency that is not there");
+    git(c.main, "push", "-q", "origin", "main");
+    git(c.main, "branch", "ticket/40");
+
+    const r = runDispatcher(c, ["--once", "-y", "40"]);
+
+    expect(r.out).toContain(REMOVED);
+    expect(existsSync(c.wt(40))).toBe(false);
     expect(git(c.main, "branch", "--list", "ticket/40")).toContain("ticket/40");
   });
 

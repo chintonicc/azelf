@@ -84,8 +84,9 @@ export type SliceConfig = {
    * `yarn install --frozen-lockfile`, package-lock.json → `npm ci`, no
    * package.json → nothing). None of them changes the lockfile, with one
    * exception: a prep over a worktree whose slice changed a package.json and not
-   * bun's lockfile yet runs the plain `bun install`, which updates it. A command
-   * set here is used as given, without that. `[]` installs nothing, said on purpose — a Python
+   * bun's lockfile yet runs the plain `bun install`, which updates it. At the land
+   * such a slice is stopped. A command
+   * set here is used as given, without either. `[]` installs nothing, said on purpose — a Python
    * repo whose virtualenv is per machine, say. See scripts/slice-install.ts
    * for the two repos that made `bun install` the wrong default.
    */

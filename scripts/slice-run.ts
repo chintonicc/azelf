@@ -151,9 +151,12 @@ import {
 import {
   INSTALL_MANIFESTS,
   INSTALL_TIMED_OUT,
+  PREP_BASE_STALE,
+  frozenBun,
   installFor,
   installName,
   minutesText,
+  saysLockfileIsStale,
 } from "./slice-install";
 // The launcher is picked below, in the launching section; `manual` is
 // imported here because it is the fallback as well as the default.
@@ -203,7 +206,7 @@ import {
 // can print it where there is no slice.config.ts for this file to load.
 import { USAGE, VALUE_FLAGS, unknownFlag, wantsHelp } from "./slice-run-usage";
 // How far the last start of a slice's session got; see noteStarts.
-import { forgetStart, howItEnded, lastStart } from "./slice-start";
+import { forgetStart, howItEnded, lastStart, prepSaid } from "./slice-start";
 // What a project's own `startCheck` answered; the asking is a process of its own.
 import {
   type StartAnswer,
@@ -1775,9 +1778,9 @@ function wakeLockWaiters(tickets: Ticket[], holder: string): void {
 const launchedAt = new Map<TicketId, number>();
 /** The launched ones whose command was only printed, for a person to paste. */
 const toPaste = new Set<TicketId>();
-/** How many starts in a row ended without a session, per ticket. */
+/** How many starts in a row ended without a session, a failed prep included. */
 const failedStarts = new Map<TicketId, number>();
-/** With this many the slice is parked: `noteStarts`. */
+/** With this many the slice is parked: `noteStarts` and `prepFailed`. */
 const MAX_FAILED_STARTS = 3;
 
 // The grace window is the LAUNCHER'S, not a constant here: under Warp it has
@@ -3273,15 +3276,25 @@ function unparkClosed(tickets: Ticket[]): void {
  * from the front. A slice sent back after red gates can hold the DB lock, and a
  * new ticket that took the only slot would wait for that lock while the slice
  * waited for the slot. And a new ticket can be held for disk
- * space, which only a land frees: behind the others, it takes no slot that one
- * of them could use.
+ * space, which only a land frees, or for a lockfile on the base: behind the
+ * others, it takes no slot that one of them could use.
+ *
+ * Without what this round has `tried` to prep already. Left out here and not by the
+ * caller, so that the next labelled ticket gets the turn of one that failed.
  */
-function runnable(tickets: Ticket[], lockHeld: boolean): Ticket[] {
+function runnable(
+  tickets: Ticket[],
+  lockHeld: boolean,
+  tried: ReadonlySet<TicketId> = new Set(),
+): Ticket[] {
   const flying = exclusiveInFlight(tickets);
   let exclusiveTaken = false;
   const ready = tickets.filter(
     (t) =>
-      !occupied(t.id) && !refused.has(t.id) && mayStart(t, tickets, lockHeld),
+      !tried.has(t.id) &&
+      !occupied(t.id) &&
+      !refused.has(t.id) &&
+      mayStart(t, tickets, lockHeld),
   );
   const startable = ready.filter((t) => {
     if (!t.exclusive) return true;
@@ -3450,14 +3463,19 @@ function roomToPrep(n: TicketId): boolean {
  * checkout, the files provisioning copied, and part of a `node_modules`. On
  * consumer-a one was 2.4 GB, and each retry added another. Removed with
  * `--force`, because what makes it dirty is the prep's own copying and
- * installing. The branch stays, with whatever it had, and the next prep
- * checks it out again. (slice-session.sh removes both itself when the base's
- * lockfile is what failed, and then there is nothing left here to do.)
+ * installing.
+ *
+ * With its branch, when the prep has just made that too (`madeBranch`) and there is
+ * no commit on it. The next prep would check it out again and sit on the base as
+ * it was: a ticket went on failing there after the base had been repaired. A branch
+ * from before, or one resumed from origin with commits, stays.
+ * (slice-session.sh removes both itself when the base's lockfile is what failed,
+ * and then there is nothing left here to do.)
  *
  * Only for a worktree this prep created: the caller checks it was not there
  * before. One that was is a reused worktree, and someone's work may be in it.
  */
-function removeHalfPrepped(n: TicketId): void {
+function removeHalfPrepped(n: TicketId, madeBranch: boolean): void {
   if (!hasWorktree(n)) return;
   const { ok, out } = run(
     ["git", "worktree", "remove", "--force", worktreeFor(n)],
@@ -3472,6 +3490,111 @@ function removeHalfPrepped(n: TicketId): void {
           n,
         )}: ${out.trim()}`,
   );
+  if (!ok || !madeBranch) return;
+  const branch = branchFor(n);
+  const own = run(
+    [
+      "git",
+      "rev-list",
+      "--count",
+      `refs/heads/${branch}`,
+      "--not",
+      ...[
+        `refs/heads/${baseBranch}`,
+        `refs/remotes/origin/${baseBranch}`,
+      ].filter(hasRef),
+    ],
+    { allowFail: true },
+  );
+  if (!own.ok || own.out.trim() !== "0") return;
+  if (run(["git", "branch", "-q", "-D", branch], { allowFail: true }).ok) {
+    console.log(
+      `  and its branch ${branch}, which had no commit, so the next start is cut from ${baseBranch} as it is then`,
+    );
+  }
+}
+
+const hasRef = (name: string): boolean =>
+  run(["git", "show-ref", "--verify", "--quiet", name], { allowFail: true }).ok;
+
+// ─── a base whose lockfile does not match ─────────────────────────────────
+
+/**
+ * The base commit on which a prep found that the lockfile does not match
+ * package.json, and the lockfile's name. While it is set, no new worktree is
+ * prepped: each would fail as that one did, whatever its ticket is. On
+ * 2026-12-29 one such commit made every ticket left fail in every round, and the
+ * run never ended.
+ */
+let baseStale: { at: string; lockfile: string } | null = null;
+
+/** The commit a new worktree is cut from now, as slice-session.sh picks it. */
+function cutTip(): string {
+  const local = `refs/heads/${baseBranch}`;
+  const origin = `refs/remotes/origin/${baseBranch}`;
+  const behind =
+    hasRef(origin) &&
+    (!hasRef(local) ||
+      run(["git", "merge-base", "--is-ancestor", local, origin], {
+        allowFail: true,
+      }).ok);
+  return run(["git", "rev-parse", behind ? origin : local], {
+    allowFail: true,
+  }).out.trim();
+}
+
+/** What to do about it, to follow the lockfile's name and "does not match". */
+const repairBase = (lockfile: string): string =>
+  `run 'bun install' on ${baseBranch} and commit ${lockfile}`;
+
+function noteBaseStale(): void {
+  const at = cutTip();
+  const lockfile = run(["git", "cat-file", "-e", `${at}:bun.lock`], {
+    allowFail: true,
+  }).ok
+    ? "bun.lock"
+    : "bun.lockb";
+  baseStale = { at, lockfile };
+  console.log(
+    `  ${lockfile} does not match package.json on ${baseBranch} — starting nothing new until that is repaired: ${repairBase(
+      lockfile,
+    )}. Slices that have a worktree go on and land.`,
+  );
+}
+
+/**
+ * Does the base still hold back every new worktree? Tried again once it has moved,
+ * but not for a commit that changes none of the files the answer is read from: every
+ * land moves the base, and the same refusal would be printed after each.
+ */
+function baseHoldsStarts(): boolean {
+  if (!baseStale) return false;
+  const tip = cutTip();
+  if (tip === baseStale.at) return true;
+  const same = run(
+    [
+      "git",
+      "diff",
+      "--quiet",
+      baseStale.at,
+      tip,
+      "--",
+      ":(glob)**/package.json",
+      "bun.lock",
+      "bun.lockb",
+      "bunfig.toml",
+    ],
+    { allowFail: true },
+  ).ok;
+  if (same) {
+    baseStale.at = tip;
+    return true;
+  }
+  console.log(
+    `  package.json or ${baseStale.lockfile} changed on ${baseBranch} — trying to start slices again.`,
+  );
+  baseStale = null;
+  return false;
 }
 
 // ─── launching ────────────────────────────────────────────────────────────
@@ -3702,6 +3825,11 @@ function cameUp(n: TicketId): boolean {
  */
 function noteStarts(tickets: Ticket[]): void {
   for (const t of tickets) {
+    const kind = parked.get(t.id)?.kind;
+    // `awaitingLand` asks it for the slices that have a worktree.
+    if (t.open && !hasWorktree(t.id) && (!kind || kind === "start")) {
+      isParked(t.id);
+    }
     const byStart = parked.get(t.id)?.kind === "start";
     if (!t.open || !(launchedAt.has(t.id) || byStart)) continue;
     if (!cameUp(t.id)) continue;
@@ -3766,11 +3894,47 @@ const nextRoundSays = (n: TicketId) =>
  * than the main checkout's, and has its flags from `.slice-flags`.
  */
 const byHand = (n: TicketId): string =>
-  `${shellLine(["cd", worktreeFor(n)])} && ${shellLine(
-    launcher.starts === "marker"
-      ? ["./scripts/slice-session.sh", n]
-      : sessionFor(n).cmd,
-  )}`;
+  hasWorktree(n)
+    ? `${shellLine(["cd", worktreeFor(n)])} && ${shellLine(
+        launcher.starts === "marker"
+          ? ["./scripts/slice-session.sh", n]
+          : sessionFor(n).cmd,
+      )}`
+    : `${shellLine(["cd", repoRoot])} && ${shellLine(sessionFor(n).cmd)}`;
+
+/**
+ * A prep that failed is a start that did not come up, and MAX_FAILED_STARTS of
+ * those in a row park the ticket. It used to be tried again in every round for as
+ * long as the run went on, because only launches were counted.
+ *
+ * Not while the tracker cannot be read: slice-session.sh asks it too, and an outage
+ * the run waits out would park every ticket left.
+ */
+function prepFailed(t: Ticket, status: number | null): void {
+  const said = prepSaid(commonDir(), t.id).map(printable);
+  const failed = `  ! ${ref(t.id)} failed to prep — skipping this round`;
+  if (unreadable.has(t.id)) {
+    console.log(failed);
+    return;
+  }
+  const count = (failedStarts.get(t.id) ?? 0) + 1;
+  if (count < MAX_FAILED_STARTS) {
+    failedStarts.set(t.id, count);
+    console.log(
+      `${failed} (start ${count} of ${MAX_FAILED_STARTS} before it is parked)`,
+    );
+    return;
+  }
+  console.log(failed);
+  parkUnstarted(
+    t,
+    `no session came up in ${count} starts in a row: the last prep failed${
+      status === null ? "" : ` with exit code ${status}`
+    }. Start it by hand to see all of it: ${byHand(t.id)}${said
+      .map((l) => `\n       ${l}`)
+      .join("")}`,
+  );
+}
 
 /**
  * Parked without the question `park` asks: there is no land to try again or to
@@ -3786,7 +3950,9 @@ function parkUnstarted(t: Ticket, reason: string): void {
     autoRetries: 0,
   });
   console.log(`\n  ✗ ${ref(t.id)} is not started again — ${reason}`);
-  console.log(`     worktree: ${worktreeFor(t.id)}`);
+  if (hasWorktree(t.id)) {
+    console.log(`     worktree: ${worktreeFor(t.id)}`);
+  }
   console.log(`     parked — ${waysOut(t.id, "start", 0)}`);
 }
 
@@ -6626,7 +6792,7 @@ function repairResolution(t: Ticket, failure: string): boolean {
  * #246 it was an account out of Actions minutes, read as red gates.
  *
  * `start` is the one that is not about a land: a slice whose session did not come
- * up (`noteStarts`). What un-parks it starts a session again. No base trigger: the
+ * up (`noteStarts`), or whose prep failed (`prepFailed`). What un-parks it starts a session again. No base trigger: the
  * worktree the start failed in stays as it is when the base moves.
  */
 type ParkKind = "rebase" | "gates" | "review" | "land" | "ci" | "start";
@@ -6708,6 +6874,11 @@ function bodyHash(id: TicketId): string | null {
 
 /** Written by `azelf retry <id>` into the slice's worktree; consumed by `isParked`. */
 const RETRY_MARKER = ".slice-retry";
+/** A ticket parked after its preps failed has no worktree to put one in. */
+const retryMarker = (id: TicketId): string =>
+  hasWorktree(id)
+    ? join(worktreeFor(id), RETRY_MARKER)
+    : join(commonDir(), `azelf-retry-${id}`);
 
 /** What un-parked a ticket; `base` is the one trigger that changed nothing in the slice. */
 type RetryWhy = "requested" | "moved" | "edited" | "base";
@@ -6723,7 +6894,7 @@ function retryDue(
 ): { line: string; spent: number; why: RetryWhy } | null {
   // Whoever moved the branch of one that did not start may have finished it too.
   const again = p.kind === "start" ? "taking it up again" : "retrying the land";
-  if (existsSync(join(worktreeFor(id), RETRY_MARKER))) {
+  if (existsSync(retryMarker(id))) {
     return {
       line: relaunchRequested(id)
         ? `${ref(id)}: relaunch requested — opening a session.`
@@ -7021,7 +7192,7 @@ function isParked(id: TicketId): boolean {
   // Consumed whether or not the ticket is parked: a request for a slice that
   // is not parked has nothing to retry, and left on disk it would un-park
   // that slice's next failure for nothing.
-  rmSync(join(worktreeFor(id), RETRY_MARKER), { force: true });
+  rmSync(retryMarker(id), { force: true });
   if (!p) return false;
   if (due) {
     if (
@@ -7071,7 +7242,10 @@ function isParked(id: TicketId): boolean {
  */
 function waysOut(id: TicketId, kind: ParkKind, spent: number): string {
   if (kind === "start") {
-    return `started again when its branch moves, or now with: azelf retry ${id}`;
+    // Without a branch there is nothing yet that could move.
+    return `started again ${
+      hasWorktree(id) ? "when its branch moves, or now " : ""
+    }with: azelf retry ${id}`;
   }
   const when = ["when its branch moves"];
   if ((kind === "gates" || kind === "land") && spent < AUTO_RETRIES) {
@@ -7483,6 +7657,25 @@ const installOnce = (
     { ...opts, cwd: ownRoot, allowFail: true },
   );
 
+const isManifest = (file: string): boolean => basename(file) === "package.json";
+
+/**
+ * When `argv` is bun's frozen install and refuses the lockfile in the slice's
+ * worktree: which lockfile, what bun said, and the install that writes none. Asked
+ * as a dry run, which writes nothing, as slice-session.sh asks. Null for a lockfile
+ * that matches, and for a dry run that failed over anything else.
+ */
+function staleLockfile(
+  id: TicketId,
+  argv: string[],
+): { lockfile: string; unsaved: string[]; out: string } | null {
+  const wt = worktreeFor(id);
+  const bun = frozenBun(argv, wt);
+  if (!bun) return null;
+  const { ok, out } = installOnce(wt, [...argv, "--dry-run"]);
+  return !ok && saysLockfileIsStale(out) ? { ...bun, out } : null;
+}
+
 /** How the message of a failed step ends: what the reader runs next. */
 const thenAgain = (id: TicketId, by: CatchUpBy): string =>
   by === "land"
@@ -7520,6 +7713,19 @@ function reinstall(
   );
   const { ok, out, status } = installOnce(worktreeFor(id), install.argv);
   if (ok) return { ran: [name] };
+  // The base is broken, and this slice did not do it: it is installed without
+  // the lockfile being touched, so that it can go on. What it lands is its own.
+  const stale = status === 1 ? staleLockfile(id, install.argv) : null;
+  const own = worktreeChanges(id);
+  if (stale && !own.some(isManifest) && !own.includes(stale.lockfile)) {
+    const unsaved = installName(stale.unsaved);
+    console.log(
+      `     ${stale.lockfile} does not match package.json on ${baseBranch}, and this slice changed neither — installing with ${unsaved}, which leaves ${stale.lockfile} as it is`,
+    );
+    if (installOnce(worktreeFor(id), stale.unsaved).ok) {
+      return { ran: [unsaved] };
+    }
+  }
   for (const line of out.split("\n").slice(-8)) {
     console.log(`     ${line}`);
   }
@@ -7947,6 +8153,67 @@ function redAfterRebase(
   return { sentBack: true };
 }
 
+/**
+ * Does this slice change a package.json and leave bun's lockfile behind? Printed,
+ * and noted as a red gate, when it does.
+ *
+ * Its own gates are green then: `node_modules` still has what was there. Once it
+ * has landed, no worktree can be cut from the base any more, because a prep installs
+ * with the frozen form. On 2026-12-29 one slice took a dependency out and ran no
+ * install, and nothing after it could start.
+ *
+ * Not with an `install` in the config, which is used as given, nor for another
+ * package manager.
+ */
+function lockfileRed(id: TicketId, changed: string[]): string | null {
+  if (config.install || !changed.some(isManifest)) return null;
+  const { argv } = installFor(undefined, worktreeFor(id), "reinstall");
+  const stale = staleLockfile(id, argv);
+  if (!stale) return null;
+  const { lockfile, out } = stale;
+  const why = `${lockfile} does not match package.json — run 'bun install' in the slice's worktree and commit ${lockfile}`;
+  const gate = installName([...argv, "--dry-run"]);
+  redGates.set(id, [{ gate, why, output: out }]);
+  console.log(`  ✗ ${ref(id)} not landed — ${why}`);
+  for (const line of out.split("\n")) console.log(`      ${line}`);
+  return why;
+}
+
+/** Slices this run sent back to a session for their lockfile: once each. */
+const sentBackLockfile = new Set<TicketId>();
+
+/**
+ * After `lockfileRed`, under --auto: back to a session, once per slice and run,
+ * with what bun said. Nothing is run on the base, as `redAfterRebase` does: what is
+ * wrong is in the slice, and its session can repair it whoever broke it. False when
+ * it stays, and then the caller parks it.
+ */
+function lockfileToSession(t: Ticket, from: string | null): boolean {
+  const to = mergeBase(t.id);
+  saveGateReport(t, from && to && from !== to ? { from, to } : null);
+  if (!autoLand || stoppedBy) return false;
+  const why = sentBackLockfile.has(t.id)
+    ? "it was sent back for its lockfile once already"
+    : ignoredIn(worktreeFor(t.id), `${LAST_BLOCK_DIR}/${LAST_BLOCK_FILE}`)
+      ? relaunchRefusal(t.id)
+      : `git does not ignore ${LAST_BLOCK_DIR}/ in its worktree, so what bun said cannot go there: run azelf init in the main checkout`;
+  if (why) {
+    console.log(`  ${ref(t.id)} is not sent back to a session — ${why}`);
+    return false;
+  }
+  const r = markForRelaunch(t.id);
+  sentBackLockfile.add(t.id);
+  retriesSpent.delete(t.id);
+  console.log(
+    `  ↩ ${ref(
+      t.id,
+    )} goes back to a session, once, to bring its lockfile up to date. What bun said is in ${
+      r.finding
+    }.${endedSaid(r)}`,
+  );
+  return true;
+}
+
 function tryLand(t: Ticket, opts: { force?: boolean } = {}): boolean {
   // The merge-base the review passed against in this call, while the base
   // keeps moving under it. See "rebasing again" below.
@@ -8015,6 +8282,13 @@ function tryLand(t: Ticket, opts: { force?: boolean } = {}): boolean {
       }
       resolved = true;
       dropLandBase(t.id);
+    }
+    // Before the install step, which would fail over the same lockfile and park the
+    // slice with less to go on.
+    const lockfile = lockfileRed(t.id, worktreeChanges(t.id));
+    if (lockfile) {
+      if (lockfileToSession(t, resolved ? null : baseBefore)) return false;
+      return park(t, "gates", lockfile);
     }
     // Without a base to compare with there is nothing to say what is stale,
     // and the land does not run every step on a guess.
@@ -9105,14 +9379,15 @@ if (flag("--retry")) {
     console.error("--retry needs one ticket id");
     process.exit(64);
   }
-  if (!hasWorktree(id)) {
+  const holder = liveClaim(id);
+  // Without a worktree it can be parked over its prep, in a running dispatcher.
+  if (!hasWorktree(id) && !holder) {
     console.error(
       `  ✗ ${ref(id)}: no worktree at ${worktreeFor(id)} — nothing to retry`,
     );
     process.exit(1);
   }
-  writeFileSync(join(worktreeFor(id), RETRY_MARKER), `${Date.now()}\n`);
-  const holder = liveClaim(id);
+  writeFileSync(retryMarker(id), `${Date.now()}\n`);
   console.log(
     holder
       ? `  the running dispatcher (pid ${holder.pid}) retries ${ref(
@@ -9684,8 +9959,15 @@ if (flag("--gates")) {
       allOk = false;
       continue;
     }
+    // As the land does, so that a session finds it before it says done. Not on a
+    // dirty tree, which is refused below: the land judges what is committed.
+    const changed = worktreeChanges(n);
+    if (!worktreeDirty(n) && lockfileRed(n, changed)) {
+      allOk = false;
+      if (!flag("--keep-going")) continue;
+    }
     if (
-      gatesPass(n, worktreeChanges(n), {
+      gatesPass(n, changed, {
         byHand: true,
         lock: !flag("--no-lock"),
         keepGoing: flag("--keep-going"),
@@ -10082,6 +10364,7 @@ const planBase = run(["git", "rev-parse", baseBranch]).out.trim();
 // for nothing. This run's tickets only: another dispatcher may own the rest.
 for (const t of tickets) {
   rmSync(join(worktreeFor(t.id), RETRY_MARKER), { force: true });
+  rmSync(join(commonDir(), `azelf-retry-${t.id}`), { force: true });
   // Throwaway worktrees a crashed run left behind.
   removeThrowaway(baseTestDir(t.id));
   removeThrowaway(baseGateDir(t.id));
@@ -10680,8 +10963,12 @@ try {
     // The land above can have taken long enough for someone to ask.
     noteDrain(tickets);
     noteFirst(tickets);
-    // What this round has tried to prep. Each took a slot, a failed one too.
+    // What this round has tried to prep, and what of it is ready to be opened.
+    // Only the second takes a slot: a ticket whose prep always failed took one in
+    // every round, and with --max 1 the next ticket was never tried.
     const tried = new Set<TicketId>();
+    const prepped: TicketId[] = [];
+    const slotsLeft = () => Math.max(0, free - prepped.length);
     const readSinceLand = new Set<TicketId>();
     // What `startCheck` was asked about this round, and what it could not be.
     const asked = new Set<TicketId>();
@@ -10693,7 +10980,7 @@ try {
     const toAsk = (ready: Ticket[]): TicketId[] => {
       if (startCheck.length === 0) return [];
       const inSlots = ready
-        .slice(0, Math.max(0, free - tried.size))
+        .slice(0, slotsLeft())
         .filter((t) => !hasWorktree(t.id));
       const again = tickets.filter(
         (t) =>
@@ -10722,8 +11009,8 @@ try {
     /** The same, before `startCheck` is asked about what is in it. */
     const notYetAsked = (): Ticket[] => {
       const left = () =>
-        runnable(tickets, holder !== "").filter(
-          (t) => !tried.has(t.id) && !unasked.has(t.id) && !nextRoundSays(t.id),
+        runnable(tickets, holder !== "", tried).filter(
+          (t) => !unasked.has(t.id) && !nextRoundSays(t.id),
         );
       let ready = left();
       // A land takes as long as its gates and its review do, so the labels read
@@ -10731,10 +11018,10 @@ try {
       // start, and only then. One that turns out paused gives its slot to a ticket
       // whose label is just as old, so this goes on until every ticket in the
       // free slots has been read since the land.
-      if (landTried && free > tried.size) {
+      if (landTried && slotsLeft() > 0) {
         const nextUnread = () =>
           ready
-            .slice(0, free - tried.size)
+            .slice(0, slotsLeft())
             .find((t) => !readSinceLand.has(t.id) && !hasWorktree(t.id));
         for (let t = nextUnread(); t !== undefined; t = nextUnread()) {
           readSinceLand.add(t.id);
@@ -10791,8 +11078,24 @@ try {
     const firstNew = wanted.find(isNew);
     let room = firstNew === undefined || roomToPrep(firstNew.id);
     let heldOnDisk = room ? [] : wanted.filter(isNew);
-    let starting = wanted.filter((t) => !heldOnDisk.includes(t));
-    const prepped: TicketId[] = [];
+    // The same for a base whose lockfile does not match.
+    const heldOnBase = firstNew !== undefined && room && baseHoldsStarts();
+    let starting = wanted.filter(
+      (t) => !heldOnDisk.includes(t) && !(heldOnBase && isNew(t)),
+    );
+    /** Gives the free slots out again, and says so when that changes who is next. */
+    const giveOutAgain = (before: Ticket[]) => {
+      starting = startable()
+        .slice(0, slotsLeft())
+        .filter((o) => !isNew(o) || (room && !baseHoldsStarts()));
+      if (starting.some((o, i) => o !== before[i])) {
+        console.log(
+          `[round ${round}] starting ${starting
+            .map((o) => ref(o.id))
+            .join(", ")} next`,
+        );
+      }
+    };
 
     if (starting.length > 0) {
       console.log(
@@ -10816,16 +11119,8 @@ try {
           // The slots left were given out by the old order, so they are given
           // out again. In this round: `--once` has no other.
           if (noteFirst(tickets)) {
-            const before = [t, ...starting];
-            starting = startable().slice(0, free - tried.size);
             heldOnDisk = [];
-            if (starting.some((o, i) => o !== before[i])) {
-              console.log(
-                `[round ${round}] starting ${starting
-                  .map((o) => ref(o.id))
-                  .join(", ")} next`,
-              );
-            }
+            giveOutAgain([t, ...starting]);
             continue;
           }
         }
@@ -10835,8 +11130,9 @@ try {
           continue;
         }
         tried.add(t.id);
+        const madeBranch = !hasRef(`refs/heads/${branchFor(t.id)}`);
         console.log(`  prepping ${ref(t.id)} …`);
-        const { ok } = run(
+        const { ok, status } = run(
           [
             "./scripts/slice-session.sh",
             t.id,
@@ -10851,14 +11147,32 @@ try {
           prepped.push(t.id);
           continue;
         }
-        console.log(`  ! ${ref(t.id)} failed to prep — skipping this round`);
-        if (fresh) removeHalfPrepped(t.id);
+        if (fresh) removeHalfPrepped(t.id, madeBranch);
+        // A person stopped it, and with it the round.
+        if (stoppedBy) {
+          prepSaid(commonDir(), t.id);
+          break;
+        }
         // Running out of space is the usual way a prep fails partway, and says
         // so only in `bun install`'s output, which went straight to the
         // terminal. The disk is read instead: below the floor, the rest of this
         // round's new worktrees wait, and so does every round after it until a
-        // land frees space. That is what stops the retries.
-        if (!roomToPrep(t.id)) room = false;
+        // land frees space. That is what stops the retries, so neither this one nor
+        // one that failed over the base's lockfile is the ticket's failure.
+        if (!roomToPrep(t.id)) {
+          room = false;
+          prepSaid(commonDir(), t.id);
+          console.log(`  ! ${ref(t.id)} failed to prep — skipping this round`);
+        } else if (status === PREP_BASE_STALE) {
+          prepSaid(commonDir(), t.id);
+          noteBaseStale();
+        } else {
+          prepFailed(t, status);
+          // In an outage the next one would fail the same way, after its own wait
+          // for the tracker.
+          if (unreadable.has(t.id)) continue;
+        }
+        giveOutAgain(starting);
       }
       if (prepped.length) {
         openSessions(prepped);
@@ -11154,6 +11468,40 @@ try {
     }
 
     /**
+     * The same stop, when a lockfile on the base holds the rest. A person repairs
+     * the base, and nothing in this run brings that any nearer. A slice that has a
+     * worktree and is still to be started again is waited for.
+     */
+    if (
+      baseStale &&
+      up.length === 0 &&
+      prepped.length === 0 &&
+      remaining.every((t) => {
+        if (handsOff(t.id) || nextRoundSays(t.id)) return false;
+        const p = parked.get(t.id);
+        if (p) return retryDue(t.id, p) === null;
+        if (!hasWorktree(t.id)) return true;
+        return !awaitingLand(t, () => false) && !tried.has(t.id);
+      })
+    ) {
+      const cannot = runnable(tickets, holder !== "").filter(isNew);
+      if (cannot.length > 0 && baseHoldsStarts()) {
+        const { lockfile } = baseStale;
+        console.log(
+          `\n  nothing can advance — nothing is running or left to land, and ${cannot
+            .map((t) => ref(t.id))
+            .join(
+              ", ",
+            )} cannot start: ${lockfile} does not match package.json on ${baseBranch}. Repair it first: ${repairBase(
+            lockfile,
+          )}. Then run again:\n\n    ${resumeCommand()}`,
+        );
+        process.exitCode = 1;
+        break;
+      }
+    }
+
+    /**
      * What `azelf drain` asked for: nothing that has started can go on. Not when
      * the last of it was the last of the plan: the next round then says that every
      * ticket is closed, and the run ends as any other. Looked for once more
@@ -11360,7 +11708,7 @@ if (parked.size > 0) {
   console.log(`\n── parked (${parked.size}) ─────────────────────────────`);
   for (const [id, p] of parked) {
     console.log(`  ${ref(id)}  ${p.reason}`);
-    console.log(`     ${worktreeFor(id)}`);
+    if (hasWorktree(id)) console.log(`     ${worktreeFor(id)}`);
   }
   // Nothing in these was judged, so there is nothing to fix in them: what
   // has to change is GitHub's side, which their lines above name.

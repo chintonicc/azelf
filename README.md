@@ -447,7 +447,7 @@ A tracker of your own can throw `TrackerUnavailable` (exported) to get the same.
 else thrown at that point is a bug, and keeps its stack.
 
 A run that stops with work left (everything parked, the disk below `minFreeDiskGb`,
-the tracker gone, an error in a round, or [`azelf drain`](#azelf-drain-ticket---off)) ends
+a [lockfile on the base](#a-lockfile-that-does-not-match) that does not match, the tracker gone, an error in a round, or [`azelf drain`](#azelf-drain-ticket---off)) ends
 with the command that picks it up again: the same flags minus `--once`, and the tickets it left open. A restart adopts
 the sessions that are still running.
 
@@ -669,7 +669,8 @@ Runs the landing gates on a slice's worktree as it sits, and exits with their
 verdict: 0 when every gate that applies passes, 1 otherwise. From inside a worktree
 the ticket is the branch's own; from the main checkout, name one. It is what a
 session runs before it declares itself done, so the dispatcher's re-run at the land
-finds nothing new. A worktree has it as `./scripts/slice-gates.sh`, which is the
+finds nothing new. It asks about [bun's lockfile](#a-lockfile-that-does-not-match) first, as
+the land does. A worktree has it as `./scripts/slice-gates.sh`, which is the
 same command for a session without the binary on PATH.
 
 No land, no rebase, no tracker call. A gate that waits for CI on the pushed commit
@@ -826,7 +827,7 @@ export default {
 | `humanLabel` | `string?` | tracker label on tickets only a person can do. They are never dispatched, even when named, and they hold their dependents until closed. `init` writes `ready-for-human` |
 | `startCheck` | `string[]?` | a command that says whether a ticket may start, asked in the main checkout before the ticket gets its worktree. Exit 0 starts it; exit 1 lets it wait, with what the command printed as the reason. See [A check before a ticket starts](#a-check-before-a-ticket-starts) |
 | `provisionCopy` | `string[]` | gitignored files copied into each new worktree. An untracked `slice.config.ts` belongs here only if sessions are to read it; the shims read it from the main checkout, so `./scripts/slice-gates.sh` and the DB lock work without. The shims and agent files `init` writes need not be listed: the prep copies those by its own list |
-| `install` | `string[]?` | the command that installs a worktree's dependencies, after a prep and after a rebase that moved a manifest. Left out, the lockfile decides: `bun.lock` or `bun.lockb` → `bun install --frozen-lockfile`, `pnpm-lock.yaml` → `pnpm install --frozen-lockfile`, `yarn.lock` → `yarn install --frozen-lockfile`, `package-lock.json` → `npm ci`, a `package.json` with no lockfile → `bun install --frozen-lockfile` (writes none), no `package.json` → nothing. A prep over a worktree whose slice changed a `package.json` and not bun's lockfile yet runs the plain `bun install`, which updates it; a command set here is used as given, without that. A base whose bun lockfile does not match its `package.json` fails the prep, which says what to do on the base. `[]` installs nothing |
+| `install` | `string[]?` | the command that installs a worktree's dependencies, after a prep and after a rebase that moved a manifest. Left out, the lockfile decides: `bun.lock` or `bun.lockb` → `bun install --frozen-lockfile`, `pnpm-lock.yaml` → `pnpm install --frozen-lockfile`, `yarn.lock` → `yarn install --frozen-lockfile`, `package-lock.json` → `npm ci`, a `package.json` with no lockfile → `bun install --frozen-lockfile` (writes none), no `package.json` → nothing. A prep over a worktree whose slice changed a `package.json` and not bun's lockfile yet runs the plain `bun install`, which updates it; a command set here is used as given, without that. A bun lockfile that does not match its `package.json` is found at the land, and on the base it holds new worktrees back ([more](#a-lockfile-that-does-not-match)). `[]` installs nothing |
 | `installTimeoutMinutes` | `number?` | minutes the install step may take before it is stopped with its child processes. At the prep it is then tried once more, and a second timeout fails the prep; after a rebase one timeout parks the slice, and in `azelf on-base` it ends the command. An install that fails by itself is not tried again. Default 10, `0` is no limit; time the Mac slept does not count. With a limit the install has no terminal to ask on (an ssh passphrase) |
 | `afterLand` | `string[]?` | a command run after every land, in the main checkout, under the land lock; a failure stops the landing. See [A check after every land](#a-check-after-every-land) |
 | `afterLandCi` | `{ workflows: string[]; deadlineMinutes?: number }?` | GitHub Actions workflows whose run on the landed SHA is read after each land; a red one stops the landing. See [CI on the base after a land](#ci-on-the-base-after-a-land) |
@@ -2387,6 +2388,40 @@ Otherwise it parks, as red gates do:
 The line of a slice parked on a red gate names `azelf relaunch <ticket>`, which sends it
 back with the same file.
 
+### A lockfile that does not match
+
+A slice that changes a `package.json` and not bun's lockfile has green gates, because
+`node_modules` still has everything. Once it has landed, no worktree can be cut from the
+base any more: a prep installs with `bun install --frozen-lockfile`, which refuses that. So
+the land asks first, after its rebase and before the gates, with the same install as a dry
+run. When the lockfile does not match, nothing lands. Under `--auto` the slice goes back to a
+session, once per run, with what bun said; without it, or the second time, it parks as red
+gates do.
+
+```
+  ✗ #43 not landed — bun.lock does not match package.json — run 'bun install' in the slice's worktree and commit bun.lock
+      error: lockfile had changes, but lockfile is frozen
+      note: dependencies in package.json changed since bun.lock was saved: two was removed
+  ↩ #43 goes back to a session, once, to bring its lockfile up to date. What bun said is in /…/repo-ticket-43/.slice-reviews/last-block.md.
+```
+
+Only a slice that changed a `package.json` is asked about, and only where the lockfile is
+bun's and decides the install. With an `install` of your own, npm, pnpm, yarn or no lockfile
+there is no such check.
+
+A base can still get there, by a commit made by hand. Then the first prep finds it, and
+nothing that needs a new worktree is started, whatever its ticket is:
+
+```
+  bun.lock does not match package.json on main — starting nothing new until that is repaired: run 'bun install' on main and commit bun.lock. Slices that have a worktree go on and land.
+```
+
+A slice that has a worktree and changed neither file is installed with `bun install --no-save`,
+which leaves the lockfile as it is. The run looks at the base every round, and starts
+tickets again once a commit there changed a `package.json` or the lockfile. When nothing else
+is left to do before that, it ends with the reason and the command that picks it up. This
+holds for an `install` that is bun's frozen form too.
+
 ### Refreshing after a rebase
 
 A rebase brings the base's changes under a slice, and some of them want a step run
@@ -2462,7 +2497,8 @@ A rebase conflict gets only the first and the last: a resolver run can take twen
 minutes, and a moving base rarely removes a conflict. So does a slice CI could not judge
 (parked as `ci`, see [CI as a gate](#ci-as-a-gate)): CI does not come back because the
 base moved. And so does a slice whose session [never came up](#a-session-that-never-comes-up)
-three times in a row: there the retry starts a session, and lands nothing.
+three times in a row, or whose prep failed: there the retry starts a session, and lands
+nothing.
 
 The base-branch trigger covers a flaky test fixed on master, and a slice that lost the
 fast-forward race to other lands three times in one try (a lost race is otherwise
@@ -2533,6 +2569,19 @@ ticket:
 
 `azelf relaunch 40` starts it again as well. So does the command in the message: once that
 session is up, the slice is no longer parked.
+
+A prep that fails is such a start too. The run says so in the same round, and the ticket
+gives its slot to the next one:
+
+```
+  ! #40 failed to prep — skipping this round (start 1 of 3 before it is parked)
+```
+
+After the third in a row it is parked, with the end of what the prep printed as errors and
+the output of the install. It has no worktree then, so `azelf relaunch` does not know it, and
+`azelf retry` or the command in the message starts it again. Three failures do not count: one
+while the tracker cannot be read, one that left the disk below `minFreeDiskGb`, and one over
+[the base's lockfile](#a-lockfile-that-does-not-match).
 
 An agent that ends with an error within 30 seconds did not come up either: a `wrapCommand`
 that does not exist, an agent that is not on the tab's PATH, a flag it does not know. The
@@ -2969,13 +3018,15 @@ worktrees wait. Relaunches and lands carry on, and each land removes a worktree.
 nothing is left running or to land, the run stops, because nothing inside it will free
 space, and prints the command to run again. Free some space, or lower `minFreeDiskGb`,
 and run it. A prep that fails partway, usually for lack of space, removes the worktree
-it created and keeps the branch.
+it created, and the branch when it made that too and there is no commit on it.
 
 **"bun.lock does not match package.json on main, where this slice was cut".**
 A prep installs with `bun install --frozen-lockfile`, which refuses that. Run `bun
 install` on the base branch, commit the lockfile, and start the ticket again. The prep
 removed the worktree and the branch it had just made, so the next one is cut from the
-repaired base. A branch that was there before stays: rebase it, as the message says.
+repaired base. A branch that was there before stays: rebase it, as the message says. A
+running dispatcher says it once and starts the tickets itself after the repair: see
+[A lockfile that does not match](#a-lockfile-that-does-not-match).
 
 **"… was still running after 10 minutes (installTimeoutMinutes)".**
 The install hung, on a stalled registry connection for one, and was stopped with the

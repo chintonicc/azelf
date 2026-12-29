@@ -58,7 +58,7 @@ import {
   writeKept,
 } from "./slice-effort";
 import { azelfFiles } from "./slice-files";
-import { installFor } from "./slice-install";
+import { frozenBun, installFor } from "./slice-install";
 import { type Launcher, manual } from "./slice-launcher";
 import {
   type TicketId,
@@ -758,6 +758,7 @@ export function shellAssignments(): string {
   // the dispatcher's reinstall after a rebase read one rule. The `why` is
   // what slice-session.sh prints beside the command, or in place of it.
   const install = installFor(config.install, repoRoot, "prep");
+  const frozen = frozenBun(install.argv, repoRoot);
   return [
     `SLICE_REPO_ROOT=${shq(repoRoot)}`,
     `SLICE_REPO_NAME=${shq(repoName)}`,
@@ -797,6 +798,8 @@ export function shellAssignments(): string {
     shArray("SLICE_INSTALL", install.argv),
     `SLICE_INSTALL_WHY=${shq(install.why)}`,
     shArray("SLICE_INSTALL_UNFROZEN", install.unfrozen ?? []),
+    `SLICE_INSTALL_LOCKFILE=${shq(frozen?.lockfile ?? "")}`,
+    shArray("SLICE_INSTALL_UNSAVED", frozen?.unsaved ?? []),
     `SLICE_INSTALL_TIMEOUT_MINUTES=${shq(String(installTimeoutMinutes))}`,
     shArray("SLICE_AFTER_LAND", config.afterLand ?? []),
     // Whether slice-session.sh asks `startCheck` for a session started by hand:

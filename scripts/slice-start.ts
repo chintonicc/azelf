@@ -12,6 +12,7 @@
  */
 
 import { readFileSync, rmSync } from "node:fs";
+import { join } from "node:path";
 import { inGitDir } from "./slice-effort";
 
 const RECORD = "azelf-start";
@@ -94,4 +95,23 @@ export function howItEnded(start: Start | null): string {
   return start?.state === "starting"
     ? "slice-session.sh was gone before its agent was open"
     : "no session has started";
+}
+
+/**
+ * The end of what the last failed prep of a ticket printed as errors, one entry
+ * per line. Reading it removes it. slice-session.sh writes it for a prep of
+ * the dispatcher's, in the git dir all worktrees share: the prep's own worktree
+ * is removed.
+ */
+export function prepSaid(commonDir: string, ticket: string): string[] {
+  const path = join(commonDir, `azelf-prep-${ticket}`);
+  try {
+    return readFileSync(path, "utf8")
+      .split("\n")
+      .filter((l) => l.trim());
+  } catch {
+    return [];
+  } finally {
+    rmSync(path, { force: true });
+  }
 }

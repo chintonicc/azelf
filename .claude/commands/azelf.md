@@ -253,7 +253,13 @@ carries the command itself. When `slice-session.sh` ended with an error, its las
 in the report. An agent that ends with an error within 30 seconds counts as well, and what
 it said may be in its tab only. After three such starts in a row the slice is parked: fix what the lines
 name, then `azelf retry <ticket>`. Under `manual()` it is not parked, since nobody may have
-pasted the command yet.
+pasted the command yet. A prep that fails counts the same, and is parked under `manual()` too.
+
+**"bun.lock does not match package.json on main — starting nothing new until that is
+repaired."** A commit on the base changed `package.json` and not the lockfile. Slices that have
+a worktree go on. Tell the user: the repair is a commit on the base (`bun install`, commit the
+lockfile), and the run starts tickets again by itself once it is there. A slice that would do
+this to the base is stopped at its land and goes back to a session.
 
 ## Someone else's worktree
 

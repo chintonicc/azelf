@@ -31,6 +31,8 @@
 #   SLICE_INSTALL[] SLICE_INSTALL_WHY (the prep's install step, and why)
 #   SLICE_INSTALL_UNFROZEN[] (what a prep runs instead when the slice changed a
 #     package.json and not the lockfile yet; empty when there is no such form)
+#   SLICE_INSTALL_LOCKFILE SLICE_INSTALL_UNSAVED[] (for bun's frozen form, a
+#     configured one too: the lockfile it reads, and the install that writes none)
 #   SLICE_INSTALL_TIMEOUT_MINUTES (the limit of one install; `0` is none)
 #   SLICE_AFTER_LAND[] (slice-land.sh's last step; empty when none)
 #   SLICE_HAS_START_CHECK (`1` when the config has a startCheck, else empty)
