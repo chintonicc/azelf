@@ -369,6 +369,8 @@ if [[ -n "$holder" ]]; then
 fi
 
 # ─── Create the worktree ────────────────────────────────────────────────
+# Whether this run made the branch from the base, so nothing is on it yet.
+cut_new=false
 if git worktree list --porcelain | grep -qx "worktree $worktree_path"; then
   echo "✓ worktree already exists at $worktree_path — reusing it"
 elif git show-ref --verify --quiet "refs/heads/$branch"; then
@@ -412,6 +414,7 @@ else
       fi
     fi
     git worktree add "$worktree_path" -b "$branch" "$cut_from"
+    cut_new=true
     echo "✓ created worktree at $worktree_path on new branch $branch$cut_note"
   fi
 fi
@@ -472,32 +475,84 @@ fi
 # Under a time limit, and tried twice when the limit is what ended it: an
 # install that hangs holds the dispatcher's whole round. slice-install-run.ts
 # has the limit, the retry and why it is started in azelf's own directory.
+#
+# SLICE_INSTALL_UNFROZEN is the way back from bun's frozen form, empty for every
+# other step. A session that has changed a package.json and not the lockfile yet
+# can be started again only with the plain form, which brings the lockfile up to
+# date. Any other lockfile that does not match is not this prep's to rewrite.
+run_install() { # <attempts> <command…>
+  local attempts="$1"
+  shift
+  (cd "$SLICE_AZELF_DIR" && bun scripts/slice-install-run.ts \
+    "$worktree_path" "$SLICE_INSTALL_TIMEOUT_MINUTES" "$attempts" "$@")
+}
+# The base commit the branch sits on. Asked of both bases at once, which answers
+# with the newer one: a worktree is cut from origin's when the local base is
+# behind it.
+slice_merge_base() {
+  local bases=("$SLICE_BASE_BRANCH")
+  if git show-ref --verify --quiet "refs/remotes/origin/$SLICE_BASE_BRANCH"; then
+    bases+=("origin/$SLICE_BASE_BRANCH")
+  fi
+  git -C "$worktree_path" merge-base HEAD "${bases[@]}" 2>/dev/null
+}
+# Whether the slice changed a file this pathspec names, committed or not.
+slice_changed() { # <merge-base> <pathspec>
+  ! git -C "$worktree_path" diff --quiet "$1" -- "$2" ||
+    [[ -n "$(git -C "$worktree_path" ls-files --others --exclude-standard -- "$2")" ]]
+}
+# Whether the install failed over the lockfile, and not over the network or a
+# postinstall: bun exits 1 for all of them. Asked again as a dry run, which
+# writes nothing, because the install's own output went straight to the terminal.
+lockfile_is_stale() {
+  local said
+  said="$(run_install 1 "${SLICE_INSTALL[@]}" --dry-run 2>&1)" && return 1
+  [[ "$said" == *"lockfile is frozen"* ]]
+}
 if [[ ${#SLICE_INSTALL[@]} -gt 0 ]]; then
-  if ! (cd "$SLICE_AZELF_DIR" && bun scripts/slice-install-run.ts \
-    "$worktree_path" "$SLICE_INSTALL_TIMEOUT_MINUTES" 2 "${SLICE_INSTALL[@]}"); then
-    echo "error: '${SLICE_INSTALL[*]}' failed in the new worktree." >&2
+  installed=("${SLICE_INSTALL[@]}")
+  install_code=0
+  run_install 2 "${installed[@]}" || install_code=$?
+  base_is_stale=false
+  if [[ $install_code -eq 1 && ${#SLICE_INSTALL_UNFROZEN[@]} -gt 0 ]] &&
+    lockfile_is_stale && cut_at="$(slice_merge_base)"; then
+    if slice_changed "$cut_at" ':(glob)**/package.json'; then
+      installed=("${SLICE_INSTALL_UNFROZEN[@]}")
+      echo "  this slice changed package.json and $SLICE_INSTALL_WHY does not have it yet — running '${installed[*]}', which updates $SLICE_INSTALL_WHY"
+      install_code=0
+      run_install 2 "${installed[@]}" || install_code=$?
+    elif ! slice_changed "$cut_at" "$SLICE_INSTALL_WHY"; then
+      base_is_stale=true
+    fi
+  fi
+  if [[ $install_code -ne 0 ]]; then
+    echo "error: '${installed[*]}' failed in the new worktree." >&2
+    if $base_is_stale; then
+      then_do="start $ticket_ref again"
+      if ! $cut_new; then then_do="rebase $branch onto it, and $then_do"; fi
+      echo "error: $SLICE_INSTALL_WHY does not match package.json on $SLICE_BASE_BRANCH, where this slice was cut: run '${SLICE_INSTALL_UNFROZEN[*]}' on $SLICE_BASE_BRANCH, commit $SLICE_INSTALL_WHY, then $then_do." >&2
+      # A branch left here would keep the old base: the next start checks it out
+      # again, and would fail on the same lockfile after the base is repaired.
+      if $cut_new && git worktree remove --force "$worktree_path" && git branch -q -D "$branch"; then
+        echo "       removed the new worktree and its branch, so the next start is cut from the repaired $SLICE_BASE_BRANCH." >&2
+      fi
+    fi
     exit 1
   fi
-  echo "✓ dependencies installed (${SLICE_INSTALL[*]})"
+  echo "✓ dependencies installed (${installed[*]})"
 else
   echo "  no install step ($SLICE_INSTALL_WHY)"
 fi
 # The base commit this worktree is installed against, for `catchUp` in
 # slice-run.ts: it installs and refreshes for what the base brought since. Kept
-# in the worktree's own git dir, which git removes with the worktree. Asked of
-# both bases at once, which answers with the newer one: a worktree is cut from
-# origin's when the local base is behind it.
+# in the worktree's own git dir, which git removes with the worktree.
 #
 # An existing record stays. A prep runs no refresh step, so over a slice its
 # session has rebased, a new one would say that a step ran which did not.
 base_record="$(git -C "$worktree_path" rev-parse --git-path azelf-base)"
 if [[ "$base_record" != /* ]]; then base_record="$worktree_path/$base_record"; fi
 if [[ ! -f "$base_record" ]]; then
-  record_bases=("$SLICE_BASE_BRANCH")
-  if git show-ref --verify --quiet "refs/remotes/origin/$SLICE_BASE_BRANCH"; then
-    record_bases+=("origin/$SLICE_BASE_BRANCH")
-  fi
-  if installed_on=$(git -C "$worktree_path" merge-base HEAD "${record_bases[@]}" 2>/dev/null); then
+  if installed_on=$(slice_merge_base); then
     printf '%s\n' "$installed_on" >"$base_record"
   fi
 fi

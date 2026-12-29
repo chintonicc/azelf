@@ -135,6 +135,14 @@ describe("the generated config", () => {
     expect(gen()).toContain("here that is `npm ci`");
   });
 
+  it("shows bun's frozen form, which is what a prep runs", () => {
+    pkg({});
+    touch("bun.lock");
+    expect(gen()).toContain(
+      '// install: ["bun", "install", "--frozen-lockfile"],',
+    );
+  });
+
   it("shows no install step for a python project, and says why", () => {
     touch("requirements.txt");
     const c = gen();

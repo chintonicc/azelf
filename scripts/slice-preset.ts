@@ -403,7 +403,7 @@ ${p.comment}
        ? `\`${d.install.join(" ")}\``
        : "nothing, since there is no package.json"
    }.
-   * \`[]\` installs nothing, said on purpose.
+   * A command set here is used as given. \`[]\` installs nothing, said on purpose.
    */
   // install: ${q(d.install)},
 

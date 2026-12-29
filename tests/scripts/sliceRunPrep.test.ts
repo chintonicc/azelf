@@ -297,6 +297,189 @@ describe("the prep's install step", () => {
 });
 
 /**
+ * bun 1.5.0's plain install rewrote a lockfile that matched, so the prep's is
+ * the frozen form. That one refuses a lockfile that does not match, which is
+ * right for the base's and wrong for a slice whose session has changed
+ * package.json and not the lockfile yet. `file:` dependencies, so no network.
+ */
+describe("the prep and bun's lockfile", () => {
+  const pkg = (...deps: string[]) =>
+    `${JSON.stringify({
+      name: "fx",
+      dependencies: Object.fromEntries(deps.map((d) => [d, `file:./${d}`])),
+    })}\n`;
+  const FROZEN = "✓ dependencies installed (bun install --frozen-lockfile)";
+  const PLAIN = "✓ dependencies installed (bun install)";
+  const BASE = (lock: string) =>
+    `${lock} does not match package.json on main, where this slice was cut: run 'bun install' on main, commit ${lock}, then`;
+  const prep = (fx: Consumer) =>
+    shResult(fx.main, "./scripts/slice-session.sh 40 --prep-only");
+  const lockOf = (fx: Consumer) =>
+    readFileSync(join(fx.wt(40), "bun.lock"), "utf8");
+
+  /** A pushed base with `one` in its package.json and its lockfile. */
+  const locked = (lock = "bun.lock", configExtra = "") => {
+    const fx = makeConsumer({ remote: true, agent: ["true"], configExtra });
+    c = fx;
+    for (const d of ["one", "two"]) {
+      mkdirSync(join(fx.main, d));
+      writeFileSync(
+        join(fx.main, d, "package.json"),
+        `{ "name": "${d}", "version": "1.0.0" }\n`,
+      );
+    }
+    writeFileSync(join(fx.main, "package.json"), pkg("one"));
+    appendFileSync(
+      join(fx.main, ".git", "info", "exclude"),
+      "\nnode_modules/\n",
+    );
+    if (lock === "bun.lockb") {
+      writeFileSync(
+        join(fx.main, "bunfig.toml"),
+        "[install]\nsaveTextLockfile = false\n",
+      );
+    }
+    sh(fx.main, "bun install");
+    expect(existsSync(join(fx.main, lock))).toBe(true);
+    push(fx, "chore: a dependency and its lockfile");
+    return fx;
+  };
+  const push = (fx: Consumer, message: string) => {
+    git(fx.main, "add", "-A");
+    git(fx.main, "commit", "-qm", message);
+    git(fx.main, "push", "-q", "origin", "main");
+  };
+
+  it.each(["bun.lock", "bun.lockb"])(
+    "installs a fresh worktree frozen, and leaves %s as the base has it",
+    (lock) => {
+      const fx = locked(lock);
+
+      const r = prep(fx);
+
+      expect(r.out).toContain(FROZEN);
+      expect(r.ok).toBe(true);
+      expect(existsSync(join(fx.wt(40), "node_modules", "one"))).toBe(true);
+      expect(git(fx.wt(40), "status", "--porcelain")).toBe("");
+    },
+  );
+
+  it.each([
+    ["not committed", false],
+    ["committed", true],
+  ])(
+    "starts a slice again whose package.json changed and whose lockfile did not, %s",
+    (_, committed) => {
+      const fx = locked();
+      expect(prep(fx).ok).toBe(true);
+      writeFileSync(join(fx.wt(40), "package.json"), pkg("one", "two"));
+      if (committed) git(fx.wt(40), "commit", "-qam", "feat: two");
+
+      const r = prep(fx);
+
+      expect(r.out).toContain(
+        "this slice changed package.json and bun.lock does not have it yet — running 'bun install', which updates bun.lock",
+      );
+      expect(r.out).toContain(PLAIN);
+      expect(r.ok).toBe(true);
+      expect(existsSync(join(fx.wt(40), "node_modules", "two"))).toBe(true);
+      expect(lockOf(fx)).toContain('"two"');
+
+      // The lockfile has it now, so the next start is frozen again.
+      expect(prep(fx).out).toContain(FROZEN);
+    },
+  );
+
+  it("does not go back to the plain form for a failure that is not the lockfile's", () => {
+    const fx = locked();
+    expect(prep(fx).ok).toBe(true);
+    writeFileSync(
+      join(fx.wt(40), "package.json"),
+      pkg("one").replace(
+        '"name":"fx"',
+        '"name":"fx","scripts":{"postinstall":"echo ran >> ../ran; exit 1"}',
+      ),
+    );
+    const before = lockOf(fx);
+
+    const r = prep(fx);
+
+    expect(r.ok).toBe(false);
+    expect(r.out).toContain("error: 'bun install --frozen-lockfile' failed");
+    expect(r.out).not.toContain("running 'bun install'");
+    expect(r.out).not.toContain(BASE("bun.lock"));
+    expect(readFileSync(join(fx.root, "ran"), "utf8")).toBe("ran\n");
+    expect(lockOf(fx)).toBe(before);
+  });
+
+  it("does not blame the base, or repair it, when the slice broke the lockfile itself", () => {
+    const fx = locked();
+    expect(prep(fx).ok).toBe(true);
+    writeFileSync(join(fx.wt(40), "bun.lock"), "broken\n");
+
+    const r = prep(fx);
+
+    expect(r.ok).toBe(false);
+    expect(r.out).not.toContain(BASE("bun.lock"));
+    expect(lockOf(fx)).toBe("broken\n");
+  });
+
+  it("fails on a base whose lockfile does not match, says what to do there, and starts once that is done", () => {
+    const fx = locked();
+    writeFileSync(join(fx.main, "package.json"), pkg("one", "two"));
+    push(fx, "chore: a dependency, without the lockfile");
+
+    const r = prep(fx);
+
+    expect(r.ok).toBe(false);
+    expect(r.out).toContain("lockfile had changes, but lockfile is frozen");
+    expect(r.out).toContain(`${BASE("bun.lock")} start #40 again.`);
+    // The branch goes too: it would keep the next start on the old base.
+    expect(existsSync(fx.wt(40))).toBe(false);
+    expect(git(fx.main, "branch", "--list", "ticket/40")).toBe("");
+
+    sh(fx.main, "bun install");
+    push(fx, "chore: the lockfile");
+    const again = prep(fx);
+    expect(again.out).toContain(FROZEN);
+    expect(again.ok).toBe(true);
+    expect(git(fx.wt(40), "status", "--porcelain")).toBe("");
+  });
+
+  it("keeps a branch it did not make, and says to rebase it", () => {
+    const fx = locked();
+    writeFileSync(join(fx.main, "package.json"), pkg("one", "two"));
+    push(fx, "chore: a dependency, without the lockfile");
+    git(fx.main, "branch", "ticket/40");
+
+    const r = prep(fx);
+
+    expect(r.ok).toBe(false);
+    expect(r.out).toContain(
+      `${BASE("bun.lock")} rebase ticket/40 onto it, and start #40 again.`,
+    );
+    expect(existsSync(fx.wt(40))).toBe(true);
+    expect(git(fx.main, "branch", "--list", "ticket/40")).toContain(
+      "ticket/40",
+    );
+  });
+
+  it("uses a configured install as given, with no way back", () => {
+    const fx = locked(
+      "bun.lock",
+      'install: ["bun", "install", "--frozen-lockfile"],',
+    );
+    expect(prep(fx).ok).toBe(true);
+    writeFileSync(join(fx.wt(40), "package.json"), pkg("one", "two"));
+
+    const r = prep(fx);
+
+    expect(r.ok).toBe(false);
+    expect(r.out).not.toContain("running 'bun install'");
+  });
+});
+
+/**
  * A prep that ran out of space partway was retried every round, and each
  * retry left another half-built worktree. The floor holds new worktrees
  * before that happens, and a prep that fails anyway cleans up after itself.

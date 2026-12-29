@@ -786,6 +786,7 @@ export function shellAssignments(): string {
     shArray("SLICE_AZELF_FILES", azelfFiles()),
     shArray("SLICE_INSTALL", install.argv),
     `SLICE_INSTALL_WHY=${shq(install.why)}`,
+    shArray("SLICE_INSTALL_UNFROZEN", install.unfrozen ?? []),
     `SLICE_INSTALL_TIMEOUT_MINUTES=${shq(String(installTimeoutMinutes))}`,
     shArray("SLICE_AFTER_LAND", config.afterLand ?? []),
     // Whether session-commit.sh asks for the `atCommit` gates after a commit:

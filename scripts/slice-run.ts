@@ -3252,7 +3252,8 @@ function roomToPrep(n: TicketId): boolean {
  * consumer-a one was 2.4 GB, and each retry added another. Removed with
  * `--force`, because what makes it dirty is the prep's own copying and
  * installing. The branch stays, with whatever it had, and the next prep
- * checks it out again.
+ * checks it out again. (slice-session.sh removes both itself when the base's
+ * lockfile is what failed, and then there is nothing left here to do.)
  *
  * Only for a worktree this prep created: the caller checks it was not there
  * before. One that was is a reused worktree, and someone's work may be in it.
@@ -4229,7 +4230,10 @@ function removeThrowaway(dir: string): void {
  * the `provisionCopy` files, and dependencies — either the slice's own
  * `node_modules` by reference (`link`, for `testOnBase`, which only runs a
  * few test files), or an install of their own (`install`, for `on-base`,
- * where the run is the point and the base's dependencies are the base's).
+ * where the run is the point and the base's dependencies are the base's). That
+ * is the prep's step without its way back to bun's plain install: no slice has
+ * changed anything here, and a base whose lockfile does not match its
+ * package.json is said, not repaired in a checkout nobody keeps.
  * Whatever was at `dir` is removed first: a crashed run's leftover.
  *
  * Null when it is ready, else why it is not. The caller removes it, in a

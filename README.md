@@ -820,7 +820,7 @@ export default {
 | `exclusiveLockLabel` | `string?` | tracker label on tickets that will touch `exclusiveLockPaths`; they are started one at a time. Needs `exclusiveLockPaths` |
 | `humanLabel` | `string?` | tracker label on tickets only a person can do. They are never dispatched, even when named, and they hold their dependents until closed. `init` writes `ready-for-human` |
 | `provisionCopy` | `string[]` | gitignored files copied into each new worktree. An untracked `slice.config.ts` belongs here only if sessions are to read it; the shims read it from the main checkout, so `./scripts/slice-gates.sh` and the DB lock work without. The shims and agent files `init` writes need not be listed: the prep copies those by its own list |
-| `install` | `string[]?` | the command that installs a worktree's dependencies, after a prep and after a rebase that moved a manifest. Left out, the lockfile decides: `bun.lock` → `bun install`, `pnpm-lock.yaml` → `pnpm install --frozen-lockfile`, `yarn.lock` → `yarn install --frozen-lockfile`, `package-lock.json` → `npm ci`, a `package.json` with no lockfile → `bun install --frozen-lockfile` (writes none), no `package.json` → nothing. `[]` installs nothing |
+| `install` | `string[]?` | the command that installs a worktree's dependencies, after a prep and after a rebase that moved a manifest. Left out, the lockfile decides: `bun.lock` or `bun.lockb` → `bun install --frozen-lockfile`, `pnpm-lock.yaml` → `pnpm install --frozen-lockfile`, `yarn.lock` → `yarn install --frozen-lockfile`, `package-lock.json` → `npm ci`, a `package.json` with no lockfile → `bun install --frozen-lockfile` (writes none), no `package.json` → nothing. A prep over a worktree whose slice changed a `package.json` and not bun's lockfile yet runs the plain `bun install`, which updates it; a command set here is used as given, without that. A base whose bun lockfile does not match its `package.json` fails the prep, which says what to do on the base. `[]` installs nothing |
 | `installTimeoutMinutes` | `number?` | minutes the install step may take before it is stopped with its child processes. At the prep it is then tried once more, and a second timeout fails the prep; after a rebase one timeout parks the slice, and in `azelf on-base` it ends the command. An install that fails by itself is not tried again. Default 10, `0` is no limit; time the Mac slept does not count. With a limit the install has no terminal to ask on (an ssh passphrase) |
 | `afterLand` | `string[]?` | a command run after every land, in the main checkout, under the land lock; a failure stops the landing. See [A check after every land](#a-check-after-every-land) |
 | `afterLandCi` | `{ workflows: string[]; deadlineMinutes?: number }?` | GitHub Actions workflows whose run on the landed SHA is read after each land; a red one stops the landing. See [CI on the base after a land](#ci-on-the-base-after-a-land) |
@@ -2861,6 +2861,12 @@ nothing is left running or to land, the run stops, because nothing inside it wil
 space, and prints the command to run again. Free some space, or lower `minFreeDiskGb`,
 and run it. A prep that fails partway, usually for lack of space, removes the worktree
 it created and keeps the branch.
+
+**"bun.lock does not match package.json on main, where this slice was cut".**
+A prep installs with `bun install --frozen-lockfile`, which refuses that. Run `bun
+install` on the base branch, commit the lockfile, and start the ticket again. The prep
+removed the worktree and the branch it had just made, so the next one is cut from the
+repaired base. A branch that was there before stays: rebase it, as the message says.
 
 **"… was still running after 10 minutes (installTimeoutMinutes)".**
 The install hung, on a stalled registry connection for one, and was stopped with the

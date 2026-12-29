@@ -60,20 +60,21 @@ describe("the lockfile decides", () => {
     expect(detectInstall(dir, "reinstall").argv).toEqual(argv);
   });
 
-  /** What the extracted project always ran: plain at prep, frozen after a rebase. */
-  it.each(["bun.lock", "bun.lockb"])("keeps bun's two forms for %s", (lock) => {
-    touch("package.json");
-    touch(lock);
-    expect(detectInstall(dir, "prep")).toEqual({
-      argv: ["bun", "install"],
-      why: lock,
-    });
-    expect(detectInstall(dir, "reinstall").argv).toEqual([
-      "bun",
-      "install",
-      "--frozen-lockfile",
-    ]);
-  });
+  /** bun 1.5.0's plain install rewrote a bun.lockb that matched. */
+  it.each(["bun.lock", "bun.lockb"])(
+    "freezes %s in both phases, with a way back at the prep only",
+    (lock) => {
+      touch("package.json");
+      touch(lock);
+      const argv = ["bun", "install", "--frozen-lockfile"];
+      expect(detectInstall(dir, "prep")).toEqual({
+        argv,
+        why: lock,
+        unfrozen: ["bun", "install"],
+      });
+      expect(detectInstall(dir, "reinstall")).toEqual({ argv, why: lock });
+    },
+  );
 
   it("falls back to bun for a package.json with no lockfile — the one tool azelf requires", () => {
     touch("package.json");

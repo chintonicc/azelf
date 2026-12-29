@@ -24,19 +24,29 @@
  * So the lockfile decides, and the consumer can say otherwise in `install`.
  * A `package.json` with no lockfile at all still gets bun: it is the one tool
  * azelf already requires on PATH, where npm, pnpm and yarn may not be there.
- * It gets the frozen form in both phases, because it has no lockfile to keep
- * and the plain one would write one.
+ * It gets the frozen form, because it has no lockfile to keep and the plain one
+ * would write one.
  *
  * TWO PHASES, ONE RULE
  * --------------------
- * At `prep` the worktree was just cut from the base, so its lockfile is the one
- * that was reviewed and an install may not rewrite it — but bun's plain install
- * on a lockfile that already matches writes nothing, and that is the command the
- * extracted project always ran. After a `reinstall` the lockfile came from the
- * base and the gates are about to judge the tree, so bun gets `--frozen-lockfile`
- * there, which is what it had before. `npm ci`, `pnpm --frozen-lockfile` and
- * `yarn --frozen-lockfile` are frozen by construction and the same in both.
- * A configured `install` is used as given in both phases: the consumer knows.
+ * An install never changes a lockfile that was reviewed. A worktree that was
+ * just cut has the base's, and after a `reinstall` it has what the rebase
+ * brought and the gates are about to judge. So bun gets `--frozen-lockfile` in
+ * both, and `npm ci`, `pnpm --frozen-lockfile` and `yarn --frozen-lockfile` are
+ * frozen by construction. A configured `install` is used as given in both
+ * phases: the consumer knows.
+ *
+ * bun's plain install was the prep's until bun 1.5.0, because on a lockfile that
+ * matches it wrote nothing. On consumer-a 1.5.0 rewrote a bun.lockb that
+ * matched, dropping 641 entries nothing used, and slice-done.sh refused the
+ * slice for a file its session never touched.
+ *
+ * What is left of the plain form is `unfrozen`, for a prep only. It may run over
+ * a worktree whose session has changed package.json and not the lockfile yet.
+ * The frozen form exits 1 there, and the ticket could not be started again.
+ * slice-session.sh falls back to `unfrozen` in that case and in no other. When
+ * the base's own lockfile does not match, the prep fails and says what to do on
+ * the base, as every reinstall there would.
  */
 
 import { existsSync } from "node:fs";
@@ -49,6 +59,11 @@ export type InstallChoice = {
   /** argv; `[]` means there is nothing to install. */
   argv: string[];
   why: string;
+  /**
+   * What a prep runs in place of `argv` when the slice changed a package.json
+   * and the lockfile does not have that yet. Absent when there is no such form.
+   */
+  unfrozen?: string[];
 };
 
 /**
@@ -72,11 +87,9 @@ export function detectInstall(dir: string, phase: InstallPhase): InstallChoice {
   }
   if (at("bun.lock") || at("bun.lockb")) {
     return {
-      argv:
-        phase === "prep"
-          ? ["bun", "install"]
-          : ["bun", "install", "--frozen-lockfile"],
+      argv: ["bun", "install", "--frozen-lockfile"],
       why: at("bun.lock") ? "bun.lock" : "bun.lockb",
+      ...(phase === "prep" ? { unfrozen: ["bun", "install"] } : {}),
     };
   }
   if (at("pnpm-lock.yaml")) {
@@ -91,7 +104,7 @@ export function detectInstall(dir: string, phase: InstallPhase): InstallChoice {
   if (at("package-lock.json")) {
     return { argv: ["npm", "ci"], why: "package-lock.json" };
   }
-  // Frozen in both phases. With no lockfile at all it installs and writes no
+  // Frozen, and with no way back. With no lockfile at all it installs and writes no
   // lockfile (bun 1.3.5). The plain form wrote a bun.lock that git does not
   // track, so the prep left a dirty worktree, which slice-done.sh refuses, and
   // the reinstall changed the tree the gates were about to judge.
