@@ -726,6 +726,29 @@ export function fakeSession(c: Consumer, n: number): Dispatcher {
   return s;
 }
 
+/**
+ * A process a test finds and ends by name: an agent at its prompt, usually.
+ * The name has the pid of the test process in it, because the files of the
+ * suite run side by side, and `pgrep -f` sees what all of them started. It is
+ * a `bash` and not a bare `sleep`, whose arguments have no room for a name.
+ */
+export function idleProcess(does = "while :; do sleep 1; done"): {
+  /** Shell code that runs it. With `exec` before it, it replaces the shell. */
+  command: string;
+  running: () => boolean;
+  /** SIGTERM, to it and to nothing else. */
+  end: () => void;
+} {
+  const name = `azelf-idle-${process.pid}-${Date.now()}`;
+  return {
+    command: `bash -c '${does}' ${name}`,
+    running: () => spawnSync("pgrep", ["-f", name]).status === 0,
+    end: () => {
+      spawnSync("pkill", ["-TERM", "-f", name]);
+    },
+  };
+}
+
 const asleepScript = (root: string) => join(root, "asleep", "slice-session.sh");
 
 /**

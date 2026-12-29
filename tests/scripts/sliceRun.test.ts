@@ -23,6 +23,7 @@ import {
   fakeSession,
   git,
   heldSpawn,
+  idleProcess,
   makeConsumer,
   ownedBy,
   runDispatcher,
@@ -79,15 +80,15 @@ describe("the dispatcher", () => {
 
   /**
    * Without --auto too: the person ran slice-done.sh, so the land ends the agent
-   * still sitting at its REPL and the tab can close. The agent here is one
-   * `sleep` of a duration unique to the test, the session's only child.
+   * still sitting at its REPL and the tab can close. The agent here is an
+   * idle process, the session's only child.
    */
   it("ends the agent of a session that declared done, without --auto too", async () => {
     c = makeConsumer({ worktrees: [40], remote: true, agent: ["true"] });
     commitIn(c.wt(40), "a.txt", "a\n", "feat: a");
-    const nap = String(4000 + Math.floor(Math.random() * 5000));
+    const agent = idleProcess();
     const script = join(c.root, "slice-session.sh");
-    writeFileSync(script, `sleep ${nap}\n`);
+    writeFileSync(script, `${agent.command}\n`);
     const session = ownedBy(
       c,
       spawn("bash", [script, "40"], { cwd: c.root, stdio: "ignore" }),
@@ -104,7 +105,7 @@ describe("the dispatcher", () => {
     );
     expect(r.out).not.toContain("Nothing is lost — close that tab.");
     await gone;
-    expect(spawnSync("pgrep", ["-f", `sleep ${nap}`]).status).not.toBe(0);
+    expect(agent.running()).toBe(false);
   });
 });
 

@@ -21,6 +21,7 @@ import {
   endConsumer,
   fakeSession,
   git,
+  idleProcess,
   makeConsumer,
   ownedBy,
   runDispatcher,
@@ -383,11 +384,11 @@ describe("a session that crashed", () => {
   });
 
   it("leaves a real session alone across rounds, and tells a new one nothing extra", async () => {
-    const tag = String(3000 + Math.floor(Math.random() * 5000));
+    const agent = idleProcess();
     c = makeConsumer({
       worktrees: [40],
       remote: true,
-      agent: ["bash", "-c", `${WRITE_PROMPT}; exec sleep ${tag}`, "agent"],
+      agent: ["bash", "-c", `${WRITE_PROMPT}; exec ${agent.command}`, "agent"],
       launch: true,
     });
     const fx = c;
@@ -409,7 +410,7 @@ describe("a session that crashed", () => {
         "already has work",
       );
     } finally {
-      spawnSync("pkill", ["-f", `sleep ${tag}`]);
+      agent.end();
     }
   });
 

@@ -8,6 +8,7 @@ import {
   type Consumer,
   endConsumer,
   git,
+  idleProcess,
   makeConsumer,
   ownedBy,
   sh,
@@ -21,9 +22,9 @@ import {
  * the worktree, which is what the session reads as "landed" (see "Closing the
  * tab" in slice-session.sh).
  *
- * The agent here is a `sleep` with a duration unique to the test, so `pgrep -f`
- * finds exactly this one. Under `manual()`, the fixture's launcher, flags ride
- * on the command line: no `.slice-flags`, no hook.
+ * The agent here is an `idleProcess`, found by a name no other test has. Under
+ * `manual()`, the fixture's launcher, flags ride on the command line: no
+ * `.slice-flags`, no hook.
  */
 
 type Session = {
@@ -33,23 +34,23 @@ type Session = {
 };
 
 let fx: Consumer | undefined;
-let sleepArg = "";
+let agent: ReturnType<typeof idleProcess> | undefined;
 
 afterEach(async () => {
-  if (sleepArg) spawnSync("pkill", ["-f", `sleep ${sleepArg}`]);
+  agent?.end();
   if (fx) await endConsumer(fx);
   fx = undefined;
-  sleepArg = "";
+  agent = undefined;
 });
 
 function setup(): Consumer {
-  sleepArg = String(3000 + Math.floor(Math.random() * 5000));
+  agent = idleProcess();
   fx = makeConsumer({
     worktrees: [40],
     remote: true,
-    // `exec` so the agent IS the sleep, and the prompt slice-session.sh
+    // `exec` so the agent IS that process, and the prompt slice-session.sh
     // appends lands in $0, where nothing reads it.
-    agent: ["bash", "-c", `exec sleep ${sleepArg}`],
+    agent: ["bash", "-c", `exec ${agent.command}`],
   });
   return fx;
 }
@@ -81,8 +82,7 @@ async function until(what: string, ok: () => boolean) {
   }
 }
 
-const agentRunning = () =>
-  spawnSync("pgrep", ["-f", `sleep ${sleepArg}`]).status === 0;
+const agentRunning = () => agent?.running() === true;
 
 /** Up to the point a real slice reaches: live, committed, declared done. */
 async function sessionDeclaredDone(
@@ -160,7 +160,7 @@ describe("a landed slice's session ends, so its tab closes", () => {
     expect(agentRunning()).toBe(true);
     expect(s.child.exitCode).toBeNull();
 
-    spawnSync("pkill", ["-f", `sleep ${sleepArg}`]);
+    agent?.end();
     await s.exited;
   });
 
@@ -172,7 +172,7 @@ describe("a landed slice's session ends, so its tab closes", () => {
       () => existsSync(join(c.wt(40), ".slice-live")) && agentRunning(),
     );
 
-    spawnSync("pkill", ["-TERM", "-f", `sleep ${sleepArg}`]);
+    agent?.end();
     const code = await s.exited;
     expect(code).toBe(128 + 15);
     expect(s.output()).not.toContain("closing this tab");
@@ -189,7 +189,7 @@ describe("a landed slice's session ends, so its tab closes", () => {
     // What a refused `db-lock.sh claim` leaves.
     writeFileSync(join(c.wt(40), ".slice-lock-wait"), "ticket/44\n");
 
-    spawnSync("pkill", ["-TERM", "-f", `sleep ${sleepArg}`]);
+    agent?.end();
     expect(await s.exited).toBe(86);
     expect(s.output()).toContain(
       "── waiting on the DB lock — closing this tab; the dispatcher starts it again when the lock is free ─",
@@ -206,7 +206,7 @@ describe("a landed slice's session ends, so its tab closes", () => {
     );
     writeFileSync(join(c.wt(40), ".slice-lock-wait"), "ticket/44\n");
 
-    spawnSync("pkill", ["-TERM", "-f", `sleep ${sleepArg}`]);
+    agent?.end();
     expect(await s.exited).toBe(128 + 15);
     expect(s.output()).not.toContain("closing this tab");
   });
@@ -228,7 +228,7 @@ describe("a landed slice's session ends, so its tab closes", () => {
     expect(land.out).not.toContain("ended the agent");
     expect(agentRunning()).toBe(true);
 
-    spawnSync("pkill", ["-f", `sleep ${sleepArg}`]);
+    agent?.end();
     await s.exited;
   });
 
@@ -276,7 +276,7 @@ describe("a tab removes only its own marker, and a session does not start over a
     await until("the agent", () => existsSync(marker) && agentRunning());
 
     writeFileSync(marker, "999999\n");
-    spawnSync("pkill", ["-TERM", "-f", `sleep ${sleepArg}`]);
+    agent?.end();
     await s.exited;
 
     expect(readFileSync(marker, "utf8")).toBe("999999\n");
@@ -288,7 +288,7 @@ describe("a tab removes only its own marker, and a session does not start over a
     const marker = join(c.wt(40), ".slice-live");
     await until("the agent", () => existsSync(marker) && agentRunning());
 
-    spawnSync("pkill", ["-TERM", "-f", `sleep ${sleepArg}`]);
+    agent?.end();
     await s.exited;
 
     expect(existsSync(marker)).toBe(false);
@@ -315,7 +315,7 @@ describe("a tab removes only its own marker, and a session does not start over a
     expect(readFileSync(marker, "utf8")).toBe(before);
     expect(existsSync(join(c.wt(40), ".slice-interrupted"))).toBe(true);
 
-    spawnSync("pkill", ["-TERM", "-f", `sleep ${sleepArg}`]);
+    agent?.end();
     await s.exited;
   });
 
@@ -339,7 +339,7 @@ describe("a tab removes only its own marker, and a session does not start over a
       expect(s.output()).not.toContain("a session is running");
       expect(readFileSync(marker, "utf8")).not.toBe(`${other.pid}\n`);
 
-      spawnSync("pkill", ["-TERM", "-f", `sleep ${sleepArg}`]);
+      agent?.end();
       await s.exited;
     } finally {
       other.kill("SIGKILL");
@@ -386,7 +386,7 @@ describe("a run claims its slice before anything slow", () => {
     );
     expect(read(marker)).toBe(`${s.child.pid}\n`);
 
-    spawnSync("pkill", ["-TERM", "-f", `sleep ${sleepArg}`]);
+    agent?.end();
     await s.exited;
     expect(existsSync(marker)).toBe(false);
   });
@@ -408,7 +408,7 @@ describe("a run claims its slice before anything slow", () => {
     // The session that picks the work up clears it, as it always has.
     expect(existsSync(join(c.wt(40), ".slice-interrupted"))).toBe(false);
 
-    spawnSync("pkill", ["-TERM", "-f", `sleep ${sleepArg}`]);
+    agent?.end();
     await s.exited;
   });
 
@@ -511,7 +511,7 @@ describe("a session that was replaced closes its tab", () => {
     await until("the agent", () => existsSync(marker) && agentRunning());
 
     writeFileSync(marker, "999999\n");
-    spawnSync("pkill", ["-TERM", "-f", `sleep ${sleepArg}`]);
+    agent?.end();
 
     expect(await s.exited).toBe(86);
   });
@@ -525,7 +525,7 @@ describe("a session that was replaced closes its tab", () => {
     );
     writeFileSync(join(c.wt(40), ".slice-interrupted"), "relaunch\n");
 
-    spawnSync("pkill", ["-TERM", "-f", `sleep ${sleepArg}`]);
+    agent?.end();
 
     expect(await s.exited).toBe(128 + 15);
     expect(s.output()).not.toContain("closing this tab");
@@ -540,7 +540,7 @@ describe("a session that was replaced closes its tab", () => {
     );
     writeFileSync(join(c.wt(40), ".slice-interrupted"), "12345\n");
 
-    spawnSync("pkill", ["-TERM", "-f", `sleep ${sleepArg}`]);
+    agent?.end();
 
     expect(await s.exited).toBe(128 + 15);
   });

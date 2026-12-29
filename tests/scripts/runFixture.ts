@@ -1,6 +1,6 @@
-import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { processStart } from "@/scripts/slice-lock";
 import { afterEach } from "vitest";
 import {
   type Consumer,
@@ -76,9 +76,7 @@ export function holdClaim(
 ) {
   const dir = claimOf(fx, id);
   mkdirSync(dir);
-  const started = spawnSync("ps", ["-o", "lstart=", "-p", String(pid)], {
-    encoding: "utf8",
-  }).stdout.trim();
+  const started = processStart(pid) ?? "";
   writeFileSync(
     join(dir, "owner"),
     `pid=${pid}\nstarted=${started}\nlabel=${label}\nsince=${new Date().toISOString()}\n`,

@@ -1,4 +1,3 @@
-import { spawnSync } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
@@ -19,6 +18,7 @@ import {
   endConsumer,
   fakeSession,
   git,
+  idleProcess,
   makeConsumer,
   runDispatcher,
   sh,
@@ -117,20 +117,20 @@ describe("a session waiting on a lock that frees", () => {
       await new Promise((r) => setTimeout(r, 100));
     }
   };
-  let tag = "";
+  let agentIdle: ReturnType<typeof idleProcess> | undefined;
   afterEach(() => {
-    if (tag) spawnSync("pkill", ["-f", `azelf-idle-${tag}`]);
-    tag = "";
+    agentIdle?.end();
+    agentIdle = undefined;
   });
 
   /**
    * The first session commits the part that needs no lock, claims, is
-   * refused and idles; `idle` is what it idles as. A later session records
+   * refused and idles; `idle` is what it does then. A later session records
    * its prompt, commits the rest and exits 0, as a finished slice does.
    */
-  const waiting = (idle: string) => {
-    tag = String(3000 + Math.floor(Math.random() * 5000));
-    const agent = `if [ -e ../first ]; then printf "%s\\n" "$1" > ../relaunched; echo b > b.txt; git add b.txt; git commit -qm "feat: b"; else touch ../first; echo a > a.txt; git add a.txt; git commit -qm "feat: a"; ./scripts/db-lock.sh claim; exec bash -c '${idle}' azelf-idle-${tag}; fi`;
+  const waiting = (idle?: string) => {
+    agentIdle = idleProcess(idle);
+    const agent = `if [ -e ../first ]; then printf "%s\\n" "$1" > ../relaunched; echo b > b.txt; git add b.txt; git commit -qm "feat: b"; else touch ../first; echo a > a.txt; git add a.txt; git commit -qm "feat: a"; ./scripts/db-lock.sh claim; exec ${agentIdle.command}; fi`;
     const fx = makeConsumer({
       lockPaths: ["db"],
       worktrees: [40, 44],
@@ -145,14 +145,13 @@ describe("a session waiting on a lock that frees", () => {
     sh(fx.wt(44), "./scripts/db-lock.sh claim");
     return fx;
   };
-  const idling = () =>
-    spawnSync("pgrep", ["-f", `azelf-idle-${tag}`]).status === 0;
+  const idling = () => agentIdle?.running();
   const WAITING = "waiting for it: #40 — relaunched when it frees";
   const ENDING =
     /#40: the DB lock is free — ending its session, which has waited on it since \d\d:\d\d, to start it again\n {4}ended the agent in that tab — the session exits and the tab closes\./;
 
   it("ends the session once the lock is free and it is quiet, and starts it again", async () => {
-    const fx = waiting("while :; do sleep 1; done");
+    const fx = waiting();
     d = startDispatcher(fx, [
       "--auto",
       "--no-review",
@@ -189,7 +188,7 @@ describe("a session waiting on a lock that frees", () => {
   });
 
   it("leaves a held slice's session alone, and wakes it after the release", async () => {
-    const fx = waiting("while :; do sleep 1; done");
+    const fx = waiting();
     d = startDispatcher(fx, [
       "--auto",
       "--no-review",
@@ -228,7 +227,7 @@ describe("a session waiting on a lock that frees", () => {
       said: (at: number) => object,
       auto = ["--auto", "--no-review"],
     ) => {
-      const fx = waiting("while :; do sleep 1; done");
+      const fx = waiting();
       const claude = join(fx.root, "claude");
       d = startDispatcher(fx, [...auto, "-y", "--interval", "1", "40"], {
         env: { CLAUDE_CONFIG_DIR: claude },
@@ -304,7 +303,7 @@ describe("a session waiting on a lock that frees", () => {
   });
 
   it("without --auto, says once that the lock is free and leaves the session alone", async () => {
-    const fx = waiting("while :; do sleep 1; done");
+    const fx = waiting();
     d = startDispatcher(fx, ["-y", "--interval", "1", "40"]);
     await waitFor("the refused claim", () =>
       existsSync(join(fx.wt(40), ".slice-lock-wait")),
