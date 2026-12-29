@@ -821,6 +821,63 @@ Date.now = () => {
 }
 
 /**
+ * Holds `azelf <verb>` inside its call that starts the child, `before` there is
+ * one or `after` it is up and the wrapper has not been handed it yet, until the
+ * test calls `release`. The wrapper runs no code of its own while it is held,
+ * so a signal sent then has reached it before anything that follows the call.
+ * `env` is for `startAzelf`.
+ */
+export function heldSpawn(
+  c: Consumer,
+  at: "before" | "after",
+): {
+  env: Record<string, string>;
+  /** Resolves once the wrapper is held. */
+  held: () => Promise<void>;
+  release: () => void;
+  /** The pid of the child, or undefined if none was started. */
+  childPid: () => number | undefined;
+} {
+  const preload = join(c.root, "held-spawn.ts");
+  const file = (name: string) => join(c.root, `held-spawn.${name}`);
+  writeFileSync(
+    preload,
+    `import cp from "node:child_process";
+import { existsSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+const real = cp.spawn;
+const hold = () => {
+  writeFileSync(${JSON.stringify(file("held"))}, "");
+  while (!existsSync(${JSON.stringify(file("release"))})) Bun.sleepSync(20);
+};
+cp.spawn = (...args) => {
+  if (${at === "before"}) hold();
+  const child = real(...args);
+  writeFileSync(${JSON.stringify(file("pid"))}, String(child.pid));
+  if (${at === "after"}) hold();
+  return child;
+};
+syncBuiltinESMExports();
+`,
+  );
+  return {
+    env: { BUN_OPTIONS: `--preload=${preload}` },
+    held: async () => {
+      const deadline = Date.now() + WAIT_LIMIT_MS;
+      while (!existsSync(file("held"))) {
+        if (Date.now() > deadline) throw new Error("azelf started no child");
+        await new Promise((r) => setTimeout(r, 50));
+      }
+    },
+    release: () => writeFileSync(file("release"), ""),
+    childPid: () =>
+      existsSync(file("pid"))
+        ? Number(readFileSync(file("pid"), "utf8"))
+        : undefined,
+  };
+}
+
+/**
  * One dispatcher run to completion, from the main checkout — `--once` for a
  * single round. Allowed to fail: a run that parks a slice exits 1, and that
  * is often the assertion.

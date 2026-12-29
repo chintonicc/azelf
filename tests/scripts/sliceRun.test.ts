@@ -22,6 +22,7 @@ import {
   commitIn,
   fakeSession,
   git,
+  heldSpawn,
   makeConsumer,
   ownedBy,
   runDispatcher,
@@ -401,6 +402,42 @@ describe("the wrapper passes signals on", () => {
       })();
       expect(alive).toBe(false);
     });
+  }
+
+  /**
+   * The same in the wrapper's first moment, when it does not have its child
+   * yet. The handlers were registered after the spawn, so a signal in between
+   * ended the wrapper and left the child running.
+   */
+  for (const [sig, code] of [
+    ["SIGINT", 130],
+    ["SIGTERM", 143],
+    ["SIGHUP", 129],
+  ] as const) {
+    for (const at of ["before", "after"] as const) {
+      it(`leaves no child behind on a ${sig} just ${at} the child is started`, async () => {
+        c = makeConsumer({});
+        const bin = join(c.root, "fake-bin");
+        mkdirSync(bin);
+        writeFileSync(join(bin, "bash"), "#!/bin/sh\nexec sleep 30\n");
+        chmodSync(join(bin, "bash"), 0o755);
+        const spawning = heldSpawn(c, at);
+
+        d = startAzelf(c, ["push-main"], {
+          env: { ...spawning.env, PATH: `${bin}:${process.env.PATH}` },
+        });
+        await spawning.held();
+        process.kill(d.pid, sig);
+        spawning.release();
+
+        // The signal's code comes from the child: the wrapper started it,
+        // passed the signal on, and exited only once it was gone.
+        expect(await d.exited).toBe(code);
+        const child = spawning.childPid();
+        expect(child).toBeGreaterThan(0);
+        expect(() => process.kill(child as number, 0)).toThrow("ESRCH");
+      });
+    }
   }
 });
 

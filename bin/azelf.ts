@@ -71,17 +71,25 @@ const FORWARDED = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
  * never handled (a second copy pending during a gate is the same pending
  * signal). Its test is "stops after the round under Ctrl-C". A child that has
  * already exited makes `kill` a no-op.
+ *
+ * THE HANDLERS COME BEFORE THE CHILD
+ * ----------------------------------
+ * The other way round, a signal between the two ended this process by its
+ * default and left the child behind, as above. Nothing here has to store a
+ * signal that comes that early: the handlers are called from the event loop,
+ * so not before this function has returned, and `child` is set by then. Keep
+ * it free of `await` between the two.
  */
 function runChild(
   cmd: string,
   args: string[],
   env: NodeJS.ProcessEnv = process.env,
 ): void {
-  const child = spawn(cmd, args, { stdio: "inherit", env });
   const forward = (sig: NodeJS.Signals) => () => {
     child.kill(sig);
   };
   for (const sig of FORWARDED) process.on(sig, forward(sig));
+  const child = spawn(cmd, args, { stdio: "inherit", env });
   child.on("error", (e) => {
     console.error(`azelf: could not start ${cmd}: ${e.message}`);
     process.exit(1);
