@@ -1590,6 +1590,20 @@ function clearStaleSession(
 const LOCK_WAIT_MARKER = ".slice-lock-wait";
 const isWaitingOnLock = (n: TicketId) =>
   existsSync(join(worktreeFor(n), LOCK_WAIT_MARKER));
+
+/**
+ * Is its session on the way to its agent? The marker of the wait before it is
+ * still there then, because without it a start that fails would leave commits that
+ * land as a finished ticket. Such a session waits for nothing: it takes its slot,
+ * and is not ended for the lock. An install of a minute was, three times in a row,
+ * and that parked the ticket. A slice-session.sh from before the record says
+ * nothing here (slice-start.ts).
+ */
+const isStartingUp = (n: TicketId): boolean =>
+  hasSession(n) && lastStart(worktreeFor(n))?.state === "starting";
+/** `isWaitingOnLock`, for what is said and done about the wait itself. */
+const waitsOnLock = (n: TicketId): boolean =>
+  isWaitingOnLock(n) && !isStartingUp(n);
 const lockEnabled = config.exclusiveLockPaths.length > 0;
 
 /**
@@ -1617,6 +1631,8 @@ const lockWaitSeen: Seen = new Map();
 const lockHeldSeen: Seen = new Map();
 /** What `idleOnLock` answered last, for `goingOn`. */
 let lockIdle: ReadonlySet<TicketId> = new Set();
+/** Ended by `wakeLockWaiters` since their last launch: no failed start (`noteStarts`). */
+const endedForLock = new Set<TicketId>();
 /** Told once per ticket that the lock it waits on is free, and its session stays. */
 const lockWaitTold = new Set<TicketId>();
 
@@ -1655,9 +1671,7 @@ function idleOnLock(tickets: Ticket[], holder: string): Set<TicketId> {
   const waiting =
     holder === ""
       ? []
-      : tickets.filter(
-          (t) => t.open && isWaitingOnLock(t.id) && hasSession(t.id),
-        );
+      : tickets.filter((t) => t.open && waitsOnLock(t.id) && hasSession(t.id));
   const ids = new Set(waiting.map((t) => t.id));
   for (const id of lockHeldSeen.keys()) {
     if (!ids.has(id)) lockHeldSeen.delete(id);
@@ -1715,10 +1729,7 @@ function wakeLockWaiters(tickets: Ticket[], holder: string): void {
     holder === ""
       ? tickets.filter(
           (t) =>
-            t.open &&
-            !holds.has(t.id) &&
-            isWaitingOnLock(t.id) &&
-            hasSession(t.id),
+            t.open && !holds.has(t.id) && waitsOnLock(t.id) && hasSession(t.id),
         )
       : [];
   const ids = new Set(waiting.map((t) => t.id));
@@ -1753,7 +1764,9 @@ function wakeLockWaiters(tickets: Ticket[], holder: string): void {
     const rounds = quietRounds(lockWaitSeen, t.id);
     if (rounds < LOCK_WAIT_QUIET || holdOf(repoRoot, wt)) continue;
     const pid = liveSession(t.id);
-    if (pid === null) continue;
+    // Asked again: ending the session before this one took seconds, and a person
+    // can have started this slice again in them.
+    if (pid === null || isStartingUp(t.id)) continue;
     if (answeredAfterHandOver(t.id, pid)) {
       tell(answered);
       continue;
@@ -1774,6 +1787,7 @@ function wakeLockWaiters(tickets: Ticket[], holder: string): void {
         t.id,
       )}: the DB lock is free — ending its session${since}, to start it again`,
     );
+    endedForLock.add(t.id);
     console.log(
       endAgentUnder(pid)
         ? "    ended the agent in that tab — the session exits and the tab closes."
@@ -2065,7 +2079,7 @@ const shouldBeWorking = (t: Ticket): boolean =>
   hasSession(t.id) &&
   !isReadyToLand(t.id) &&
   waitingForYou(t.id) === null &&
-  !isWaitingOnLock(t.id);
+  !waitsOnLock(t.id);
 
 /**
  * The API error a slice's session stopped on, with the transcript it is in, or
@@ -2814,7 +2828,7 @@ function waitingBehind(
 ): { blocked: Ticket[]; onSlot: Ticket[]; onLock: Ticket[] } {
   const others = tickets.filter((o) => o.open && o.id !== t.id);
   const blocked = others.filter((o) => blockersInRun(o, tickets).includes(t));
-  const onLock = others.filter((o) => isWaitingOnLock(o.id));
+  const onLock = others.filter((o) => waitsOnLock(o.id));
   return {
     blocked,
     onSlot:
@@ -2967,7 +2981,7 @@ function whyHeldBack(t: Ticket, tickets: Ticket[]): string[] {
   if (draining && !hasWorktree(t.id)) {
     why.push("is not started while the run drains");
   }
-  if (isWaitingOnLock(t.id) && dbLockHolder() !== "") {
+  if (waitsOnLock(t.id) && dbLockHolder() !== "") {
     why.push("waits for the DB lock");
   }
   if (hasLandRecord(t.id)) why.push("is pushed, and its land is not finished");
@@ -3909,6 +3923,7 @@ function openSessions(ids: TicketId[]): void {
   for (const id of ids) {
     launchedAt.set(id, Date.now());
     upCounted.delete(id);
+    endedForLock.delete(id);
     forgetStart(worktreeFor(id));
   }
   let lines: string[];
@@ -4160,7 +4175,7 @@ function noteStarts(tickets: Ticket[]): void {
     const at = launchedAt.get(t.id);
     if (at === undefined) continue;
     launchedAt.delete(t.id);
-    if (cameUp(t.id)) continue;
+    if (cameUp(t.id) || endedForLock.has(t.id)) continue;
     const start = lastStart(worktreeFor(t.id));
     const said = start?.state === "failed" ? start.said.map(printable) : [];
     const lines = said.map((l) => `\n       ${l}`).join("");
@@ -11380,7 +11395,7 @@ try {
     // then says when it ended, which silence otherwise would have to.
     const holder = dbLockHolder();
     const lockParked = tickets.filter(
-      (t) => t.open && holder !== "" && isWaitingOnLock(t.id),
+      (t) => t.open && holder !== "" && waitsOnLock(t.id),
     );
     if (holder) {
       const lockBlock = `DB lock held by:\n${holder

@@ -1959,6 +1959,10 @@ dispatcher only says, once, that the lock it waits on is free. It does the same 
 `--auto` for a session that handed its slice over and was answered since: the answer is
 only in that session, so tell it in its tab to go on.
 
+The new session waits for nothing while it is still starting, however long its install
+takes. It is not ended for the lock, takes its slot, and is counted as running, also when
+another slice has claimed the lock in the meantime.
+
 **While the lock is held, a waiting session takes no slot**, with `--auto` and without,
 once its worktree has not changed for two rounds. Before that it may still be committing
 the part that needs no lock. If it kept its slot, the lock's holder, sent back to a session

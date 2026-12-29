@@ -128,7 +128,10 @@ describe("a session waiting on a lock that frees", () => {
    * refused and idles; `idle` is what it does then. A later session records
    * its prompt, commits the rest and exits 0, as a finished slice does.
    */
-  const waiting = (idle?: string) => {
+  const waiting = (
+    idle?: string,
+    more: Partial<Parameters<typeof makeConsumer>[0]> = {},
+  ) => {
     agentIdle = idleProcess(idle);
     const agent = `if [ -e ../first ]; then printf "%s\\n" "$1" > ../relaunched; echo b > b.txt; git add b.txt; git commit -qm "feat: b"; else touch ../first; echo a > a.txt; git add a.txt; git commit -qm "feat: a"; ./scripts/db-lock.sh claim; exec ${agentIdle.command}; fi`;
     const fx = makeConsumer({
@@ -140,6 +143,7 @@ describe("a session waiting on a lock that frees", () => {
       // The relaunched session is over within a round or so, and its land
       // waits for the window to end.
       startingGraceMs: 1_000,
+      ...more,
     });
     c = fx;
     sh(fx.wt(44), "./scripts/db-lock.sh claim");
@@ -213,6 +217,130 @@ describe("a session waiting on a lock that frees", () => {
     await waitFor("the relaunched session", () =>
       existsSync(join(fx.root, "relaunched")),
     );
+  });
+
+  describe("whose new session is slow to start", () => {
+    /**
+     * The install of a session after the first one takes until `../go` is there.
+     * Not a prep's, which holds the dispatcher's round.
+     */
+    const SLOW = `install: ${JSON.stringify([
+      "bash",
+      "-c",
+      '[ -e ../first ] && grep -qx starting "$(git rev-parse --git-path azelf-start)" || exit 0; echo x >> ../installs; until [ -e ../go ]; do sleep 0.1; done',
+    ])},`;
+    const rounds = () => d?.output().match(/\[round \d+\]/g)?.length ?? 0;
+    const moreRounds = async (n: number) => {
+      const seen = rounds();
+      await waitFor(`${n} more rounds`, () => rounds() >= seen + n);
+    };
+    const count = (text: string) => (d?.output() ?? "").split(text).length - 1;
+    const landed = (fx: Consumer) =>
+      waitFor(
+        "the land",
+        () => git(fx.main, "log", "-1", "--format=%s") === "feat: b",
+      );
+
+    it("is started once, opens its agent and lands, however many rounds the install takes", async () => {
+      const fx = waiting(undefined, { configExtra: SLOW });
+      d = startDispatcher(fx, [
+        "--auto",
+        "--no-review",
+        "-y",
+        "--interval",
+        "1",
+        "40",
+      ]);
+      await d.until(WAITING);
+      sh(fx.wt(44), "./scripts/db-lock.sh release");
+      await d.until(ENDING);
+      await waitFor("the install", () => existsSync(join(fx.root, "installs")));
+      await moreRounds(6);
+      // The marker is what keeps the first session's commit from landing if
+      // this start fails.
+      expect(existsSync(join(fx.wt(40), ".slice-lock-wait"))).toBe(true);
+      expect(existsSync(join(fx.root, "relaunched"))).toBe(false);
+
+      writeFileSync(join(fx.root, "go"), "");
+      await landed(fx);
+      expect(git(fx.main, "log", "-2", "--format=%s")).toBe("feat: b\nfeat: a");
+      expect(readFileSync(join(fx.root, "installs"), "utf8")).toBe("x\n");
+      expect(count("ending its session")).toBe(1);
+      expect(count("started #40")).toBe(2);
+      expect(d.output()).not.toContain("never came up");
+    });
+
+    it("takes its slot and is not said to wait when the lock is claimed again meanwhile", async () => {
+      const fx = waiting(undefined, { configExtra: SLOW });
+      // Not to be started in the slot that the wait itself leaves free.
+      fx.setTicket("41", { ready: false });
+      d = startDispatcher(fx, [
+        "--auto",
+        "--no-review",
+        "-y",
+        "--max",
+        "1",
+        "--interval",
+        "1",
+        "40",
+        "41",
+      ]);
+      await d.until(WAITING);
+      sh(fx.wt(44), "./scripts/db-lock.sh release");
+      await d.until(ENDING);
+      await waitFor("the install", () => existsSync(join(fx.root, "installs")));
+      sh(fx.wt(44), "./scripts/db-lock.sh claim");
+      fx.setTicket("41", { ready: true });
+      await d.until(/DB lock free[\s\S]*DB lock held by:/);
+      await moreRounds(6);
+
+      const since = d
+        .output()
+        .slice(d.output().lastIndexOf("DB lock held by:"));
+      expect(since).not.toContain("waiting for it");
+      expect(since).not.toContain("waiting for the lock");
+      expect(since).toContain("1 running · 1 queued · ");
+      expect(d.output()).not.toContain("starting #41");
+      expect(count("ending its session")).toBe(1);
+    });
+
+    it("is not counted as a failed start when the dispatcher ended it", async () => {
+      const fx = waiting();
+      // The second launch is a start that the record does not show as one, and
+      // that fails when its child is ended.
+      const script = join(fx.main, "scripts", "slice-session.sh");
+      const real = readFileSync(script, "utf8").split("\n").slice(1).join("\n");
+      writeFileSync(
+        script,
+        `#!/usr/bin/env bash
+if [ -e ../first ] && [ ! -e ../second ] && [[ " $* " != *" --prep-only "* ]]; then
+  touch ../second
+  record="$(git rev-parse --path-format=absolute --git-path azelf-start)"
+  echo "open $(($(date +%s) + 600))" > "$record"
+  echo $$ > .slice-live
+  sleep 600
+  echo "failed 1" > "$record"
+  rm -f .slice-live
+  exit 1
+fi
+${real}`,
+      );
+      d = startDispatcher(fx, [
+        "--auto",
+        "--no-review",
+        "-y",
+        "--interval",
+        "1",
+        "40",
+      ]);
+      await d.until(WAITING);
+      sh(fx.wt(44), "./scripts/db-lock.sh release");
+      await landed(fx);
+
+      expect(count("ending its session")).toBe(2);
+      expect(count("started #40")).toBe(3);
+      expect(d.output()).not.toContain("never came up");
+    });
   });
 
   describe("after it handed its slice over and was released", () => {
