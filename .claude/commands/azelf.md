@@ -225,6 +225,12 @@ worktree `.slice-interrupted`, and opens a new session there. An agent that ende
 anything but 0 leaves that mark itself, and so does a prep until its agent opens: commits in
 such a worktree are not a finished ticket. Do not delete the mark to get them landed.
 
+**A session that leaves without finishing is started once more, then parked**, under
+`--auto`: it ended with 0, did not mark the slice done, made no new commit and handed nothing
+over. Red gates are the usual reason. The park line names the uncommitted files and where to
+look. Look there before `azelf retry <ticket>` or `azelf relaunch <ticket>`, which give it two
+more sessions, and tell the user what is in the way.
+
 **A session an API error cut off is started again**, under `--auto`: five minutes after
 the error, at most three times per slice and run, with its commits and uncommitted files.
 Do not end it or tell it to go on yourself. When the log says a session stopped "on an

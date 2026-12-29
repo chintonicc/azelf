@@ -41,6 +41,7 @@ session in each, and lands the finished ones — re-running the gates itself, be
   - [A clean rebase that turns a gate red](#a-clean-rebase-that-turns-a-gate-red)
   - [What retries a parked slice](#what-retries-a-parked-slice)
   - [A session that never comes up](#a-session-that-never-comes-up)
+  - [A session that leaves without finishing](#a-session-that-leaves-without-finishing)
   - [Fixing a slice by hand while the dispatcher runs](#fixing-a-slice-by-hand-while-the-dispatcher-runs)
   - [A check after every land](#a-check-after-every-land)
   - [CI on the base after a land](#ci-on-the-base-after-a-land)
@@ -2497,8 +2498,9 @@ A rebase conflict gets only the first and the last: a resolver run can take twen
 minutes, and a moving base rarely removes a conflict. So does a slice CI could not judge
 (parked as `ci`, see [CI as a gate](#ci-as-a-gate)): CI does not come back because the
 base moved. And so does a slice whose session [never came up](#a-session-that-never-comes-up)
-three times in a row, or whose prep failed: there the retry starts a session, and lands
-nothing.
+three times in a row, or whose prep failed, and one whose sessions
+[left without finishing](#a-session-that-leaves-without-finishing): there the retry starts a
+session, and lands nothing.
 
 The base-branch trigger covers a flaky test fixed on master, and a slice that lost the
 fast-forward race to other lands three times in one try (a lost race is otherwise
@@ -2600,6 +2602,29 @@ that was open for longer, however it ended. That sets the count back to zero.
 Under `manual()`, and when
 a launcher failed and the command was printed for you, nobody may have pasted it yet: the
 run prints it again after the window, and does not park the slice for it.
+
+### A session that leaves without finishing
+
+Under `--auto` a session whose gates will not go green is told to leave the worktree as it is
+and exit. The run starts the slice once more, and that session is told that the one before it
+left without finishing, so that it tries another way. When it leaves the same way, the slice
+is parked and its slot goes to the next ticket:
+
+```
+  ✗ #40 is not started again — its session ended twice in a row without finishing: not marked done, no new commit, not handed over. Uncommitted: src/a.ts, src/b.ts. The last one said: the suite is red. A gate it could not get green is the usual reason: look at git status and git diff in its worktree, and at what the sessions did in /…/.claude/projects/-…-repo-ticket-40
+     worktree: /…/repo-ticket-40
+     parked — started again when its branch moves, or now with: azelf retry 40
+```
+
+What the last one said is there when it ended with `slice-finished.sh --stuck`.
+`azelf relaunch 40` and a session started by hand take the slice up again as well, and so does
+the next run. The count begins again then.
+
+A new commit sets the count back to zero, and a rebase alone is none. Not counted are a
+session that waits for the DB lock, one that azelf ended itself, and
+[a crash](#troubleshooting), which is any end but exit code 0. A session that leaves commits
+and a clean tree is finished as before, and lands. Without `--auto` no slice is parked for
+this.
 
 ### Fixing a slice by hand while the dispatcher runs
 
@@ -3080,6 +3105,7 @@ scripts/
   slice-hold.ts         holds: git's worktree lock on a worktree in use by hand
   slice-steer.ts        which runs are going in a repo, and the requests left for one (azelf drain, azelf first)
   slice-start-check.ts  asks startCheck whether tickets may start, with a time limit
+  slice-unfinished.ts   how many sessions of a slice in a row left without finishing
   slice-tracker.ts      the tracker contract and github()
   slice-overlap.ts      which live slices are editing the same files
   slice-launcher.ts     the launcher contract, manual/warp/tmux, autostart probe

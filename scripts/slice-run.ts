@@ -257,6 +257,12 @@ import {
   tokensIn,
   toldSince,
 } from "./slice-transcript";
+// How many sessions in a row left without finishing; see noteUnfinished.
+import {
+  MAX_UNFINISHED,
+  restartUnfinishedCount,
+  unfinishedSessions,
+} from "./slice-unfinished";
 // Which azelf this is, read again every round: see the version check below.
 import { installedVersion, ownRoot } from "./slice-version";
 
@@ -3831,7 +3837,7 @@ function noteStarts(tickets: Ticket[]): void {
   for (const t of tickets) {
     const kind = parked.get(t.id)?.kind;
     // `awaitingLand` asks it for the slices that have a worktree.
-    if (t.open && !hasWorktree(t.id) && (!kind || kind === "start")) {
+    if (t.open && !hasWorktree(t.id) && (!kind || startsAgain(kind))) {
       isParked(t.id);
     }
     const byStart = parked.get(t.id)?.kind === "start";
@@ -3888,9 +3894,79 @@ function noteStarts(tickets: Ticket[]): void {
  *    that launch would never be reported or counted.
  *  - under --auto its session ended, finished, after this round looked for lands. It
  *    is to land, not to be started again.
+ *  - or it ended unfinished after `noteUnfinished` looked, and is to be parked.
  */
 const nextRoundSays = (n: TicketId) =>
-  hasWorktree(n) && (launchedAt.has(n) || (autoLand && autoFinished(n)));
+  hasWorktree(n) &&
+  (launchedAt.has(n) || (autoLand && (autoFinished(n) || leftTooOften(n))));
+
+const leftTooOften = (n: TicketId) =>
+  unfinishedSessions(worktreeFor(n)) >= MAX_UNFINISHED;
+
+/** The uncommitted files of a slice for a sentence: the first few, and how many more. */
+function uncommittedSaid(n: TicketId): string {
+  const files = run(["git", "status", "--porcelain"], {
+    cwd: worktreeFor(n),
+    allowFail: true,
+  })
+    .out.split("\n")
+    // `run` trims its output, and with it the first line's leading space.
+    .map((l) => printable(l.trim().replace(/^\S+\s+/, "")))
+    .filter(Boolean);
+  if (files.length === 0) return "Nothing is uncommitted";
+  const more = files.length - 5;
+  return `Uncommitted: ${files.slice(0, 5).join(", ")}${
+    more > 0 ? ` and ${more} more` : ""
+  }`;
+}
+
+/**
+ * Under --auto, park the slices whose sessions left without finishing
+ * MAX_UNFINISHED times in a row (slice-unfinished.ts). The next one would meet the
+ * same red gate, as a whole session, and its slot is another ticket's.
+ *
+ * Only what would be started now, so a slice that waits for something else is not
+ * parked on top of that. The count starts again with the park: whatever takes the
+ * slice up again, this run or the next one, gives it as many sessions as before.
+ *
+ * A parked one with a session in it was started by hand, and is this run's again.
+ * Also when that session is over already and marked the slice done.
+ */
+function noteUnfinished(tickets: Ticket[], lockHeld: boolean): void {
+  if (!autoLand) return;
+  for (const t of tickets) {
+    if (!t.open || !hasWorktree(t.id)) continue;
+    if (parked.get(t.id)?.kind === "unfinished") {
+      if (!hasSession(t.id) && !isReadyToLand(t.id)) continue;
+      parked.delete(t.id);
+      console.log(
+        `  ${ref(t.id)}: a session was started in it — no longer parked`,
+      );
+      continue;
+    }
+    if (occupied(t.id) || !mayStart(t, tickets, lockHeld)) continue;
+    const wt = worktreeFor(t.id);
+    const times = unfinishedSessions(wt);
+    if (times < MAX_UNFINISHED) continue;
+    restartUnfinishedCount(wt);
+    const said = firstLine(finishedSaid(t.id)?.report ?? "");
+    const transcripts = transcriptDir(wt);
+    parkUnstarted(
+      t,
+      `its session ended ${
+        times === 2 ? "twice" : `${times} times`
+      } in a row without finishing: not marked done, no new commit, not handed over. ${uncommittedSaid(
+        t.id,
+      )}.${
+        said ? ` The last one said: ${printable(said)}` : ""
+      } A gate it could not get green is the usual reason: look at git status and git diff in its worktree${
+        transcripts ? `, and at what the sessions did in ${transcripts}` : ""
+      }`,
+      "unfinished",
+    );
+    recordEffort(effortLine(t.id, "parked"));
+  }
+}
 
 /**
  * What a person types to see a start fail: what the launcher ran. The autostart
@@ -3950,11 +4026,15 @@ function prepFailed(t: Ticket, status: number | null): void {
  * Parked without the question `park` asks: there is no land to try again or to
  * force. Nor a line in the effort record, which is about work that was done.
  */
-function parkUnstarted(t: Ticket, reason: string): void {
+function parkUnstarted(
+  t: Ticket,
+  reason: string,
+  kind: "start" | "unfinished" = "start",
+): void {
   failedStarts.delete(t.id);
   parked.set(t.id, {
     reason,
-    kind: "start",
+    kind,
     head: branchHead(t.id) ?? "",
     base: mergeBase(t.id) ?? "",
     autoRetries: 0,
@@ -3963,7 +4043,7 @@ function parkUnstarted(t: Ticket, reason: string): void {
   if (hasWorktree(t.id)) {
     console.log(`     worktree: ${worktreeFor(t.id)}`);
   }
-  console.log(`     parked — ${waysOut(t.id, "start", 0)}`);
+  console.log(`     parked — ${waysOut(t.id, kind, 0)}`);
 }
 
 // ─── review ───────────────────────────────────────────────────────────────
@@ -6806,8 +6886,21 @@ function repairResolution(t: Ticket, failure: string): boolean {
  * session again. No base trigger: a worktree the start failed in stays as it is when
  * the base moves, and a base that fails every prep holds the starts instead of
  * parking a ticket (`baseStale`).
+ *
+ * `unfinished` is not about a land either: a slice whose sessions left without
+ * finishing (`noteUnfinished`). It comes back as `start` does.
  */
-type ParkKind = "rebase" | "gates" | "review" | "land" | "ci" | "start";
+type ParkKind =
+  | "rebase"
+  | "gates"
+  | "review"
+  | "land"
+  | "ci"
+  | "start"
+  | "unfinished";
+/** Parked before there was anything to land: a retry starts a session. */
+const startsAgain = (kind: ParkKind) =>
+  kind === "start" || kind === "unfinished";
 type Parked = {
   reason: string;
   kind: ParkKind;
@@ -6905,7 +6998,9 @@ function retryDue(
   p: Parked,
 ): { line: string; spent: number; why: RetryWhy } | null {
   // Whoever moved the branch of one that did not start may have finished it too.
-  const again = p.kind === "start" ? "taking it up again" : "retrying the land";
+  const again = startsAgain(p.kind)
+    ? "taking it up again"
+    : "retrying the land";
   if (existsSync(retryMarker(id))) {
     return {
       line: relaunchRequested(id)
@@ -7157,6 +7252,7 @@ function markForRelaunch(id: TicketId): {
     );
   }
   const effort = block && !gates ? raiseEffort(id, block) : "";
+  restartUnfinishedCount(wt);
   writeFileSync(join(wt, INTERRUPTED_MARKER), `${RELAUNCH_MARK}\n`);
   dropLandBase(id);
   rmSync(ready, { force: true });
@@ -7253,7 +7349,7 @@ function isParked(id: TicketId): boolean {
  * it has retries left.
  */
 function waysOut(id: TicketId, kind: ParkKind, spent: number): string {
-  if (kind === "start") {
+  if (startsAgain(kind)) {
     // Without a branch there is nothing yet that could move.
     return `started again ${
       hasWorktree(id) ? "when its branch moves, or now " : ""
@@ -10394,6 +10490,11 @@ const planBase = run(["git", "rev-parse", baseBranch]).out.trim();
 for (const t of tickets) {
   rmSync(join(worktreeFor(t.id), RETRY_MARKER), { force: true });
   rmSync(join(commonDir(), `azelf-retry-${t.id}`), { force: true });
+  // Sessions that went on after an earlier run was stopped. This run tries each
+  // ticket again, as it does one that run had parked.
+  if (hasWorktree(t.id) && leftTooOften(t.id)) {
+    restartUnfinishedCount(worktreeFor(t.id));
+  }
   // Throwaway worktrees a crashed run left behind.
   removeThrowaway(baseTestDir(t.id));
   removeThrowaway(baseGateDir(t.id));
@@ -10982,6 +11083,7 @@ try {
     lookForSleep();
     restartCutOff(tickets);
     noteStarts(tickets);
+    noteUnfinished(tickets, holder !== "");
 
     const up = tickets.filter((t) => t.open && occupied(t.id));
     // Below zero when the lock has just freed: the sessions that waited on it
@@ -11777,7 +11879,9 @@ if (parked.size > 0) {
     "  with nothing parked and tries each again: fix what the reason names first",
   );
   console.log("  (commit in the worktree, or correct the ticket).");
-  const toLand = [...parked.values()].filter((p) => p.kind !== "start").length;
+  const toLand = [...parked.values()].filter(
+    (p) => !startsAgain(p.kind),
+  ).length;
   if (toLand > 0) {
     console.log(
       `  To land one without the review: ./scripts/slice-land.sh <ticket>${

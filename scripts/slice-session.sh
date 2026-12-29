@@ -1116,9 +1116,31 @@ bases=("$SLICE_BASE_BRANCH")
 if git show-ref --verify --quiet "refs/remotes/origin/$SLICE_BASE_BRANCH"; then
   bases+=("origin/$SLICE_BASE_BRANCH")
 fi
-ahead=$(git rev-list --count HEAD --not "${bases[@]}" 2>/dev/null) || ahead=0
+own_commits() { git rev-list --count HEAD --not "${bases[@]}" 2>/dev/null; }
+ahead=$(own_commits) || ahead=0
 if [[ "$ahead" != "0" || -n "$(git status --porcelain 2>/dev/null)" ]]; then
   start_prompt="$start_prompt This worktree already has work from an earlier session of this ticket that ended before it finished — see \`git log $SLICE_BASE_BRANCH..HEAD\` and \`git status\`. Continue from it; don't start over."
+fi
+
+# The sessions before this one that left without finishing: see `count_unfinished`.
+# A commit somebody made since the last of them ends the row.
+#
+# Asked with --cherry-pick, so that own commits which were only rebased are not new
+# ones. A head git no longer has answers nothing, and is taken for a new commit:
+# the count then starts again, which costs one more session.
+new_commit_since() { # <head>
+  local n
+  n=$(git rev-list --count --right-only --cherry-pick "$1...HEAD" --not "${bases[@]}" 2>/dev/null) || return 0
+  [[ "$n" != "0" ]]
+}
+head_before=$(git rev-parse HEAD)
+unfinished_record="$(git rev-parse --path-format=absolute --git-path azelf-unfinished)"
+if [[ -s "$unfinished_record" ]]; then
+  if new_commit_since "$(sed -n 2p "$unfinished_record")"; then
+    rm -f "$unfinished_record"
+  else
+    start_prompt="$start_prompt The last session of this ticket left without finishing: it did not mark the slice done, made no new commit and handed nothing over. Do not repeat its attempt: find out first what stopped it, a red gate most likely, and try another way."
+  fi
 fi
 
 # Sent back after a spec review's BLOCK (`azelf relaunch`, or an edited ticket
@@ -1313,6 +1335,40 @@ came_up() {
     -e "$worktree_path/.slice-interrupted" ]]
 }
 
+# ─── Did it get any further? ─────────────────────────────────────────────
+#
+# Under --self-land a session whose gates stay red is told to leave the worktree as
+# it is and exit. The dispatcher started the slice again, the new session met the
+# same gates, and so on until morning: one full session after another on one ticket,
+# with nothing else in its slot. So the sessions that ended by themselves and
+# brought the slice no further are counted, and the dispatcher parks it on the
+# count (`noteUnfinished` in slice-run.ts). A new commit ends the row.
+#
+# Only an agent that ended with 0. A crash has its own rule (`mark_unfinished`), and
+# so have the ends azelf causes or knows the reason of: a wait for the DB lock, a
+# hand-over and a relaunch, which leave their marks, and a session that no longer has
+# the slice. One that is marked done got further, and so did one that left commits
+# and a clean tree, which --auto lands.
+count_unfinished() {
+  local live="" count=0
+  if [[ -e "$worktree_path/.slice-ready-to-land" ]]; then
+    rm -f "$unfinished_record"
+    return 0
+  fi
+  if [[ -f "$live_marker" ]]; then read -r live 2>/dev/null <"$live_marker" || true; fi
+  if [[ "$live" != "$$" || -e "$worktree_path/.slice-lock-wait" ||
+    -e "$worktree_path/.slice-interrupted" ]]; then
+    return 0
+  fi
+  if new_commit_since "$head_before" ||
+    [[ "$(own_commits)" != "0" && -z "$(git status --porcelain 2>/dev/null)" ]]; then
+    rm -f "$unfinished_record"
+    return 0
+  fi
+  if [[ -f "$unfinished_record" ]]; then read -r count <"$unfinished_record" || true; fi
+  printf '%s\n%s\n' "$((count + 1))" "$(git rev-parse HEAD)" >"$unfinished_record"
+}
+
 # The end of what stands in this tmux pane since the launch. The agent had the
 # terminal, so its error is only there, and the window closes when this script
 # ends. TMUX_PANE can be inherited by a terminal that is not that pane.
@@ -1326,6 +1382,8 @@ pane_said() {
 
 if came_up; then
   record_start open
+  # While .slice-live is there: a round that no longer sees it reads the count.
+  if $self_land && [[ $agent_status -eq 0 ]]; then count_unfinished || true; fi
 else
   agent_open=false
   failed_by="agent"
