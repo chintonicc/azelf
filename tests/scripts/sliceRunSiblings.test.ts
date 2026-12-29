@@ -324,7 +324,8 @@ describe("which overlaps will conflict", () => {
 
   // Before 2.38 git has no `merge-tree --write-tree`. A `git` first on PATH
   // that refuses the flag the way an old one does, and is the real one for
-  // everything else.
+  // everything else. It speaks German unless it is asked for English, as one
+  // with its translations installed does on a German machine.
   it("falls back to file names, once, on a git without merge-tree --write-tree", () => {
     c = onFile();
     commitIn(c.wt(40), "n.txt", "1\n2\n3a\n4\n5\n", "feat: 40");
@@ -339,8 +340,13 @@ describe("which overlaps will conflict", () => {
       join(bin, "git"),
       `#!/usr/bin/env bash
 if [[ " $* " == *" merge-tree --write-tree "* ]]; then
-  echo "error: unknown option \\\`write-tree'" >&2
-  echo "usage: git merge-tree [--write-tree] [<options>] <branch1> <branch2>" >&2
+  if [[ "$LANGUAGE" == en ]]; then
+    echo "error: unknown option \\\`write-tree'" >&2
+    echo "usage: git merge-tree [--write-tree] [<options>] <branch1> <branch2>" >&2
+  else
+    echo "Fehler: Unbekannte Option: \\\`write-tree'" >&2
+    echo "Verwendung: git merge-tree [--write-tree] [<Optionen>] <Branch1> <Branch2>" >&2
+  fi
   exit 129
 fi
 exec ${realGit} "$@"

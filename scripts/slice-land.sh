@@ -238,19 +238,22 @@ fi
 # counts is slice-net.ts's, asked only after a failure. git's output is left in
 # net_out, and the status is the last try's. The delays are a variable so a test
 # can stop the clock, as the dispatcher's are.
+#
+# LANGUAGE=en, because the list is English and git translates its messages. Not
+# LC_ALL=C, which would also change the charset for the project's own hooks.
 net_out=""
 is_network_error() {
   printf '%s' "$1" | bun "$SLICE_AZELF_DIR/scripts/slice-net-check.ts"
 }
 net_retry() {
   local status=0 delay
-  net_out=$("$@" 2>&1) || status=$?
+  net_out=$(LANGUAGE=en "$@" 2>&1) || status=$?
   for delay in ${SLICE_NET_RETRY_SECONDS:-5 15}; do
     [[ $status -ne 0 ]] && is_network_error "$net_out" || break
     echo "  couldn't reach origin — trying again in ${delay}s" >&2
     sleep "$delay"
     status=0
-    net_out=$("$@" 2>&1) || status=$?
+    net_out=$(LANGUAGE=en "$@" 2>&1) || status=$?
   done
   return "$status"
 }

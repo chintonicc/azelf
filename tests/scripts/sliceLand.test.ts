@@ -1297,8 +1297,17 @@ describe("slice-land.sh and a network that comes and goes", () => {
   let c: Consumer;
   afterEach(() => endConsumer(c));
 
-  /** The command line for a land under a `git` that fails `failures` pushes. */
-  const landWithFlakyGit = (failures: number) => {
+  const NO_ADDRESS =
+    "fatal: unable to access 'x': Failed to connect to github.com port 443: Can't assign requested address";
+
+  /**
+   * A land under a `git` that fails `failures` pushes, each with what the
+   * shell command `says` prints.
+   */
+  const landWithFlakyGit = (
+    failures: number,
+    says = `echo ${JSON.stringify(NO_ADDRESS)}`,
+  ) => {
     const bin = join(c.root, "bin");
     mkdirSync(bin);
     const real = spawnSync("which", ["git"], {
@@ -1311,7 +1320,7 @@ if [[ "$1" == "push" ]]; then
   n=$(cat ${JSON.stringify(join(c.root, "pushes"))} 2>/dev/null || echo 0)
   echo $((n + 1)) > ${JSON.stringify(join(c.root, "pushes"))}
   if [[ $n -lt ${failures} ]]; then
-    echo "fatal: unable to access 'x': Failed to connect to github.com port 443: Can't assign requested address" >&2
+    { ${says}; } >&2
     exit 128
   fi
 fi
@@ -1350,6 +1359,21 @@ exec ${JSON.stringify(real)} "$@"
     expect(git(c.main, "rev-parse", "main")).toBe(
       git(c.main, "rev-parse", "origin/main"),
     );
+  });
+
+  it("reads the network failure of a git that speaks the user's language", () => {
+    sliced();
+    // gettext's rule: LANGUAGE goes before the locale.
+    const r = landWithFlakyGit(
+      1,
+      `if [[ "$LANGUAGE" == en ]]; then echo "fatal: the remote end hung up unexpectedly"
+    else echo "Schwerwiegend: Die Gegenseite hat unerwartet abgebrochen."; fi`,
+    );
+    const out = `${r.stdout}${r.stderr}`;
+
+    expect(r.status, out).toBe(0);
+    expect(out).toContain("couldn't reach origin — trying again in 0s");
+    expect(out).toContain("✓ pushed");
   });
 
   it("says origin could not be reached when the tries run out, and undoes the fast-forward", () => {

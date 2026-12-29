@@ -328,6 +328,10 @@ function run(
   const [bin, ...args] = opts.inOrder
     ? ["sh", "-c", 'exec "$@" 2>&1', "sh", ...cmd]
     : cmd;
+  // git's messages are matched on, and git translates them: a German one says
+  // neither "unknown option" nor "the remote end hung up". Not `LC_ALL=C`,
+  // which would also change the charset for the project's own hooks.
+  const env = { ...(cmd[0] === "git" ? { LANGUAGE: "en" } : {}), ...opts.env };
   let proc: ReturnType<typeof spawnSync>;
   try {
     proc = spawnSync(bin as string, args, {
@@ -336,7 +340,7 @@ function run(
       encoding: "utf8",
       timeout: opts.timeoutMs,
       input: opts.input,
-      env: opts.env ? { ...process.env, ...opts.env } : undefined,
+      env: { ...process.env, ...env },
       // Default is 1MB, which a full-branch `git diff` or a long tsc run can
       // exceed — and spawnSync signals that by TRUNCATING and setting an error,
       // so the failure would look like a gate result rather than a buffer limit.
