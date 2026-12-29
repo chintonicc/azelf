@@ -353,8 +353,9 @@ fi
 # The project's own condition for a start. The dispatcher asks it before it
 # calls this, and lets a refused ticket wait. Here a person decided, so what the
 # check says is printed and nothing is refused. Not for a ticket that has a
-# worktree: it has started.
-if [[ -n "$SLICE_HAS_START_CHECK" ]] && ! $provision && ! $dispatched && ! $claimed; then
+# worktree: it has started. Empty from a bridge that predates the key: this
+# script can be a worktree's own copy, and the bridge is the main checkout's.
+if [[ -n "${SLICE_HAS_START_CHECK:-}" ]] && ! $provision && ! $dispatched && ! $claimed; then
   bun "$SLICE_AZELF_DIR/scripts/slice-start-check.ts" --by-hand "$ticket" ||
     echo "warning: startCheck could not be asked for $ticket_ref." >&2
 fi
