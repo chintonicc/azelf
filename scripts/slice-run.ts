@@ -2510,6 +2510,32 @@ const START_CHECK_SCRIPT = fileURLToPath(
 const refused = new Map<TicketId, StartRefusal>();
 /** Tickets said to have a text that could not be read for the check. */
 const saidUnread = new Set<TicketId>();
+/**
+ * Tickets for which the check itself fails, by when it first did with no answer
+ * since. A round that does not ask about one, because something else holds it,
+ * ends its time too: the next failure is then the first of a new one.
+ */
+const failingSince = new Map<TicketId, number>();
+/**
+ * How long that may last before the run no longer waits for an answer. As long as
+ * for a tracker that does not answer, for the same reason: a check that reads
+ * something over the network fails when the network does. In seconds, so a test
+ * can make it short.
+ */
+const startCheckOutageMs =
+  Number(process.env.SLICE_START_CHECK_OUTAGE_SECONDS ?? 1800) * 1000;
+
+/**
+ * Is an answer still waited for from a check that fails? A sleep starts the time
+ * again, as in `noteUnreadable`. Nothing is asked in one, and the first try after
+ * the wake often finds no network yet.
+ */
+function awaitsStartCheck(): boolean {
+  lookForSleep();
+  return [...failingSince.values()].some(
+    (since) => Date.now() - Math.max(since, wokeAt) < startCheckOutageMs,
+  );
+}
 
 /**
  * Ask `startCheck` about these, in one blocking call. `unread` has the ones that
@@ -2568,7 +2594,8 @@ function askStartCheck(ids: TicketId[]): {
  * Ask about these tickets, bring `refused` up to date, and say each change once.
  * Returns the ones that could not be asked: they do not start this round, and
  * they are not refused either, because a run with nothing but refused tickets
- * left ends, and a tracker that did not answer once is no reason to.
+ * left ends, and a tracker that did not answer once is no reason to. Nor is a
+ * check that failed once, which is refused, and is in `failingSince` for that.
  */
 function noteStartCheck(ids: TicketId[]): TicketId[] {
   const { answers, unread } = askStartCheck(ids);
@@ -2585,6 +2612,8 @@ function noteStartCheck(ids: TicketId[]): TicketId[] {
   }
   for (const [id, answer] of answers) {
     saidUnread.delete(id);
+    if (answer.kind !== "failed") failingSince.delete(id);
+    else if (!failingSince.has(id)) failingSince.set(id, Date.now());
     const before = refused.get(id);
     if (answer.kind === "go") {
       if (!refused.delete(id)) continue;
@@ -11171,8 +11200,13 @@ try {
     const ready = startable();
     // A stop that arrived while `startCheck` was asked, as above.
     if (stoppedBy) break;
-    // Nothing the run could still start: what was not asked is asked next round.
-    const nothingToStart = ready.length === 0 && unasked.size === 0;
+    for (const id of failingSince.keys()) {
+      if (!asked.has(id)) failingSince.delete(id);
+    }
+    // Nothing the run could still start: what was not asked is asked next round,
+    // and so is what the check failed for, until that has lasted too long.
+    const nothingToStart =
+      ready.length === 0 && unasked.size === 0 && !awaitsStartCheck();
 
     // Once when it changes: a label wait lasts as long as a whole slice does.
     const flying = exclusiveInFlight(tickets);
@@ -11337,7 +11371,8 @@ try {
     // working. A ticket waiting on a person is counted there and not as
     // blocked, even when its blocker is open: what it waits for is the person.
     // A paused ticket is counted as that and nothing else, `open` included, and
-    // so is one that `startCheck` refused.
+    // so is one that `startCheck` refused, apart from one it failed for: the first
+    // lacks something, and for the second it is the check that needs a look.
     // `waiting for the lock` too prints only when it is not zero: the live
     // sessions that take no slot (`idleOnLock`), whatever else they said.
     const openNow = tickets.filter(
@@ -11345,6 +11380,10 @@ try {
     );
     const pausedNow = tickets.filter((t) => t.open && paused.has(t.id));
     const refusedNow = tickets.filter((t) => t.open && refused.has(t.id));
+    const checkFails = refusedNow.filter(
+      (t) => refused.get(t.id)?.kind === "failed",
+    ).length;
+    const checkSaidNo = refusedNow.length - checkFails;
     const stillOpen = new Set(tickets.filter((t) => t.open).map((t) => t.id));
     const waiting = waitingOnHuman(tickets);
     const onHuman = openNow.filter(
@@ -11436,8 +11475,10 @@ try {
     }${queued > 0 ? `${queued} queued · ` : ""}${blocked.length} blocked · ${
       onHuman.length ? `${onHuman.length} waiting on a human · ` : ""
     }${pausedNow.length ? `${pausedNow.length} paused · ` : ""}${
-      refusedNow.length ? `${refusedNow.length} waiting on startCheck · ` : ""
-    }${openNow.length} open${parked.size ? ` · ${parked.size} parked` : ""}${
+      checkSaidNo ? `${checkSaidNo} waiting on startCheck · ` : ""
+    }${checkFails ? `${checkFails} startCheck failing · ` : ""}${
+      openNow.length
+    } open${parked.size ? ` · ${parked.size} parked` : ""}${
       held ? ` · ${held} held` : ""
     } — ${advance}`;
     if (
@@ -11540,6 +11581,7 @@ try {
      * may never come back, so the run does not wait for it; the list after the
      * loop names the paused tickets and the command that starts them. So for a
      * ticket `startCheck` refuses: what it wants may take a person until morning.
+     * One it fails for is waited for first, for `startCheckOutageMs`.
      */
     if (
       up.length === 0 &&
@@ -11833,10 +11875,11 @@ if (refusedAtEnd.length > 0) {
     const blocks = tickets
       .filter((o) => o.open && o.blockedBy.includes(t.id))
       .map((o) => ref(o.id));
+    const since = failingSince.get(t.id);
     console.log(
       `  ${ref(t.id)}  ${refusalLine(refused.get(t.id) as StartRefusal)}${
-        blocks.length ? ` — blocks ${blocks.join(", ")}` : ""
-      }`,
+        since === undefined ? "" : `, and has failed since ${clock(since)}`
+      }${blocks.length ? ` — blocks ${blocks.join(", ")}` : ""}`,
     );
   }
 }

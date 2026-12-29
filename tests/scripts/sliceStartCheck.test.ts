@@ -5,9 +5,7 @@ import {
   type Consumer,
   type Dispatcher,
   azelfCli,
-  commitIn,
   endConsumer,
-  fakeSession,
   makeConsumer,
   runDispatcher,
   sh,
@@ -15,7 +13,19 @@ import {
   startAzelf,
   startDispatcher,
 } from "./fixture";
-import { endAfterEach, sessions } from "./runFixture";
+import { endAfterEach } from "./runFixture";
+import {
+  CHECK,
+  CONFIG,
+  NEEDS,
+  allow,
+  args,
+  askedAbout,
+  checkedBy,
+  fresh,
+  refuse,
+  wave,
+} from "./startCheckFixture";
 
 /**
  * `startCheck`: a project's own say in whether a ticket may start.
@@ -28,55 +38,11 @@ endAfterEach(() => {
   d = undefined;
 });
 
-const args = (...more: string[]) => ["-y", "--interval", "1", ...more];
 const times = (text: string) => (d?.output() ?? "").split(text).length - 1;
 
-/**
- * A check a test steers: `no-<ticket>` beside the main checkout is a script that
- * answers for that ticket, and without one it may start. Who was asked about is
- * in `asked`, and the text each got in `text-<ticket>`.
- */
-const CHECK = `echo "$SLICE_TICKET" >> ../asked
-cat > "../text-$SLICE_TICKET"
-if [ -e "../no-$SLICE_TICKET" ]; then . "../no-$SLICE_TICKET"; fi
-`;
-const checkedBy = (command: string[]) =>
-  `startCheck: ${JSON.stringify(command)},`;
-const CONFIG = checkedBy(["bash", "-c", CHECK]);
-
-const refuse = (fx: Consumer, id: string, script: string) =>
-  writeFileSync(join(fx.root, `no-${id}`), `${script}\n`);
-const allow = (fx: Consumer, id: string) => rmSync(join(fx.root, `no-${id}`));
-const askedAbout = (fx: Consumer) =>
-  existsSync(join(fx.root, "asked"))
-    ? readFileSync(join(fx.root, "asked"), "utf8").trim().split("\n")
-    : [];
-
-const NEEDS = "echo 'legal/terms.md needs a line in approvals.txt'; exit 1";
+/** Ends a run as soon as nothing but a failing check holds it. */
+const NO_WAIT = { env: { SLICE_START_CHECK_OUTAGE_SECONDS: "0" } };
 const WAITS = "#41 waits — startCheck: legal/terms.md needs a line";
-
-/** Nothing has a worktree yet. */
-const fresh = (configExtra = CONFIG, ids = ["41"]) => {
-  const fx = makeConsumer({ remote: true, agent: ["true"], configExtra });
-  for (const id of ids) fx.setTicket(id, {});
-  return fx;
-};
-
-/** #40 is running, and #41 and #42 are ready. */
-const wave = (configExtra = CONFIG) => {
-  const fx = makeConsumer({
-    worktrees: [40],
-    remote: true,
-    agent: ["true"],
-    launch: true,
-    startingGraceMs: 500,
-    configExtra,
-  });
-  commitIn(fx.wt(40), "a.txt", "a\n", "feat: a");
-  sessions.push(fakeSession(fx, 40));
-  for (const id of ["40", "41", "42"]) fx.setTicket(id, {});
-  return fx;
-};
 
 describe("what startCheck answers", () => {
   it("0: the ticket starts, and the banner names the command", () => {
@@ -131,7 +97,7 @@ describe("what startCheck answers", () => {
     ] as const) {
       c = fresh();
       refuse(c, "41", script);
-      const r = runDispatcher(c, args("41"));
+      const r = runDispatcher(c, args("41"), NO_WAIT);
 
       expect(r.code).toBe(1);
       expect(r.out).toContain(
@@ -144,7 +110,7 @@ describe("what startCheck answers", () => {
 
   it("a command that does not exist: the ticket waits", () => {
     c = fresh(checkedBy(["./scripts/not-there.sh"]));
-    const r = runDispatcher(c, args("41"));
+    const r = runDispatcher(c, args("41"), NO_WAIT);
 
     expect(r.code).toBe(1);
     expect(r.out).toMatch(

@@ -66,7 +66,8 @@ export type SliceConfig = {
    *   ticket takes no slot and is asked again each round, so it starts by itself
    *   once the reason is gone.
    * - Anything else, a command that cannot be started, or no answer within a
-   *   minute: it waits too, and the run says that the check itself failed.
+   *   minute: it waits too, and the run says that the check itself failed. With
+   *   nothing else to do, the run asks again for 30 minutes before it ends.
    *
    * Several tickets can be asked at the same time, so the command should only
    * read. For a condition azelf cannot know: on consumer-b a ticket that touches

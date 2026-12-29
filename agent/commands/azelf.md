@@ -57,7 +57,9 @@ its reason. Such a ticket takes no slot and starts by itself once the reason is 
 with only those left ends, exits 1 and prints the command that picks it up. Run
 `./scripts/azelf run --plan` before a long run: it lists the ones that would wait. What is
 missing may be a person's to give, an approval for example, so ask and do not add it
-yourself. "startCheck itself failed" means the command is broken, not the ticket.
+yourself. "startCheck itself failed" means the command is broken, not the ticket. The round's
+line counts those as `N startCheck failing`, and the run asks again for 30 minutes before it
+ends over them.
 
 **An `effort:<level>` label sets how hard a ticket's sessions think**, when `slice.config.ts` has
 `effort`: `low`, `medium`, `high`, `xhigh` or `max`. The plan shows it, and the run says each

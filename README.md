@@ -337,10 +337,10 @@ nothing new starts until fewer than `--max` count.
 `N waiting on a human` appears the same way, for tickets held by a `humanLabel`
 ticket (see [Epics are excluded from the plan](#epics-are-excluded-from-the-plan)).
 So does `N paused`, for tickets whose ready label was taken off (see
-[Pausing a ticket](#pausing-a-ticket)), and `N waiting on startCheck`, for tickets your
-own check does not let start yet (see
-[A check before a ticket starts](#a-check-before-a-ticket-starts)). Neither are in the
-`open` count.
+[Pausing a ticket](#pausing-a-ticket)), `N waiting on startCheck`, for tickets your
+own check does not let start yet, and `N startCheck failing`, for tickets it gave no answer
+about (see [A check before a ticket starts](#a-check-before-a-ticket-starts)). None of them
+are in the `open` count.
 
 `N waiting for you` appears when a session has said its turn is over with
 `./scripts/slice-finished.sh` — the ending of a run without `--auto`. Its shell is
@@ -1294,7 +1294,7 @@ exit 1
 - **Anything else:** it waits too, and the run says that the check itself failed and how.
   That is another exit code, a command that cannot be started, or no answer within a
   minute, after which it is stopped with the processes it started. A broken check lets
-  nothing through and does not stop the run.
+  nothing through, and does not end the run at once (see below).
 
 ```
 [round 1] #41 waits — startCheck: legal/terms.md needs a line in approvals.txt
@@ -1318,6 +1318,24 @@ reasons and the command that picks it up:
 
     ./scripts/azelf run -y 41 42
 ```
+
+A check that failed gets time first, because one that reads something over the network can
+fail for a moment. The run goes on and asks again every round, for 30 minutes after the
+first failure (`SLICE_START_CHECK_OUTAGE_SECONDS` changes that). A yes or a no ends that
+time, and when the Mac sleeps, the 30 minutes start again at the wake. They also start again
+when something else held the ticket meanwhile, so that nobody asked about it. If there is
+still no answer after them, and nothing else can go on, the run ends as above and says since
+when the check has failed:
+
+```
+[round 1] #41 waits — startCheck itself failed: it exited 2
+[round 1] 0 running · 1 blocked · 1 startCheck failing · 1 open — land one to advance
+
+── waiting on startCheck (1) ─────────────────────
+  #41  startCheck itself failed: it exited 2, and has failed since 02:14 — blocks #42
+```
+
+`--once` and `--plan` ask once and do not wait.
 
 `azelf run --plan` asks about every open ticket that has no worktree, blocked ones too, and
 lists the ones that would wait, so you can see to them before a night's run.
