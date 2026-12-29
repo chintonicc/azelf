@@ -157,7 +157,12 @@ import {
 } from "./slice-install";
 // The launcher is picked below, in the launching section; `manual` is
 // imported here because it is the fallback as well as the default.
-import { type Launcher, type Session, manual } from "./slice-launcher";
+import {
+  type Launcher,
+  type Session,
+  manual,
+  shellLine,
+} from "./slice-launcher";
 // One gate run per repo at a time, across dispatchers; see gatesPass.
 import {
   type Owner,
@@ -197,6 +202,8 @@ import {
 // The flags, and the text `--help` prints: a module of its own so bin/azelf.ts
 // can print it where there is no slice.config.ts for this file to load.
 import { USAGE, VALUE_FLAGS, unknownFlag, wantsHelp } from "./slice-run-usage";
+// How far the last start of a slice's session got; see noteStarts.
+import { type Start, forgetStart, howItEnded, lastStart } from "./slice-start";
 // What a project's own `startCheck` answered; the asking is a process of its own.
 import {
   type StartAnswer,
@@ -1758,13 +1765,19 @@ function wakeLockWaiters(tickets: Ticket[], holder: string): void {
 
 /** When we launched a ticket, so a slow start isn't launched twice. */
 const launchedAt = new Map<TicketId, number>();
+/** The launched ones whose command was only printed, for a person to paste. */
+const toPaste = new Set<TicketId>();
+/** How many starts in a row ended without a session, per ticket. */
+const failedStarts = new Map<TicketId, number>();
+/** With this many the slice is parked: `noteStarts`. */
+const MAX_FAILED_STARTS = 3;
 
 // The grace window is the LAUNCHER'S, not a constant here: under Warp it has
 // to cover a URI dispatch, a full shell startup and the hook; under tmux the
 // command starts at once; under manual a human has to paste. The "never came
-// up" report below reads the same number, so it is a diagnostic threshold as
-// much as a timeout — which is why the launcher declares it rather than
-// every launcher sharing whichever value Warp needed.
+// up" report (`noteStarts`) reads the same number, so it is a diagnostic
+// threshold as much as a timeout — which is why the launcher declares it rather
+// than every launcher sharing whichever value Warp needed.
 //
 // Past the window, a slice-session.sh for the ticket that is still running
 // keeps it occupied: the window is wall-clock time, and a Mac that sleeps
@@ -2317,9 +2330,9 @@ function noteQuiet(all: Ticket[]): void {
  * Prepped, open, but with nobody working in it — worth saying out loud.
  *
  * A slice that has declared itself done is excluded: it is unoccupied for the
- * best possible reason, and the caller's phrasing for this set is "never came
- * up … it will be relaunched", which would be two false statements about a
- * slice that came up, did the work, and is waiting on a land.
+ * best possible reason, and `noteStarts` says of this set "never came up …
+ * it will be relaunched", which would be two false statements about a slice
+ * that came up, did the work, and is waiting on a land.
  */
 const idleWorktrees = (tickets: Ticket[]) =>
   tickets.filter(
@@ -3622,6 +3635,11 @@ const sessionFor = (n: TicketId): Session => ({
  */
 function openSessions(ids: TicketId[]): void {
   const sessions = ids.map(sessionFor);
+  let printed = launcher.name === "manual";
+  for (const id of ids) {
+    launchedAt.set(id, Date.now());
+    forgetStart(worktreeFor(id));
+  }
   let lines: string[];
   try {
     lines = launcher.open(sessions);
@@ -3632,8 +3650,121 @@ function openSessions(ids: TicketId[]): void {
       }`,
     );
     lines = manual().open(sessions);
+    printed = true;
+  }
+  for (const id of ids) {
+    if (printed) toPaste.add(id);
+    else toPaste.delete(id);
   }
   for (const line of lines) console.log(`  ${line}`);
+}
+
+/**
+ * The launches that have an answer by now: a session that came up, or a window
+ * that ran out without one. Called each round before anything is started. It used
+ * to be read after the starts, and with a free slot the slice had been started
+ * again by then, so its new launch hid that the last one had failed: on
+ * 2026-12-29 a slice-session.sh that ended with an error got a new tab every two
+ * minutes, and the run said nothing about it.
+ *
+ * A session has come up when its agent was open, which its own record says
+ * (slice-start.ts). `.slice-live` is there from the claim on, so a round can see
+ * a session in a start that is about to fail. Without a record, from a
+ * slice-session.sh older than it, the marker is all there is.
+ *
+ * An agent that was open and has gone by the time a round looks is no failed
+ * start either. Its launch keeps the slice until the window is over, as before.
+ *
+ * MAX_FAILED_STARTS in a row park the slice: the next one would end the same way,
+ * and its slot is another ticket's. Not where the command was printed for a
+ * person, who may not have pasted it yet.
+ */
+function noteStarts(tickets: Ticket[]): void {
+  for (const t of tickets) {
+    const byStart = parked.get(t.id)?.kind === "start";
+    if (!t.open || !(launchedAt.has(t.id) || byStart)) continue;
+    const start = lastStart(worktreeFor(t.id));
+    const live = hasSession(t.id);
+    if (live ? start === null || start.state === "open" : isOpened(start)) {
+      failedStarts.delete(t.id);
+      if (live) launchedAt.delete(t.id);
+      // Started by hand, as the park line says.
+      if (live && byStart) {
+        parked.delete(t.id);
+        console.log(`  ${ref(t.id)}: its session is up — no longer parked`);
+      }
+    }
+  }
+  // `occupied` holds a launch until its window is over, and a slice-session.sh
+  // still on its way to its marker for as long as it runs. A slice that was
+  // marked done came up.
+  for (const t of idleWorktrees(tickets)) {
+    if (!launchedAt.delete(t.id)) continue;
+    const start = lastStart(worktreeFor(t.id));
+    if (isOpened(start)) continue;
+    const said = start?.state === "failed" ? start.said.map(plainLine) : [];
+    const lines = said.map((l) => `\n       ${l}`).join("");
+    const how = howItEnded(start);
+    const count = (failedStarts.get(t.id) ?? 0) + 1;
+    if (!toPaste.has(t.id)) {
+      if (count >= MAX_FAILED_STARTS) {
+        parkUnstarted(
+          t,
+          `no session came up in ${count} starts in a row: ${how}. Look at its tab, or start it by hand, which shows the error: ${byHand(
+            t.id,
+          )}${lines}`,
+        );
+        continue;
+      }
+      failedStarts.set(t.id, count);
+    }
+    console.log(
+      `[round ${round}] never came up: ${ref(t.id)} — launched via ${
+        launcher.name
+      } over ${Math.round(launcher.startingGraceMs / 1000)}s ago and ${how}${
+        toPaste.has(t.id)
+          ? ""
+          : ` (start ${count} of ${MAX_FAILED_STARTS} before it is parked)`
+      }. Check where it should have opened; it will be relaunched.${lines}`,
+    );
+  }
+}
+
+const isOpened = (start: Start | null) => start?.state === "open";
+
+/** A line of a session's output, without its colours. */
+const plainLine = (l: string) =>
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: that is what a colour is
+  terminalSafe(l.replace(/\x1b\[[0-9;]*[A-Za-z]/g, ""));
+
+/**
+ * What a person types to see a start fail: what the launcher ran. The autostart
+ * hook runs the worktree's own slice-session.sh, which can be another version
+ * than the main checkout's, and has its flags from `.slice-flags`.
+ */
+const byHand = (n: TicketId): string =>
+  `${shellLine(["cd", worktreeFor(n)])} && ${shellLine(
+    launcher.starts === "marker"
+      ? ["./scripts/slice-session.sh", n]
+      : sessionFor(n).cmd,
+  )}`;
+
+/**
+ * Parked without the question `park` asks: there is no land to try again or to
+ * force. Nor a line in the effort record, which is about work that was done.
+ */
+function parkUnstarted(t: Ticket, reason: string): void {
+  failedStarts.delete(t.id);
+  parked.set(t.id, {
+    reason,
+    kind: "start",
+    head: branchHead(t.id) ?? "",
+    base: mergeBase(t.id) ?? "",
+    autoRetries: 0,
+  });
+  console.log(`\n  ✗ ${ref(t.id)} is not started again — ${reason}`);
+  console.log(`     worktree: ${worktreeFor(t.id)}`);
+  console.log(`     parked — ${waysOut(t.id, "start", 0)}`);
 }
 
 // ─── review ───────────────────────────────────────────────────────────────
@@ -6470,8 +6601,12 @@ function repairResolution(t: Ticket, failure: string): boolean {
  * when a person fixes the account, not because a land moved the base, and
  * each retry would push and wait for the same answer. On consumer-b's Backend
  * #246 it was an account out of Actions minutes, read as red gates.
+ *
+ * `start` is the one that is not about a land: a slice whose session did not come
+ * up (`noteStarts`). What un-parks it starts a session again. No base trigger: the
+ * worktree the start failed in stays as it is when the base moves.
  */
-type ParkKind = "rebase" | "gates" | "review" | "land" | "ci";
+type ParkKind = "rebase" | "gates" | "review" | "land" | "ci" | "start";
 type Parked = {
   reason: string;
   kind: ParkKind;
@@ -6563,11 +6698,13 @@ function retryDue(
   id: TicketId,
   p: Parked,
 ): { line: string; spent: number; why: RetryWhy } | null {
+  // Whoever moved the branch of one that did not start may have finished it too.
+  const again = p.kind === "start" ? "taking it up again" : "retrying the land";
   if (existsSync(join(worktreeFor(id), RETRY_MARKER))) {
     return {
       line: relaunchRequested(id)
         ? `${ref(id)}: relaunch requested — opening a session.`
-        : `${ref(id)}: retry requested — retrying the land.`,
+        : `${ref(id)}: retry requested — ${again}.`,
       spent: p.autoRetries,
       why: "requested",
     };
@@ -6575,7 +6712,7 @@ function retryDue(
   const head = branchHead(id);
   if (head && head !== p.head) {
     return {
-      line: `${ref(id)} has moved since it was parked — retrying the land.`,
+      line: `${ref(id)} has moved since it was parked — ${again}.`,
       spent: 0,
       why: "moved",
     };
@@ -6910,6 +7047,9 @@ function isParked(id: TicketId): boolean {
  * it has retries left.
  */
 function waysOut(id: TicketId, kind: ParkKind, spent: number): string {
+  if (kind === "start") {
+    return `started again when its branch moves, or now with: azelf retry ${id}`;
+  }
   const when = ["when its branch moves"];
   if ((kind === "gates" || kind === "land") && spent < AUTO_RETRIES) {
     when.push(`when ${baseBranch} moves`);
@@ -10506,6 +10646,7 @@ try {
     // The land above may have been slept through.
     lookForSleep();
     restartCutOff(tickets);
+    noteStarts(tickets);
 
     const up = tickets.filter((t) => t.open && occupied(t.id));
     // Below zero when the lock has just freed: the sessions that waited on it
@@ -10697,7 +10838,6 @@ try {
         if (!roomToPrep(t.id)) room = false;
       }
       if (prepped.length) {
-        for (const n of prepped) launchedAt.set(n, Date.now());
         openSessions(prepped);
       }
     }
@@ -10705,31 +10845,6 @@ try {
     if (once) {
       console.log("\n--once: stopping here.");
       break;
-    }
-
-    // A session that has been SEEN is one that came up. Forgetting the launch
-    // time here is what keeps a slice that came up, worked, and exited without
-    // declaring done — a refused DB-lock claim is the usual reason — from being
-    // reported below as one that "never came up". `occupied` does not need the
-    // entry once the live marker exists, and the marker outlives the window.
-    for (const t of tickets) if (hasSession(t.id)) launchedAt.delete(t.id);
-
-    // Keyed off the launcher's own grace window, so under Warp this means "the
-    // tab opened and nothing ran in it — the hook, most likely" and under
-    // manual it means "nobody has pasted the command yet"; either way the
-    // launch is retried next round. A slice-session.sh still on its way to its
-    // marker keeps the slice occupied, so it is not idle here and keeps its
-    // launch time until it claims or is gone.
-    const idle = idleWorktrees(tickets).filter((t) => launchedAt.has(t.id));
-    if (idle.length) {
-      console.log(
-        `[round ${round}] never came up: ${idle
-          .map((t) => `${ref(t.id)}`)
-          .join(", ")} — launched via ${launcher.name} over ${Math.round(
-          launcher.startingGraceMs / 1000,
-        )}s ago and no session has started. Check where it should have opened; it will be relaunched.`,
-      );
-      for (const t of idle) launchedAt.delete(t.id);
     }
 
     // Only when its counts change, or once a heartbeat. Counted from the
@@ -11249,11 +11364,14 @@ if (parked.size > 0) {
     "  with nothing parked and tries each again: fix what the reason names first",
   );
   console.log("  (commit in the worktree, or correct the ticket).");
-  console.log(
-    `  To land one without the review: ./scripts/slice-land.sh <ticket>${
-      parked.size > 1 ? "  (one at a time)" : ""
-    }`,
-  );
+  const toLand = [...parked.values()].filter((p) => p.kind !== "start").length;
+  if (toLand > 0) {
+    console.log(
+      `  To land one without the review: ./scripts/slice-land.sh <ticket>${
+        toLand > 1 ? "  (one at a time)" : ""
+      }`,
+    );
+  }
   console.log(`  To pick the run up again:\n\n    ${resumeCommand()}`);
   process.exitCode = 1;
 } else if (

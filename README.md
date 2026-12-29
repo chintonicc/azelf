@@ -40,6 +40,7 @@ session in each, and lands the finished ones — re-running the gates itself, be
   - [Letting an agent resolve a rebase conflict](#letting-an-agent-resolve-a-rebase-conflict)
   - [A clean rebase that turns a gate red](#a-clean-rebase-that-turns-a-gate-red)
   - [What retries a parked slice](#what-retries-a-parked-slice)
+  - [A session that never comes up](#a-session-that-never-comes-up)
   - [Fixing a slice by hand while the dispatcher runs](#fixing-a-slice-by-hand-while-the-dispatcher-runs)
   - [A check after every land](#a-check-after-every-land)
   - [CI on the base after a land](#ci-on-the-base-after-a-land)
@@ -2460,7 +2461,8 @@ edit stays parked: whether the code or the ticket is wrong is a person's call.
 A rebase conflict gets only the first and the last: a resolver run can take twenty
 minutes, and a moving base rarely removes a conflict. So does a slice CI could not judge
 (parked as `ci`, see [CI as a gate](#ci-as-a-gate)): CI does not come back because the
-base moved.
+base moved. And so does a slice whose session [never came up](#a-session-that-never-comes-up)
+three times in a row: there the retry starts a session, and lands nothing.
 
 The base-branch trigger covers a flaky test fixed on master, and a slice that lost the
 fast-forward race to other lands three times in one try (a lost race is otherwise
@@ -2505,6 +2507,35 @@ stops rather than poll: every trigger is an outside event, and starting the
 dispatcher again is the retry — a new run starts with nothing parked. It ends by
 naming every parked slice and exits non-zero, because "the run ended" and "the work
 is done" are different things.
+
+### A session that never comes up
+
+A start has the launcher's window to open its agent: two minutes under `warp()`, one under
+`tmux()`. When the window is over and there is no session, the run says so before it starts
+the slice again, with the reason when `slice-session.sh` left one. That is its exit code and
+the end of its error output, and a refusal it makes on purpose (a closed ticket, an open
+blocker, a hold) counts as well:
+
+```
+[round 5] never came up: #40 — launched via warp over 120s ago and slice-session.sh ended with exit code 1 before its agent was open (start 1 of 3 before it is parked). Check where it should have opened; it will be relaunched.
+       error: slice.config.ts's agent has an empty sessionCommand.
+```
+
+After the third such start in a row the slice is parked, and its slot goes to the next
+ticket:
+
+```
+  ✗ #40 is not started again — no session came up in 3 starts in a row: slice-session.sh ended with exit code 1 before its agent was open. Look at its tab, or start it by hand, which shows the error: cd /…/repo-ticket-40 && ./scripts/slice-session.sh 40
+       error: slice.config.ts's agent has an empty sessionCommand.
+     worktree: /…/repo-ticket-40
+     parked — started again when its branch moves, or now with: azelf retry 40
+```
+
+`azelf relaunch 40` starts it again as well. So does the command in the message: once that
+session is up, the slice is no longer parked. A session whose agent was open is not a
+failed start, however it ended, and sets the count back to zero. Under `manual()`, and when
+a launcher failed and the command was printed for you, nobody may have pasted it yet: the
+run prints it again after the window, and does not park the slice for it.
 
 ### Fixing a slice by hand while the dispatcher runs
 
@@ -2898,7 +2929,8 @@ You are inside a sandbox that blocks `trustd`. See [Sandboxing](#sandboxing).
 **Sessions never come up.**
 Check the agent binary is on PATH — though the dispatcher should have refused
 before prepping anything. Then check the launcher: `manual()` prints commands
-rather than opening anything, and it is the default.
+rather than opening anything, and it is the default. The run's own output says what it knows:
+[A session that never comes up](#a-session-that-never-comes-up).
 
 **A ticket never leaves the plan.**
 It has an open blocker. `azelf run --plan` prints the reason for every held ticket.

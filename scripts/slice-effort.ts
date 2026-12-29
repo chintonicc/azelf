@@ -114,7 +114,7 @@ const KEPT = "azelf-effort";
 /** Seconds since the epoch, written by slice-session.sh at the first launch. */
 const FIRST_START = "azelf-first-start";
 
-function inGitDir(worktree: string, name: string): string | null {
+export function inGitDir(worktree: string, name: string): string | null {
   const r = spawnSync(
     "git",
     ["rev-parse", "--path-format=absolute", "--git-path", name],

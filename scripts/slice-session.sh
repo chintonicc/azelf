@@ -134,6 +134,87 @@ done
 
 [[ -n "$ticket" ]] || usage
 
+# ─── What the dispatcher is told about this start ───────────────────────
+# A start that ended before its agent was open used to say why in its tab and
+# nowhere else, and the dispatcher opened the next tab two minutes later, for as
+# long as the run went on. So a start keeps a record that scripts/slice-start.ts
+# reads: `starting` from the claim on, `open` once nothing is left to do but run
+# the agent, and `failed <exit code>` with the last lines of its error output
+# when it ends before that. A refusal made on purpose is one of those too.
+#
+# .slice-live cannot say it: it is there from the claim on, so a start that is
+# about to fail looks like a session until it does.
+#
+# In the worktree's own git dir, like azelf-base below. Not for a prep or a
+# provision: the dispatcher sees how those end.
+records=true
+if $prep_only || $provision; then records=false; fi
+agent_open=false
+claimed=false
+worktree_path=""
+# Until the config has named the worktree, it is the directory every launcher
+# starts this in.
+started_in="$PWD"
+
+record_start() { # <starting | open | failed <code>>, then the error output
+  local dir="${worktree_path:-$started_in}" record live
+  $records && [[ -d "$dir" ]] || return 0
+  record="$(git -C "$dir" rev-parse --path-format=absolute --git-path azelf-start 2>/dev/null)" || return 0
+  # Started by hand in the main checkout, with a config that does not load.
+  [[ "$record" == */worktrees/*/azelf-start ]] || return 0
+  # Another session has the slice, and the record is that one's.
+  live="$(head -n 1 "$dir/.slice-live" 2>/dev/null | tr -d '[:space:]' || true)"
+  [[ -z "$live" || "$live" == "$$" ]] || return 0
+  printf '%s\n' "$@" >"$record" 2>/dev/null || true
+}
+
+# The error output goes to the tab as before, and through `tee` into a file. A
+# fifo with a job on it and not `2> >(tee …)`, because bash 3.2 does not say
+# which process that is, and its last lines have to be in the file before they
+# are read. Opened for both ways first: neither end then waits for the other.
+# Without a place for the file the start goes on, and its record has no text.
+said_dir=""
+tee_pid=""
+keep_errors() {
+  said_dir="$(mktemp -d "${TMPDIR:-/tmp}/azelf-start.XXXXXX" 2>/dev/null)" || { said_dir=""; return 0; }
+  if ! mkfifo "$said_dir/fifo" 2>/dev/null; then
+    rm -rf "$said_dir"
+    said_dir=""
+    return 0
+  fi
+  exec 8>&2 9<>"$said_dir/fifo"
+  tee "$said_dir/said" <"$said_dir/fifo" >&8 2>/dev/null 8>&- 9>&- &
+  tee_pid=$!
+  exec 2>"$said_dir/fifo" 9>&-
+}
+# Gives the tab its error output back. The wait has an end, because something an
+# install left running can hold the fifo open.
+errors_back() {
+  local i
+  [[ -n "$tee_pid" ]] || return 0
+  exec 2>&8 8>&-
+  for ((i = 0; i < 20; i++)); do
+    kill -0 "$tee_pid" 2>/dev/null || break
+    sleep 0.05
+  done
+  tee_pid=""
+}
+
+# The code can be 0 for a start that failed: bash 3.2 has forgotten it here
+# after an unbound variable. That the agent was not open is what counts.
+on_exit() {
+  local code=$? said=""
+  errors_back
+  if $records && ! $agent_open; then
+    if [[ -n "$said_dir" ]]; then said="$(tail -n 15 "$said_dir/said" 2>/dev/null || true)"; fi
+    record_start "failed $code" "$said"
+  fi
+  if [[ -n "$said_dir" ]]; then rm -rf "$said_dir"; fi
+  if $claimed; then remove_own_live_marker; fi
+}
+trap on_exit EXIT
+if $records; then keep_errors; fi
+
 # The CONSUMER repo's root — not this package's.
 #
 # This used to be `dirname "$0"/..`, which was right for exactly as long as the
@@ -231,8 +312,8 @@ fi
 # its marker, and a second run that started in that time found none. Both
 # started an agent in the same worktree. Now the second finds the first's pid
 # and is refused. A run that is refused later (the ticket is closed, a blocker
-# is open), and every --prep-only, leaves no marker: the trap goes with the
-# claim. --provision is not a session and claims nothing.
+# is open), and every --prep-only, leaves no marker: `on_exit` removes what was
+# claimed. --provision is not a session and claims nothing.
 #
 # A worktree that does not exist yet is claimed right after `git worktree add`
 # below: no session can be in a worktree that is not there.
@@ -258,13 +339,15 @@ refuse_if_live() {
 # dispatcher writes when it finds one: a run that is refused after this must
 # not take the evidence of a crash with it. A session that starts clears it,
 # as below.
-claimed=false
+#
+# The record says `starting` before the marker is there: a round that saw the
+# marker without it would take this start for a session that came up.
 claim_slice() {
   local stale
   for _ in 1 2; do
+    if [[ ! -e "$live_marker" ]]; then record_start starting; fi
     if (set -C; printf '%s\n' "$$" >"$live_marker") 2>/dev/null; then
       claimed=true
-      trap remove_own_live_marker EXIT
       return 0
     fi
     [[ -e "$live_marker" ]] || continue
@@ -848,19 +931,8 @@ fi
 # old tab deleted that marker. The next round saw no session on an uncommitted
 # tree and opened a third, two agents on the same files.
 #
-# The marker and its trap are set by the claim near the top ("Claim the
+# The marker is set by the claim near the top ("Claim the
 # slice"), before the ticket checks: this run has held the slice since then.
-
-# A previous session of this slice may have exited on a refused DB-lock claim
-# and left .slice-lock-wait, which parks the ticket in the dispatcher while the
-# lock is held. A session is starting now; whether it still waits is for its
-# next `db-lock.sh claim` to say, so the old answer goes.
-rm -f "$worktree_path/.slice-lock-wait"
-
-# Written by the dispatcher when the last session here died without clearing
-# .slice-live, and read by it to keep a crashed slice from landing as if it
-# were finished. This is the session that picks the work back up.
-rm -f "$worktree_path/.slice-interrupted"
 
 # Written by a run for the session it found open here (noteRunMode). This session
 # has its own prompt from the run that started it.
@@ -1054,6 +1126,28 @@ if [[ -n "$tab_title" ]]; then
   printf '\033]2;%s\007' "$tab_title"
   export CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1
 fi
+
+# Nothing is left that could end this start, so the agent is as good as open.
+#
+# Two markers of the session before this one go here and not earlier: while
+# either is there, the dispatcher does not take a slice with commits and no
+# session for a finished one. Deleted before a start that then failed, they left
+# half a ticket that --auto would have landed.
+#
+# .slice-lock-wait: a session exited on a refused DB-lock claim, which parks the
+# ticket in the dispatcher while the lock is held. Whether this one still waits is
+# for its next `db-lock.sh claim` to say.
+#
+# .slice-interrupted: written by the dispatcher when the last session here died
+# without clearing .slice-live. This is the session that picks the work back up.
+rm -f "$worktree_path/.slice-lock-wait" "$worktree_path/.slice-interrupted"
+errors_back
+if [[ -n "$said_dir" ]]; then
+  rm -rf "$said_dir"
+  said_dir=""
+fi
+record_start open
+agent_open=true
 
 agent_status=0
 launch ${SLICE_WRAP_COMMAND[@]+"${SLICE_WRAP_COMMAND[@]}"} \

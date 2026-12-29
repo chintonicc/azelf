@@ -246,10 +246,13 @@ you. A lock whose holder has exited is taken over. A gate with `retries` re-runs
 after a failure; a slice that passes only on a retry lands, and the run's summary
 names it as flaky.
 
-**A session that never comes up** is reported after the launch grace window. The
-report names the launcher, because that is the thing to look at: `warp` starts
-sessions through a shell hook and a marker file, everything else carries the command
-itself.
+**A session that never comes up** is reported after the launch grace window, and started
+again. The report names the launcher, because that is the thing to look at when it has no
+reason: `warp` starts sessions through a shell hook and a marker file, everything else
+carries the command itself. When `slice-session.sh` ended with an error, its last lines are
+in the report. After three such starts in a row the slice is parked: fix what the lines
+name, then `azelf retry <ticket>`. Under `manual()` it is not parked, since nobody may have
+pasted the command yet.
 
 ## Someone else's worktree
 
