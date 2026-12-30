@@ -423,12 +423,23 @@ function validate(c: SliceConfig): SliceConfig {
         `effort must be { default: <level> }, one of ${levels} — left out, sessions start as they always did`,
       );
     }
-    const { default: level, ...more } = c.effort as Record<string, unknown>;
+    const {
+      default: level,
+      review,
+      ...more
+    } = c.effort as Record<string, unknown>;
     if (!isEffort(level)) {
       bad(
         `effort.default is ${JSON.stringify(
           level,
         )}, which is no level — it must be one of ${levels}`,
+      );
+    }
+    if (review !== undefined && !isEffort(review)) {
+      bad(
+        `effort.review is ${JSON.stringify(
+          review,
+        )}, which is no level — it must be one of ${levels}, or left out for effort.default`,
       );
     }
     if ("choose" in more) {
@@ -707,6 +718,9 @@ export const installTimeoutMinutes: number = config.installTimeoutMinutes ?? 10;
 
 /** What a ticket without an `effort:` label runs at, or null without `effort`. */
 export const defaultEffort = config.effort?.default ?? null;
+
+/** What reviews and the resolver run at, or null without `effort`. */
+export const reviewEffort = config.effort?.review ?? defaultEffort;
 
 /** Is this argument a ticket id, by the tracker's own definition? */
 export const isTicketId = (s: string): boolean =>

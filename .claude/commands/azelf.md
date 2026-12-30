@@ -65,9 +65,9 @@ ends over them.
 `effort`: `low`, `medium`, `high`, `xhigh` or `max`. The plan shows it, and the run says each
 slice's level when it starts. Without a label it is the config's default. A slice a review sent
 back with a BLOCK gets one level more by itself, so do not change its label for that: once a
-slice has started, its label is not read again. Reviews always run at the default. What each
-slice used is a line in `.slice-reviews/effort.tsv`. Without `effort` in the config the labels do
-nothing.
+slice has started, its label is not read again. Reviews never run at the ticket's level, but at
+`effort.review` or the default. What each slice used is a line in `.slice-reviews/effort.tsv`.
+Without `effort` in the config the labels do nothing.
 
 **To slow a run down, drain it, and leave the labels alone.** `./scripts/azelf drain` lets the
 running dispatcher finish and land what has a worktree and start nothing new. It then ends,

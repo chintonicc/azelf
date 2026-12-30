@@ -59,9 +59,9 @@ export const isEffort = (word: unknown): word is Effort =>
  * What a headless review may reach beyond the worktree it runs in: the
  * config's `reviewReadDirs`, already absolute. Empty is the worktree alone.
  *
- * `effort` is the config's `effort.default`, never the ticket's own level: a
- * review catches what a lower level lets through. Not there without `effort`
- * in the config.
+ * `effort` is the config's `effort.review`, or `effort.default` without one, and
+ * never the ticket's own level: a review catches what a lower level lets through.
+ * Not there without `effort` in the config.
  */
 export type ReviewOptions = { readDirs: string[]; effort?: Effort };
 

@@ -853,7 +853,7 @@ export default {
 | `tracker` | `Tracker` | where tickets and blocking edges live |
 | `launcher` | `Launcher?` | how a prepped worktree becomes an open session (default `manual()`) |
 | `agent` | `Agent?` | which agent runs sessions and reviews diffs (default `claude()`) |
-| `effort` | `{ default }?` | the effort level of sessions, reviews and the resolver: `low`, `medium`, `high`, `xhigh` or `max`. A label `effort:<level>` changes it for one ticket's sessions. Left out, nobody is passed a level. See [Effort per ticket](#effort-per-ticket) |
+| `effort` | `{ default, review? }?` | the effort level of sessions, reviews and the resolver: `low`, `medium`, `high`, `xhigh` or `max`. `review` is another one for reviews and the resolver. A label `effort:<level>` changes it for one ticket's sessions. Left out, nobody is passed a level. See [Effort per ticket](#effort-per-ticket) |
 | `wrapCommand` | `string[]?` | command the agent runs inside; `[]` by default |
 | `startPrompt` | `string` | opening instruction for a session; `{n}` is the ticket, `{parent}` the sentence naming `.slice-parent.md` when the worktree has one and nothing otherwise. A prompt without `{parent}` is told the no-spec case: see [Where tickets come from](#where-tickets-come-from) |
 | `startPromptParent` | `string?` | what `{parent}` becomes when the worktree has a `.slice-parent.md`, in your own words or language; `{n}` is the ticket. Left out, azelf's English sentence; empty is refused |
@@ -1799,7 +1799,10 @@ in both cases, and `--plan` shows the level of each ticket that has a label:
   worktree, so another dispatcher knows it, and a label changed after the first start does
   nothing.
 - **Reviews and the resolver never get the ticket's level.** They catch what a lower one
-  lets through.
+  lets through. They run at `default`, or at a level of their own:
+  `effort: { default: "high", review: "xhigh" }`. Before you set `effort`, look at what they
+  run at now: without it azelf passes them no level, so they take the one in your own
+  settings, also where `sessionFlags` gives the sessions another.
 - **A session you start yourself** with `./scripts/slice-session.sh 41` gets the kept level,
   or the ticket's label. `--effort <level>` sets another for that session.
 

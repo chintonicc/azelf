@@ -211,13 +211,23 @@ describe("the resolver, on a ticket with effort:low", () => {
   };
 
   it("runs at the default, as the reviews do", () => {
-    const { fx } = resolved({ effort: "high" });
+    const { fx, out } = resolved({ effort: "high" });
+    expect(out).toContain("  effort: high, also for reviews and the resolver;");
     expect(lines(fx, "resolver")).toEqual(["[npm test --effort high]"]);
     expect(lines(fx, "reviews")).toEqual(Array(2).fill("[--effort high]"));
     // No session of this slice ran under `effort`: what is not known is empty.
     expect(record(fx)).toMatchObject([
       { outcome: "landed", first_level: "", sent_back: "", minutes: "" },
     ]);
+  });
+
+  it("runs at effort.review when there is one, as the reviews do", () => {
+    const { fx, out } = resolved({ effort: "medium", effortReview: "xhigh" });
+    expect(out).toContain(
+      "  effort: medium, xhigh for reviews and the resolver; a label",
+    );
+    expect(lines(fx, "resolver")).toEqual(["[npm test --effort xhigh]"]);
+    expect(lines(fx, "reviews")).toEqual(Array(2).fill("[--effort xhigh]"));
   });
 
   it("gets what it got before without effort in the config, and there is no record", () => {

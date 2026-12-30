@@ -61,7 +61,9 @@ records it; until then this plan is a bet.
 - **The same level** after a crash, an API error, a wait for the DB lock, and red gates that came in with a
   rebase. None of these says anything about the ticket.
 - **Reviews and the resolver run at the default**, never at the ticket's level. They catch what a lower
-  level lets through.
+  level lets through. Since 2026-12-30 `effort.review` can give them a level of their own: consumer-b's
+  sessions ran on `high` by a flag and its reviews on the user's `xhigh`, and `default` alone would have
+  lowered the reviews without a word.
 - **Off unless configured.** Without `effort` in the config, sessions start exactly as today.
 
 ## The config

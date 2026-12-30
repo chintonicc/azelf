@@ -55,6 +55,11 @@ describe("effort in slice.config.ts", () => {
     expect(refused('effort: { default: "hihg" as never },')).toContain(
       'effort.default is "hihg", which is no level — it must be one of low, medium, high, xhigh, max',
     );
+    expect(
+      refused('effort: { default: "high", review: "hihg" as never },'),
+    ).toContain(
+      'effort.review is "hihg", which is no level — it must be one of low, medium, high, xhigh, max, or left out for effort.default',
+    );
     expect(refused("effort: {} as never,")).toContain(
       "effort must be { default: <level> }",
     );

@@ -166,6 +166,8 @@ export function makeConsumer(opts: {
    * which gives `--effort <level>`, and a headless one gets the two words last.
    */
   effort?: string;
+  /** The config's `effort.review`, beside `effort`. */
+  effortReview?: string;
   /** One landing gate, as `exitCode(gate)`; none when absent. */
   gate?: string[];
   /** The gate's `retries`. */
@@ -301,7 +303,14 @@ export function makeConsumer(opts: {
               )}, p, ...(o?.readDirs ?? [])${headlessEffort}]`
             : ""
         }${opts.effort ? ', effort: (l) => ["--effort", l]' : ""} }),
-  ${opts.effort ? `effort: { default: ${JSON.stringify(opts.effort)} },` : ""}`
+  ${
+    opts.effort
+      ? `effort: ${JSON.stringify({
+          default: opts.effort,
+          review: opts.effortReview,
+        })},`
+      : ""
+  }`
       : "";
   // Detached and unreferenced, so a `--once` dispatcher exits while the
   // session it started carries on, as it would in a terminal tab. Its pid is

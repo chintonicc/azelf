@@ -102,6 +102,7 @@ import {
   quietAfterMinutes,
   ref,
   repoRoot,
+  reviewEffort,
   reviewReadDirs,
   terminalSafe,
   ticketFromBranch,
@@ -3903,7 +3904,7 @@ function recordEffort(line: Row | null, finishing = false): void {
 }
 
 /** For the options of a review or a resolver: never the ticket's own level. */
-const atDefaultEffort = defaultEffort ? { effort: defaultEffort } : {};
+const atReviewEffort = reviewEffort ? { effort: reviewEffort } : {};
 
 /**
  * Every launcher runs the ordinary `slice-session.sh <n> <flags>`: prep
@@ -4893,7 +4894,7 @@ function askAgents(
   const calls = asks.flatMap((a, at) => {
     const argv = agent.review(argSafe(a.prompt), {
       readDirs: a.readDirs ?? [],
-      ...atDefaultEffort,
+      ...atReviewEffort,
     });
     return argv ? [{ at, what: a.what, argv }] : [];
   });
@@ -7011,7 +7012,7 @@ function resolveStops(t: Ticket, conflicted: string[]): boolean {
           replaying.ok ? replaying.out.trim() : "",
         ),
       ),
-      { commands: resolverCommands, ...atDefaultEffort },
+      { commands: resolverCommands, ...atReviewEffort },
     );
     if (!argv) return give("the agent declined the headless run");
     const { out } = run(argv, {
@@ -7237,7 +7238,7 @@ function renumber(t: Ticket, clashes: NumberClash[]): boolean {
   }
   const argv = argvFor(argSafe(renumberPrompt(t, clashes, editable)), {
     commands: resolverCommands,
-    ...atDefaultEffort,
+    ...atReviewEffort,
   });
   if (!argv) return give("the agent declined the headless run");
   out = run(argv, {
@@ -7350,7 +7351,7 @@ function repairResolution(t: Ticket, failure: string): boolean {
 
   const argv = argvFor(argSafe(repairPrompt(t, editable, failure)), {
     commands: resolverCommands,
-    ...atDefaultEffort,
+    ...atReviewEffort,
   });
   if (!argv) return give("the agent declined the headless run");
   out = run(argv, {
@@ -10865,7 +10866,9 @@ if (!agent.review("probe")) {
 }
 if (defaultEffort) {
   console.log(
-    `  effort: ${defaultEffort}, also for reviews and the resolver; a label effort:<level> on a ticket wins, and a BLOCK raises it one level. Each slice is a line in ${EFFORT_RECORD}.`,
+    `  effort: ${defaultEffort}, ${
+      reviewEffort === defaultEffort ? "also" : reviewEffort
+    } for reviews and the resolver; a label effort:<level> on a ticket wins, and a BLOCK raises it one level. Each slice is a line in ${EFFORT_RECORD}.`,
   );
   // Claude Code takes it over the flag, for every session and review.
   if (process.env.CLAUDE_CODE_EFFORT_LEVEL) {
