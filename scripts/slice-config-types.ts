@@ -207,6 +207,25 @@ export type SliceConfig = {
    */
   minFreeDiskGb?: number;
   /**
+   * How many lands may run their gates at once on this machine, counted over
+   * all runs in all repos. Optional; 2 when left out, `0` sets no limit.
+   *
+   * Lands in one repo wait for each other anyway; runs in different repos knew
+   * nothing of each other. Three full suites at once, beside four sessions,
+   * brought a Mac with 10 cores to a load of 137: a suite that takes 4 minutes
+   * alone took 36, and tests failed that pass alone. Measured on an idle one,
+   * two suites at once are done sooner than one after the other, and a third
+   * brings next to nothing and makes each take more than twice as long.
+   *
+   * A land over the number is put off, not waited for: the run starts
+   * sessions and does the rest of its round, and tries again in the next.
+   * The gates a session runs itself (`slice-gates.sh`) neither count nor wait,
+   * and neither do a land's wait for CI, its reviews and its resolver. Each run
+   * goes by the number in its own config. Lower it to 1 for a suite that takes
+   * the whole machine.
+   */
+  landGatesAtOnce?: number;
+  /**
    * Keep the Mac awake while a run lasts. Optional; on when left out, and
    * nothing anywhere but macOS. `false` turns it off.
    *

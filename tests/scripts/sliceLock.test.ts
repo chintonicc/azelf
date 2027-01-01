@@ -16,6 +16,7 @@ import {
   processStart,
   readOwner,
   release,
+  tryTakeGateSlot,
 } from "@/scripts/slice-lock";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { AZELF, deadPid, startScript } from "./fixture";
@@ -278,5 +279,55 @@ console.log(isRunning(readOwner(${JSON.stringify(dir)})));`,
     expect(readOwner(dir)).toBeNull();
     writeFileSync(join(dir, "owner"), "pid=nope\n");
     expect(readOwner(dir)).toBeNull();
+  });
+});
+
+/** `landGatesAtOnce`: so many lands run their gates at once on this machine. */
+describe("the gate slots", () => {
+  beforeEach(() => {
+    process.env.AZELF_LOCKS_DIR = root;
+  });
+  const slot = (n: number) => join(root, "gate-slots", String(n));
+  const me = (label: string): Owner => ({
+    pid: process.pid,
+    started: processStart(process.pid) ?? "",
+    label,
+    since: "2026-12-30T10:00:00.000Z",
+  });
+  const take = (label: string, limit: number) =>
+    tryTakeGateSlot(me(label), limit);
+
+  it("gives out as many as the limit, then names who has them, and has one again after a release", () => {
+    expect(take("#1 in a", 2)).toEqual({ taken: true, dir: slot(1) });
+    expect(take("#2 in b", 2)).toEqual({ taken: true, dir: slot(2) });
+    expect(take("#3 in c", 2)).toMatchObject({
+      taken: false,
+      holders: [{ label: "#1 in a" }, { label: "#2 in b" }],
+    });
+
+    expect(release(slot(1), process.pid)).toBe(true);
+    expect(take("#3 in c", 2)).toEqual({ taken: true, dir: slot(1) });
+  });
+
+  it("counts the ones that a run with a higher limit took", () => {
+    for (const label of ["#1 in a", "#2 in a", "#3 in a"]) take(label, 3);
+    release(slot(1), process.pid);
+
+    expect(take("#4 in b", 2).taken).toBe(false);
+    expect(take("#4 in b", 3)).toEqual({ taken: true, dir: slot(1) });
+    expect(take("#5 in c", Number.POSITIVE_INFINITY)).toEqual({
+      taken: true,
+      dir: slot(4),
+    });
+  });
+
+  it("takes over the one of a process that is gone", () => {
+    tryTakeGateSlot({ ...me("#1 in a"), pid: deadPid(), started: "" }, 1);
+    expect(take("#2 in b", 1)).toMatchObject({
+      taken: true,
+      dir: slot(1),
+      tookOver: { label: "#1 in a" },
+    });
+    expect(readOwner(slot(1))?.label).toBe("#2 in b");
   });
 });

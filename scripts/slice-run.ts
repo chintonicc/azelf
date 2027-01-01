@@ -97,10 +97,12 @@ import {
   defaultEffort,
   installTimeoutMinutes,
   isTicketId,
+  landGatesAtOnce,
   launcher as configuredLauncher,
   minFreeDiskGb,
   quietAfterMinutes,
   ref,
+  repoName,
   repoRoot,
   reviewEffort,
   reviewReadDirs,
@@ -167,7 +169,8 @@ import {
   manual,
   shellLine,
 } from "./slice-launcher";
-// One gate run per repo at a time, across dispatchers; see gatesPass.
+// One gate run per repo at a time, across dispatchers; see gatesPass. And so many
+// lands' gates at once on this machine; see takeGateSlot.
 import {
   type Owner,
   acquire,
@@ -179,6 +182,7 @@ import {
   readOwner,
   release,
   tryTake,
+  tryTakeGateSlot,
 } from "./slice-lock";
 // The pure half of the overlap report; the git that feeds it is below, in the
 // overlap section, because only this file knows where a slice's branch is.
@@ -6018,6 +6022,14 @@ const gatesUnavailable = new Map<TicketId, string>();
  * in landed-without-ci.md once the slice has landed.
  */
 const skippedForNoCi = new Map<TicketId, string[]>();
+/**
+ * Set by `gatesPass` when it stopped before a local gate because a gate that waits
+ * for CI had given the gate slot back and there was none to take again. Nothing
+ * was judged, and `tryLand` goes on in a later round.
+ */
+const gatesPutOff = new Set<TicketId>();
+/** Thrown out of `runGates` for that. */
+class NoGateSlot extends Error {}
 
 /**
  * Re-run the quality gates against a finished slice, in its own worktree,
@@ -6047,6 +6059,7 @@ function gatesPass(
   redGates.delete(n);
   gatesUnavailable.delete(n);
   skippedForNoCi.delete(n);
+  gatesPutOff.delete(n);
   const wt = worktreeFor(n);
   const fail = (why: string) => {
     console.log(`  ✗ ${ref(n)} not landed — ${why}`);
@@ -6121,10 +6134,24 @@ function gatesPass(
   // wait behind a land's gates, CI included, for nothing it needs.
   const lock = opts.lock ?? true;
   if (lock) takeGatesLock(n);
+  // At a land each gate that runs here has the gate slot, and one that waits for
+  // CI gives it back: that can take an hour and uses nothing of this machine.
+  const slotted = opts.byHand
+    ? gates
+    : gates.map(
+        (g): Gate => ({
+          ...g,
+          run: (ctx) => {
+            if (g.landOnly) giveGateSlot();
+            else if (!takeGateSlot(n)) throw new NoGateSlot();
+            return g.run(ctx);
+          },
+        }),
+      );
   const green: GateEnd[] = [];
   let result: ReturnType<typeof runGates>;
   try {
-    result = runGates(gates, {
+    result = runGates(slotted, {
       worktree: wt,
       // The main checkout is the baseline: it sits on the base branch the slice
       // was just rebased onto, so its errors are exactly the standing debt.
@@ -6138,6 +6165,10 @@ function gatesPass(
       },
       keepGoing: opts.keepGoing,
     });
+  } catch (e) {
+    if (!(e instanceof NoGateSlot)) throw e;
+    gatesPutOff.add(n);
+    return false;
   } finally {
     if (lock) release(gatesLock(), process.pid);
   }
@@ -6351,6 +6382,16 @@ function rebaseOntoBase(t: Ticket): { ok: boolean; conflicted: string[] } {
  * budget is generous and the check is strict.
  */
 const RESOLVE_TIMEOUT_MS = 20 * 60 * 1000;
+
+/** One headless run of the resolver. The land's gate slot is given back for it. */
+function runResolver(argv: string[], wt: string) {
+  giveGateSlot();
+  return run(argv, {
+    cwd: wt,
+    allowFail: true,
+    timeoutMs: RESOLVE_TIMEOUT_MS,
+  });
+}
 
 /** A path inside a worktree's git dir — `rebase-merge` and friends. */
 function gitPath(wt: string, name: string): string {
@@ -7015,11 +7056,7 @@ function resolveStops(t: Ticket, conflicted: string[]): boolean {
       { commands: resolverCommands, ...atReviewEffort },
     );
     if (!argv) return give("the agent declined the headless run");
-    const { out } = run(argv, {
-      cwd: wt,
-      allowFail: true,
-      timeoutMs: RESOLVE_TIMEOUT_MS,
-    });
+    const { out } = runResolver(argv, wt);
     stops.push({ files, out });
 
     const given = new Set(files);
@@ -7241,11 +7278,7 @@ function renumber(t: Ticket, clashes: NumberClash[]): boolean {
     ...atReviewEffort,
   });
   if (!argv) return give("the agent declined the headless run");
-  out = run(argv, {
-    cwd: wt,
-    allowFail: true,
-    timeoutMs: RESOLVE_TIMEOUT_MS,
-  }).out;
+  out = runResolver(argv, wt).out;
 
   const allowed = new Set([...editable, ...moved.keys()]);
   const stray = [
@@ -7354,11 +7387,7 @@ function repairResolution(t: Ticket, failure: string): boolean {
     ...atReviewEffort,
   });
   if (!argv) return give("the agent declined the headless run");
-  out = run(argv, {
-    cwd: wt,
-    allowFail: true,
-    timeoutMs: RESOLVE_TIMEOUT_MS,
-  }).out;
+  out = runResolver(argv, wt).out;
 
   const allowed = new Set(editable);
   const touched = [
@@ -7624,6 +7653,9 @@ function retryDue(
  */
 const retriedFor = new Map<TicketId, { why: RetryWhy; head: string }>();
 
+/** What `landOrder` last said, until a land is tried: a wait asks it every round. */
+let landOrderSaid = "";
+
 /**
  * The order the round's lands go in, one per round. The order of the run's
  * list, which `azelf first` can change while it goes, except that a slice
@@ -7648,13 +7680,13 @@ function landOrder(ready: Ticket[]): Ticket[] {
   const first = ready.filter((t) => !deferred(t));
   const last = ready.filter(deferred);
   if (first.length && last.length) {
-    console.log(
-      `  ${ref((first[0] as Ticket).id)} first — ${last
-        .map((t) => ref(t.id))
-        .join(", ")} ${
-        last.length === 1 ? "is" : "are"
-      } retried only because ${baseBranch} moved`,
-    );
+    const line = `  ${ref((first[0] as Ticket).id)} first — ${last
+      .map((t) => ref(t.id))
+      .join(", ")} ${
+      last.length === 1 ? "is" : "are"
+    } retried only because ${baseBranch} moved`;
+    if (line !== landOrderSaid) console.log(line);
+    landOrderSaid = line;
   }
   return [...first, ...last];
 }
@@ -8890,11 +8922,56 @@ function lockfileToSession(t: Ticket, from: string | null): boolean {
   return true;
 }
 
+/**
+ * How far a land had come when it needed a gate slot again and there was none: it
+ * had given its own back for the resolver or for CI, or the base had moved under
+ * it. The land ends there, and in the round that gets a slot it goes on from
+ * here. Started afresh, a resolution with red gates would not get its one repair,
+ * and a review that passed would be paid for twice.
+ */
+type LandSoFar = {
+  /** The branch then. When it has moved, this is another land. */
+  head: string;
+  force: boolean;
+  races: number;
+  reviewedOn: string | null;
+  resolved: boolean;
+  repaired: boolean;
+};
+const landsSoFar = new Map<TicketId, LandSoFar>();
+
 function tryLand(t: Ticket, opts: { force?: boolean } = {}): boolean {
-  // The merge-base the review passed against in this call, while the base
+  const kept = landsSoFar.get(t.id);
+  landsSoFar.delete(t.id);
+  const soFar = kept?.head === branchHead(t.id) ? kept : undefined;
+  const force = opts.force || soFar?.force || false;
+  // The merge-base the review passed against in this land, while the base
   // keeps moving under it. See "rebasing again" below.
-  let reviewedOn: string | null = null;
-  for (let races = 0; ; races += 1) {
+  let reviewedOn = soFar?.reviewedOn ?? null;
+  // Whether an agent has been at it since the base last moved: its resolution, or
+  // a renumbering, and the one repair that gets.
+  let resolved = soFar?.resolved ?? false;
+  let repaired = soFar?.repaired ?? false;
+  let races = soFar?.races ?? 0;
+  /** No gate slot: `takeGateSlot` has said so. */
+  const putOff = (): false => {
+    const head = branchHead(t.id);
+    if (head) {
+      landsSoFar.set(t.id, {
+        head,
+        force,
+        races,
+        reviewedOn,
+        resolved,
+        repaired,
+      });
+    }
+    return false;
+  };
+  for (; ; races += 1, resolved = false, repaired = false) {
+    // The round has taken it for the first pass. Not for a retry that a person
+    // asked for, nor after a base that moved.
+    if (!takeGateSlot(t.id)) return putOff();
     // A loop, because a resolution is made against the base as it was when the
     // resolver started, and a land elsewhere can move it meanwhile. After a
     // resolution the rebase is asked again: one `is-ancestor` call when nothing
@@ -8906,7 +8983,6 @@ function tryLand(t: Ticket, opts: { force?: boolean } = {}): boolean {
     // Not `baseBefore`: a session that rebased the slice has moved that one.
     const installedOn = recordedBase(t.id) ?? sitsOn(t.id);
     rmSync(gateReportPath(t.id), { force: true });
-    let resolved = false;
     for (let passes = 0; ; passes += 1) {
       const rebase = rebaseOntoBase(t);
       if (rebase.ok) break;
@@ -8939,6 +9015,7 @@ function tryLand(t: Ticket, opts: { force?: boolean } = {}): boolean {
         );
       }
       resolved = true;
+      repaired = false;
     }
     // Here, before anything that can end this land: see `LAND_BASE_RECORD`.
     if (resolved) dropLandBase(t.id);
@@ -8951,13 +9028,22 @@ function tryLand(t: Ticket, opts: { force?: boolean } = {}): boolean {
     // After the rebase, so the tree is the one about to land, with whatever
     // took this slice's number meanwhile. `[f]` lands past it, for the reader
     // who knows the two names are meant to share it.
-    const clashes = opts.force ? [] : numberClashesIn(t.id);
+    const clashes = force ? [] : numberClashesIn(t.id);
     if (clashes.length) {
       if (!resolveUnasked || !renumber(t, clashes)) {
         return park(t, "rebase", clashReason(clashes));
       }
       resolved = true;
+      repaired = false;
       dropLandBase(t.id);
+    }
+    // The agent had none, and what follows uses the machine: the install, then
+    // the gates.
+    if (!takeGateSlot(t.id)) {
+      // A worktree from before there was a record. Once it is rebased, nothing
+      // else says what it was installed against.
+      if (installedOn && !recordedBase(t.id)) recordBase(t.id, installedOn);
+      return putOff();
     }
     // Before the install step, which would fail over the same lockfile and park the
     // slice with less to go on.
@@ -8979,7 +9065,7 @@ function tryLand(t: Ticket, opts: { force?: boolean } = {}): boolean {
     // consumer-b sent people to the gates for a slice whose commits were on
     // the base all along. A dirty worktree is still the gates' refusal: the
     // uncommitted work is what there is to look at.
-    const changed = worktreeChanges(t.id);
+    let changed = worktreeChanges(t.id);
     if (changed.length === 0 && !worktreeDirty(t.id)) {
       return park(
         t,
@@ -8991,7 +9077,8 @@ function tryLand(t: Ticket, opts: { force?: boolean } = {}): boolean {
         } from the main checkout closes the ticket and removes the worktree`,
       );
     }
-    if (!gatesPass(t.id, changed)) {
+    while (!gatesPass(t.id, changed)) {
+      if (gatesPutOff.has(t.id)) return putOff();
       // CI that never started judged nothing: there is no failure for a
       // resolver to repair, and the slice is not the cause.
       const unjudged = gatesUnavailable.get(t.id);
@@ -9004,17 +9091,20 @@ function tryLand(t: Ticket, opts: { force?: boolean } = {}): boolean {
         if (red.sentBack) return false;
         return park(t, "gates", red.reason);
       }
+      if (repaired) {
+        saveGateReport(t, null);
+        return park(t, "gates", "the gates are red after the repair too");
+      }
       if (!repairResolution(t, gateFailures.get(t.id) ?? "(no output)")) {
         saveGateReport(t, null);
         return park(t, "gates", "the gates are red");
       }
-      if (!gatesPass(t.id, worktreeChanges(t.id))) {
-        const unjudgedNow = gatesUnavailable.get(t.id);
-        if (unjudgedNow) return park(t, "ci", unjudgedNow);
-        saveGateReport(t, null);
-        return park(t, "gates", "the gates are red after the repair too");
-      }
+      repaired = true;
+      if (!takeGateSlot(t.id)) return putOff();
+      changed = worktreeChanges(t.id);
     }
+    // The review that follows takes minutes, and next to nothing of this machine.
+    giveGateSlot();
     // After the gates, not before: no point paying for a review of something
     // that doesn't compile, and the reviewer should see the rebased diff that
     // is actually about to land.
@@ -9025,7 +9115,7 @@ function tryLand(t: Ticket, opts: { force?: boolean } = {}): boolean {
     // what changed around the slice can break it without touching it. A
     // resolution is new code, and is always reviewed.
     const onBase = mergeBase(t.id);
-    const reviewed = !opts.force && reviewEnabled;
+    const reviewed = !force && reviewEnabled;
     if (
       reviewed &&
       reviewedOn &&
@@ -9038,7 +9128,7 @@ function tryLand(t: Ticket, opts: { force?: boolean } = {}): boolean {
           t.id,
         )}'s files`,
       );
-    } else if (!opts.force) {
+    } else if (!force) {
       const refused = reviewSlice(t);
       if (refused) return park(t, "review", refused);
     }
@@ -9240,6 +9330,67 @@ function releaseLand(): void {
   release(nextLandDir(repoRoot), process.pid);
 }
 
+/** The gate slot this run has, by its directory, or null. */
+let gateSlot: string | null = null;
+/** The slice this run last said waits for one, so it is said once per wait. */
+let gateSlotWait: TicketId | null = null;
+
+/**
+ * May this land run its gates now, or do as many lands as `landGatesAtOnce` allows
+ * already run theirs on this machine? True when this run has a slot already.
+ *
+ * The reservation above keeps the lands of one repo apart. Runs in different repos
+ * knew nothing of each other: on 2026-12-30 three of them ran a full suite each
+ * at once, beside four sessions, and one that takes 4 minutes alone took 36. Two
+ * at once are done sooner than one after the other. A third brings next to
+ * nothing, and makes tests with a time limit fail.
+ *
+ * Never blocks, as the reservation does not: a land without a slot is put off to
+ * the next round, and this one starts its sessions. Held from before the rebase
+ * to the end of the gates that run here, those on the base alone included
+ * (`gateOnBase`). Not while the resolver works, CI is waited for or the reviews run,
+ * which use little of the machine.
+ */
+function takeGateSlot(id: TicketId): boolean {
+  if (gateSlot) return true;
+  const a = tryTakeGateSlot(
+    {
+      pid: process.pid,
+      started: processStart(process.pid) ?? "",
+      label: `${ref(id)} in ${repoName}`,
+      since: new Date().toISOString(),
+    },
+    landGatesAtOnce || Number.POSITIVE_INFINITY,
+  );
+  if (a.taken) {
+    gateSlot = a.dir;
+    gateSlotWait = null;
+    if (a.tookOver) {
+      console.log(
+        `  took over the gate slot of ${a.tookOver.label} (pid ${a.tookOver.pid}) — that process is no longer running`,
+      );
+    }
+    return true;
+  }
+  if (gateSlotWait !== id) {
+    gateSlotWait = id;
+    const holders = a.holders.map((h) => `${h.label} (pid ${h.pid})`);
+    console.log(
+      `  ${ref(id)} waits for a gate slot: ${
+        holders.length ? `the gates of ${holders.join(", ")}` : "other gates"
+      } are running on this machine, and landGatesAtOnce is ${landGatesAtOnce}. Trying again next round.`,
+    );
+  }
+  return false;
+}
+
+function giveGateSlot(): void {
+  if (gateSlot) release(gateSlot, process.pid);
+  gateSlot = null;
+}
+// A second stop signal exits in the middle of a round.
+process.on("exit", giveGateSlot);
+
 /**
  * Record the failure, ask what to do, and act on the answer.
  *
@@ -9253,6 +9404,7 @@ function park(
   reason: string,
   conflicted?: string[],
 ): boolean {
+  giveGateSlot();
   // Read before the question, which can take any amount of time to answer.
   const spent = retriesSpent.get(t.id) ?? 0;
   const record: Parked = {
@@ -11613,16 +11765,23 @@ try {
               !finished.includes(t) && awaitingLand(t, (id) => parked.has(id)),
           )
         : [];
+    // It is not waiting any more: closed, held, or back in a session.
+    if (!finished.some((t) => t.id === gateSlotWait)) gateSlotWait = null;
     let landTried = false;
     if (finished.length) {
       const next = landOrder(finished)[0] as Ticket;
-      // The line after the reservation: a wait is said once, and this would
-      // repeat every round of it.
-      if (reserveLand(next)) {
+      const reserved = reserveLand(next);
+      const mayLand = reserved && takeGateSlot(next.id);
+      // Another run on this repo may get a slot first.
+      if (reserved && !mayLand) releaseLand();
+      // The line after the two: a wait is said once, and this would repeat
+      // every round of it.
+      if (mayLand) {
         console.log(
           `\n[round ${round}] ${finished.length} marked done — landing one`,
         );
         retriedFor.delete(next.id);
+        landOrderSaid = "";
         landTried = true;
         // Again, for a session that came up and finished after the look above: the
         // land takes the worktree, and with it what says so.
@@ -11633,6 +11792,7 @@ try {
         try {
           tryLand(next);
         } finally {
+          giveGateSlot();
           releaseLand();
         }
       }

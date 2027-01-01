@@ -258,7 +258,9 @@ instead of landing into one checkout at once or running their gates on top of ea
 other. When another run lands while a slice is being gated or reviewed, the
 dispatcher rebases it and gates it again on its own (twice at most), reviewing it
 again only if the new commits touched its files. "rebasing again" needs nothing from
-you. A lock whose holder has exited is taken over. A gate with `retries` re-runs
+you. A lock whose holder has exited is taken over. "waits for a gate slot" needs nothing
+either: at most two lands run their gates at once on one machine, in all repos together
+(`landGatesAtOnce`), and the slice lands in a later round. A gate with `retries` re-runs
 after a failure; a slice that passes only on a retry lands, and the run's summary
 names it as flaky.
 

@@ -253,6 +253,14 @@ function validate(c: SliceConfig): SliceConfig {
       "minFreeDiskGb must be a number of GB, 0 or more — 0 turns the disk check off",
     );
   }
+  if (
+    c.landGatesAtOnce !== undefined &&
+    !(Number.isInteger(c.landGatesAtOnce) && c.landGatesAtOnce >= 0)
+  ) {
+    bad(
+      "landGatesAtOnce must be a whole number, 0 or more: how many lands may run their gates at once on this machine — 0 sets no limit",
+    );
+  }
   if (c.ports !== undefined) {
     const p = c.ports as { from?: unknown; size?: unknown } | null;
     const from = p?.from;
@@ -707,6 +715,8 @@ export const launcher: Launcher = config.launcher ?? manual();
 export const agent: Agent = config.agent ?? claude();
 /** The configured disk floor, or 10 GB. */
 export const minFreeDiskGb: number = config.minFreeDiskGb ?? 10;
+/** How many lands may run their gates at once on this machine, or 2; 0 is no limit. */
+export const landGatesAtOnce: number = config.landGatesAtOnce ?? 2;
 /** The spec reviewer's extra directories, absolute; `[]` without the setting. */
 export const reviewReadDirs: string[] = (config.reviewReadDirs ?? []).map((d) =>
   resolve(repoRoot, d),

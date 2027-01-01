@@ -1,7 +1,8 @@
 /**
  * A lock that every process working on one repo can see: the land lock
  * (`slice-land.sh`, `slice-push-main.sh`) and the gate lock (`gatesPass` in
- * slice-run.ts).
+ * slice-run.ts). And the gate slots, which the runs of all repos on one machine
+ * share (`tryTakeGateSlot`).
  *
  *   bun slice-lock.ts acquire <dir> --pid <n> --label <who> --what <land> [--wait <seconds>]
  *   bun slice-lock.ts release <dir> --pid <n>
@@ -52,6 +53,7 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  readdirSync,
   renameSync,
   rmSync,
   writeFileSync,
@@ -70,6 +72,10 @@ export const remoteKey = (url: string) =>
     .trim()
     .replace(/\/+$/, "")
     .replace(/\.git$/, "");
+
+/** Where the locks are that more than one checkout on this machine shares. */
+const locksRoot = () =>
+  process.env.AZELF_LOCKS_DIR || join(homedir(), ".azelf", "locks");
 
 /**
  * Where the land lock lives, for the repo `checkout` is in (any directory
@@ -101,10 +107,7 @@ export function landLockDir(checkout: string): string {
   const url = r.status === 0 ? remoteKey(r.stdout) : "";
   if (!url) return join(commonDir, "azelf-land.lock");
   const key = createHash("sha256").update(url).digest("hex").slice(0, 12);
-  const dir = join(
-    process.env.AZELF_LOCKS_DIR || join(homedir(), ".azelf", "locks"),
-    key,
-  );
+  const dir = join(locksRoot(), key);
   mkdirSync(dir, { recursive: true });
   return join(dir, "land");
 }
@@ -272,6 +275,43 @@ export function tryTake(dir: string, me: Owner): Attempt {
   } finally {
     rmSync(mine, { recursive: true, force: true });
   }
+}
+
+export type SlotAttempt =
+  | { taken: true; dir: string; tookOver?: Owner | null }
+  | { taken: false; holders: Owner[] };
+
+/**
+ * One try, never waiting, for one of the machine's gate slots: the right to run
+ * the gates of a land while fewer than `limit` other lands do, in whatever repo.
+ * `release` gives it back, with the `dir` it answers.
+ *
+ * Each slot is a lock of its own, `gate-slots/1` and so on. Two runs with the same
+ * limit share that many of them and no more, so they cannot pass it together.
+ * Those above `limit` are counted too: a run with a higher number in its config
+ * took them, and its suite is as much work for the machine. Two runs with
+ * different limits that try at the same instant can both get one; that is one
+ * suite too many, once.
+ */
+export function tryTakeGateSlot(me: Owner, limit: number): SlotAttempt {
+  const root = join(locksRoot(), "gate-slots");
+  mkdirSync(root, { recursive: true });
+  const held = new Map<number, Owner>();
+  for (const name of readdirSync(root)) {
+    // Not what `aside` names: a slot on its way in or out.
+    if (!/^[1-9]\d*$/.test(name)) continue;
+    const holder = readOwner(join(root, name));
+    if (holder && isRunning(holder)) held.set(Number(name), holder);
+  }
+  for (let n = 1; n <= limit && held.size < limit; n++) {
+    if (held.has(n)) continue;
+    const dir = join(root, String(n));
+    const a = tryTake(dir, me);
+    if (a.taken) return { ...a, dir };
+    // Someone was faster.
+    if (a.holder) held.set(n, a.holder);
+  }
+  return { taken: false, holders: [...held.values()] };
 }
 
 const sleep = (ms: number) =>

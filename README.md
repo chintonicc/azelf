@@ -843,6 +843,7 @@ export default {
 | `reviewReadDirs` | `string[]?` | directories the spec reviewer may read besides the worktree, relative to the repo root or absolute; each must exist. For tickets whose facts live in another repo or a spec folder |
 | `resolverCommands` | `string[]?` | command prefixes the conflict resolver may run (`"npm test"`, `".venv/bin/python -m pytest"`); each allows every command starting with it. Left out, it runs nothing and the gates judge its work. See [Letting an agent resolve a rebase conflict](#letting-an-agent-resolve-a-rebase-conflict) |
 | `minFreeDiskGb` | `number?` | free GB kept where the worktrees go; nothing new is prepped below it. Default 10, `0` is off. Two worktrees and a gate run is a good size |
+| `landGatesAtOnce` | `number?` | how many lands may run their gates at once on this machine, over all runs in all repos. One over the number is put off to the next round. Default 2, `0` is no limit. See [Landing suites at once, across repos](#landing-suites-at-once-across-repos) |
 | `keepAwake` | `boolean?` | on macOS, `caffeinate -is` for the life of a run. Default on; `false` lets the Mac sleep. `-s` holds only on mains power, and a closed lid sleeps anyway; the run says when it is on battery |
 | `quietAfterMinutes` | `number?` | minutes a running session may show no sign of work (a changed file, a commit, a write to its Claude Code transcript) before the run counts it as quiet, and a hold may stand before the run says it once more. Default 30, `0` is off |
 | `ports` | `{ from, size? }?` | a block of TCP ports per slice, from `from` on, `size` (10) wide. See [Ports per slice](#ports-per-slice). Left out, no slice is given ports |
@@ -1075,7 +1076,8 @@ What it needs:
 
 What it costs: the dispatcher waits inside the gate for as long as CI takes, and holds
 the [gate lock](#two-dispatchers-on-one-repo) while it waits. It preps nothing and lands
-nothing in that time. Put `ciRuns` last, so a red local suite never pushes. Each land
+nothing in that time. It holds no
+[gate slot](#landing-suites-at-once-across-repos), so lands in other repos go on. Put `ciRuns` last, so a red local suite never pushes. Each land
 then costs two CI runs, this one and the one the push to the base starts. To pay for
 one, read the second instead: [`afterLandCi`](#ci-on-the-base-after-a-land).
 
@@ -2902,6 +2904,7 @@ else's, so locks keep the runs off each other:
 | `azelf-run-<ticket>.lock` | a dispatcher, for each ticket in its plan | the whole run | never waits: a live holder stops the run before `proceed?` |
 | `~/.azelf/locks/<remote>/land` | `slice-land.sh` and `azelf push-main`, whoever runs them, from any clone of the remote | the whole land: fast-forward, push, cleanup, ticket close; the whole hand push | waits up to five minutes, then refuses |
 | `azelf-gates.lock` | a dispatcher's gate run, and `azelf run --gates`; not `azelf gates`, a session's own check | one slice's gates | waits as long as the holder is running |
+| `~/.azelf/locks/gate-slots/<n>` | a land, in any repo on this machine | from before its rebase to the end of its local gates | never waits: the land is put off to the next round. See [below](#landing-suites-at-once-across-repos) |
 
 ```
   waiting for ticket/41's land (pid 48213, since 14:02:11) …
@@ -3008,6 +3011,37 @@ the next process that wants it, with a line saying so. "Running" means the pid a
 process's start time both match, so a reused pid does not keep a dead lock held.
 There is nothing to clean up by hand.
 
+### Landing suites at once, across repos
+
+The locks above keep the runs of one repo off each other. Runs in different repos share
+only the machine, and three of them would start three full test suites at once. On a Mac
+with 10 cores, with four sessions beside them, that brought the load to 137: a suite that
+takes 4 minutes alone took 36, and tests failed that pass alone. Measured on an idle Mac,
+two suites at once are done sooner than one after the other. A third brings next to
+nothing, and each then takes more than twice as long.
+
+So at most two lands run their gates at once on one machine, however many runs and repos
+there are. A land takes one of the gate slots in `~/.azelf/locks/gate-slots` before its
+rebase, and gives it back when its local gates have ended, green or red. A run that gets
+none says once who has them, and does not wait:
+
+```
+  #42 waits for a gate slot: the gates of #40 in api (pid 41016), #7 in web (pid 41388) are running on this machine, and landGatesAtOnce is 2. Trying again next round.
+```
+
+It gives the land reservation back, starts sessions, does the rest of its round and tries
+again in the next one. The slice counts as `to land` meanwhile.
+
+- **What holds no slot:** waiting for CI ([`ciRuns`](#ci-as-a-gate)), the reviews, and the
+  conflict resolver. A land that needs a slot again after one of them, and gets none, is
+  put off as well. It goes on from there later: the resolver is not asked again, and a
+  review that passed is not paid for twice.
+- **What neither takes one nor waits:** the gates a session runs itself
+  (`./scripts/slice-gates.sh`), and `azelf run --gates`.
+- **`landGatesAtOnce`** in `slice.config.ts` is the number, and `0` sets no limit. Each run
+  goes by the one in its own config, and counts every land that has a slot, also those of
+  a run with a higher number or none. Set it to 1 where one suite fills the machine.
+
 ## In a coding agent
 
 `init` writes two prompt-shaped files into the repo, so every session in the project
@@ -3099,6 +3133,11 @@ It has an open blocker. `azelf run --plan` prints the reason for every held tick
 Another process holds the land or gate lock, and the line names it by ticket and pid.
 If that process is stuck, end it: a lock whose holder has exited is taken over. See
 [Two dispatchers on one repo](#two-dispatchers-on-one-repo).
+
+**"waits for a gate slot".**
+As many lands as `landGatesAtOnce` allows (2 by default) run their gates on this machine,
+in whatever repo, and the line names them. Nothing to do: the run goes on, and the slice
+lands in a later round. See [Landing suites at once, across repos](#landing-suites-at-once-across-repos).
 
 **A session crashed, or the machine restarted mid-wave.**
 Nothing to do, unless the same slice crashes three times in a row (below). The next round finds that the pid in the slice's `.slice-live` is no
@@ -3199,7 +3238,7 @@ scripts/
   slice-config.ts       the loader: finds and validates slice.config.ts
   slice-config-types.ts what slice.config.ts may say: types only, no run-time code
   slice-gates.ts        the gate contract and its three shapes
-  slice-lock.ts         the land and gate locks: taken whole, taken over from the dead, the land's keyed by the remote
+  slice-lock.ts         the land and gate locks and the machine's gate slots: taken whole, taken over from the dead, the land's keyed by the remote
   slice-hold.ts         holds: git's worktree lock on a worktree in use by hand
   slice-steer.ts        which runs are going in a repo, and the requests left for one (azelf drain, azelf first)
   slice-start-check.ts  asks startCheck whether tickets may start, with a time limit
